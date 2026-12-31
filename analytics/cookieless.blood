@@ -381,7 +381,7 @@ priv fn cookieless_apply(token: str, timestamp: str, event: str, fallbacks: Cook
     let pg = (try postgres_config()).ok() ?? return (distinct_id.clone(), properties.clone())
     let scope = (try pg_capture_scope(pg, token)).ok() ?? return (distinct_id.clone(), properties.clone())
     if scope.is_null() { return (distinct_id.clone(), properties.clone()) }
-    let team_id = std.text.parse_u64(field(scope, "id")) ?? 0
+    let team_id = trend_field(scope, "id").as_u64() ?? 0
     if team_id == 0 || !cookieless_enabled(team_id) {
         return (distinct_id.clone(), properties.clone())
     }
