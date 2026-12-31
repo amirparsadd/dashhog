@@ -459,6 +459,36 @@ priv fn hog_primary(mut p: HogParser, depth: u64) -> Option<str> {
         let token = "JSONExtractRaw(payload,'properties',${sql_text(key)})"
         return .Some("multiIf($token IN ('','null'),NULL,JSONType($token)='String',JSONExtractString($token),$token)")
     }
+    // Upstream events schema: `person` traverses pdi -> persons, whose fields
+    // are id/created_at/team_id/properties/is_identified/last_seen_at. The
+    // mirror carries id + properties only, so other fields (and person.uuid /
+    // person.distinct_id, which upstream does not expose) stay clean .None.
+    // Missing or tombstoned mirror rows read as NULL, like the LEFT JOIN to
+    // the deduplicated persons table upstream.
+    if name == "person" {
+        if !hog_eat(mut p,".") { return .None }
+        let field = hog_name(hog_peek(p)) ?? return .None
+        p.pos += 1
+        if field == "id" {
+            return .Some("multiIf(pm.person_is_deleted=1 OR empty(pm.person_uuid),NULL,pm.person_uuid)")
+        }
+        if field == "properties" {
+            let key = ""
+            if hog_eat(mut p,"[") {
+                let tok = hog_peek(p)
+                if !tok.starts_with("'") { return .None }
+                p.pos += 1
+                key = tok[1..tok.len()-1].clone().replace("''","'")
+                if !hog_eat(mut p,"]") { return .None }
+            } else if hog_eat(mut p,".") {
+                key = hog_name(hog_peek(p)) ?? return .None
+                p.pos += 1
+            } else { return .Some("multiIf(pm.person_is_deleted=1,NULL,pm.person_properties)") }
+            let token = "JSONExtractRaw(pm.person_properties,${sql_text(key)})"
+            return .Some("multiIf(pm.person_is_deleted=1,NULL,$token IN ('','null'),NULL,JSONType($token)='String',JSONExtractString($token),$token)")
+        }
+        return .None
+    }
     if name == "number" { return .Some("number") }
     if name == "timestamp" { return .Some("parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC')") }
     if name == "team_id" { return .Some("${p.team_id}") }
@@ -612,10 +642,22 @@ priv fn hog_plan(query: std.json.Value, team: str, team_id: u64, today: i64, tz:
     }
     let sql = if distinct { "SELECT DISTINCT " } else { "SELECT " }
     sql.push(std.text.join(columns,","))
+    let from_events = false
     if hog_eat(mut p,"FROM") {
         if hog_eat(mut p,"events") {
-            let table = if sql.contains("resolved_person_id") || p.tokens.contains("person_id") || p.tokens.contains("\"person_id\"") || p.tokens.contains("`person_id`") || p.mask.contains("resolved_person_id") { "events_with_people" } else { "events" }
-            sql.push(" FROM $table WHERE team_id=${sql_text(team)}")
+            from_events = true
+            // person.* emissions read the pm alias; WHERE/GROUP/ORDER person
+            // references are not in `sql` yet, so scan the token stream too.
+            let person_used = sql.contains("pm.") || p.mask.contains("pm.") || p.tokens.contains("person") || p.tokens.contains("\"person\"") || p.tokens.contains("`person`")
+            let table = if person_used || sql.contains("resolved_person_id") || p.tokens.contains("person_id") || p.tokens.contains("\"person_id\"") || p.tokens.contains("`person_id`") || p.mask.contains("resolved_person_id") { "events_with_people" } else { "events" }
+            if person_used {
+                // LEFT JOIN the deduplicated mirror (argMax by version, like
+                // overrides) on the resolved p:<uuid>; d:/'' never match, so
+                // unmerged and tombstoned events keep NULL person fields.
+                sql.push(" FROM events_with_people LEFT JOIN (SELECT team_id,person_uuid,argMax(properties,version) AS person_properties,argMax(is_deleted,version) AS person_is_deleted FROM persons_mirror GROUP BY team_id,person_uuid) AS pm ON pm.team_id=events_with_people.team_id AND concat('p:',pm.person_uuid)=events_with_people.resolved_person_id WHERE events_with_people.team_id=${sql_text(team)}")
+            } else {
+                sql.push(" FROM $table WHERE team_id=${sql_text(team)}")
+            }
         } else if hog_eat(mut p,"numbers") {
             if !hog_eat(mut p,"(") { return .None }
             let size = hog_unsigned(mut p) ?? return .None
@@ -663,6 +705,8 @@ priv fn hog_plan(query: std.json.Value, team: str, team_id: u64, today: i64, tz:
     }
     let _ = hog_eat(mut p,";")
     if p.pos != p.tokens.len() || offset > 10000000 { return .None }
+    // person.* without FROM events has no pm join to read from.
+    if !from_events && (sql.contains("pm.") || p.mask.contains("pm.")) { return .None }
     let take = if explicit { limit } else { limit+1 }
     sql.push(" LIMIT $take OFFSET $offset SETTINGS max_execution_time=15, max_threads=4, max_result_bytes=16777216, output_format_json_quote_64bit_integers=0 FORMAT JSONCompact")
     .Some(HogPlan { sql, columns:p.aliases, limit, offset, explicit })
@@ -766,8 +810,42 @@ test "HogQL aggregates accept expressions and conditional forms" {
     assert plan.sql.contains("GROUP BY ($ev = ${sql_text("x")})")
 }
 
+test "HogQL person.properties and person.id join the persons mirror" {
+    let pjoin = "LEFT JOIN (SELECT team_id,person_uuid,argMax(properties,version) AS person_properties,argMax(is_deleted,version) AS person_is_deleted FROM persons_mirror GROUP BY team_id,person_uuid) AS pm ON pm.team_id=events_with_people.team_id AND concat('p:',pm.person_uuid)=events_with_people.resolved_person_id"
+    let email = "JSONExtractRaw(pm.person_properties,${sql_text("email")})"
+    let prop = "multiIf(pm.person_is_deleted=1,NULL,$email IN ('','null'),NULL,JSONType($email)='String',JSONExtractString($email),$email)"
+    let pid = "multiIf(pm.person_is_deleted=1 OR empty(pm.person_uuid),NULL,pm.person_uuid)"
+    let query = std.json.Value.parse(r#"{"query":"select person.properties.email, person.id, properties.plan from events where person.properties.email = 'a@b.c' group by person.properties.email"}"#)?
+    let plan = hog_plan(query,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert plan.sql.contains("$pjoin")
+    assert plan.sql.contains("FROM events_with_people LEFT JOIN")
+    assert plan.sql.contains("WHERE events_with_people.team_id=${sql_text("demo")}")
+    assert plan.sql.contains("$prop AS col0")
+    assert plan.sql.contains("$pid AS col1")
+    assert plan.sql.contains("AND ($prop = ${sql_text("a@b.c")})")
+    assert plan.sql.contains("GROUP BY $prop")
+    let bracket = std.json.Value.parse(r#"{"query":"select person.properties['$email'], person.properties from events"}"#)?
+    let plan2 = hog_plan(bracket,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    let tok2 = "JSONExtractRaw(pm.person_properties,${sql_text("$$email")})"
+    let prop2 = "multiIf(pm.person_is_deleted=1,NULL,$tok2 IN ('','null'),NULL,JSONType($tok2)='String',JSONExtractString($tok2),$tok2)"
+    assert plan2.sql.contains("$prop2 AS col0")
+    assert plan2.sql.contains("multiIf(pm.person_is_deleted=1,NULL,pm.person_properties) AS col1")
+    let plain = std.json.Value.parse(r#"{"query":"select event from events"}"#)?
+    let plan3 = hog_plan(plain,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert !plan3.sql.contains("persons_mirror")
+    assert plan3.sql.contains("FROM events WHERE")
+}
+
+test "HogQL person.properties works inside hogql property filters" {
+    let query = std.json.Value.parse(r#"{"query":"select event from events where {filters}","filters":{"properties":[{"type":"hogql","key":"person.properties.email = 'a@b.c'"}]}}"#)?
+    let plan = hog_plan(query,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert plan.sql.contains("LEFT JOIN")
+    assert plan.sql.contains("persons_mirror")
+    assert plan.sql.contains("JSONExtractRaw(pm.person_properties,${sql_text("email")})")
+}
+
 test "HogQL still rejects lambdas, unknown functions and spliced arguments" {
-    for unsupported in ["select arrayMap(x -> x + 1, properties.arr) from events","select evil(event) from events","select toYear(timestamp, 'UTC') from events","select multiIf(number > 1, 1) from events","select multiIf(number > 1, 1, 2, 3) from events","select person.properties.$$email from events","select dateTrunc('century', timestamp) from events","select coalesce() from events","select number + from events","select event from events where number -> 1"] {
+    for unsupported in ["select arrayMap(x -> x + 1, properties.arr) from events","select evil(event) from events","select toYear(timestamp, 'UTC') from events","select multiIf(number > 1, 1) from events","select multiIf(number > 1, 1, 2, 3) from events","select person.uuid from events","select person.distinct_id from events","select person.created_at from events","select person.foobar from events","select person from events","select person.properties.x from numbers(10)","select person.properties.x","select dateTrunc('century', timestamp) from events","select coalesce() from events","select number + from events","select event from events where number -> 1"] {
         let obj = std.json.object()
         obj.push("query",.Str {value:unsupported.clone()})
         assert hog_plan(obj.finish(),"demo",1,0,"UTC","0") is .None

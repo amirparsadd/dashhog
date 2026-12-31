@@ -8,6 +8,17 @@ priv fn identity_migrate(db: ClickHouse) needs { std.sys.Dns, std.sys.Net, std.s
         (team_id UUID, distinct_id String, person_id String, version UInt64)
         ENGINE = ReplacingMergeTree(version) ORDER BY (team_id,distinct_id)
     """)?
+    // Upstream CH `person` table (persons.py PERSONS_FIELDS printed to
+    // `person`): latest PG posthog_person row per person_uuid, mirrored so
+    // HogQL `person.properties.*` / `person.id` can join on events. Versions
+    // (the PG person_outbox identity) survive retries and out-of-order
+    // delivery; a deleted person is a tombstone: properties '{}' and
+    // is_deleted=1 at a newer version.
+    let _ = sql(db, """
+        CREATE TABLE IF NOT EXISTS persons_mirror
+        (team_id UUID, person_uuid String, properties String, is_deleted UInt8, version UInt64)
+        ENGINE = ReplacingMergeTree(version) ORDER BY (team_id,person_uuid)
+    """)?
     let _ = sql(db, """
         CREATE OR REPLACE VIEW events_with_people AS
         SELECT e.team_id AS team_id,e.payload AS payload,
@@ -56,10 +67,69 @@ priv fn identity_schema() -> str {
           SELECT team_id,distinct_id FROM dashhog.posthog_persondistinctid ON CONFLICT DO NOTHING;
       END IF;
     END $$seed$$;
+    CREATE TABLE IF NOT EXISTS dashhog.person_outbox(
+        team_id bigint NOT NULL REFERENCES dashhog.posthog_team ON DELETE CASCADE,
+        person_uuid uuid NOT NULL, version bigint GENERATED ALWAYS AS IDENTITY,
+        PRIMARY KEY(team_id,person_uuid)
+    );
+    CREATE OR REPLACE FUNCTION dashhog.queue_person() RETURNS trigger
+    LANGUAGE plpgsql SET search_path=dashhog AS $$pfn$$
+    BEGIN
+        IF TG_OP='DELETE' THEN
+            IF EXISTS (SELECT 1 FROM posthog_team WHERE id=OLD.team_id) THEN
+                INSERT INTO person_outbox(team_id,person_uuid) VALUES(OLD.team_id,OLD.uuid)
+                  ON CONFLICT(team_id,person_uuid) DO UPDATE SET version=DEFAULT;
+            END IF;
+        ELSE
+            INSERT INTO person_outbox(team_id,person_uuid) VALUES(NEW.team_id,NEW.uuid)
+              ON CONFLICT(team_id,person_uuid) DO UPDATE SET version=DEFAULT;
+        END IF;
+        RETURN NULL;
+    END $$pfn$$;
+    DO $$person_seed$$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='queue_person_change'
+                        AND tgrelid='dashhog.posthog_person'::regclass) THEN
+        CREATE TRIGGER queue_person_change AFTER INSERT OR UPDATE OR DELETE
+          ON dashhog.posthog_person FOR EACH ROW EXECUTE FUNCTION dashhog.queue_person();
+        INSERT INTO dashhog.person_outbox(team_id,person_uuid)
+          SELECT team_id,uuid FROM dashhog.posthog_person ON CONFLICT DO NOTHING;
+      END IF;
+    END $$person_seed$$;
     """
 }
 
+// Mirror queued posthog_person rows to persons_mirror. A missing PG row is
+// the tombstone for a deleted person (the queue_person DELETE trigger queues
+// by uuid, which outlives the person row); properties travels as a JSON
+// string so the ClickHouse String column keeps the exact PG jsonb text.
+priv fn person_mirror_flush(server: Server, team: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    loop {
+        let rows = pg_query(server.pg,"""
+            SELECT coalesce(string_agg(row_to_json(q)::text,chr(10)),'') FROM (
+                SELECT t.uuid AS team_id,x.person_uuid::text AS person_uuid,
+                    CASE WHEN p.uuid IS NULL THEN '{}' ELSE coalesce(p.properties::text,'{}') END AS properties,
+                    CASE WHEN p.uuid IS NULL THEN 1 ELSE 0 END AS is_deleted,
+                    x.version
+                FROM dashhog.person_outbox x JOIN dashhog.posthog_team t ON t.id=x.team_id
+                LEFT JOIN dashhog.posthog_person p ON (p.team_id,p.uuid)=(x.team_id,x.person_uuid)
+                WHERE t.uuid=$$1 ORDER BY x.person_uuid LIMIT 1000
+            ) q
+        """,[team.clone()])?
+        if rows.is_empty() { return }
+        let _ = sql(server.db,"INSERT INTO persons_mirror FORMAT JSONEachRow\n$rows") ?? fail std.Malformed { at: 0 }
+        let _ = pg_query(server.pg,"""
+            DELETE FROM dashhog.person_outbox x USING dashhog.posthog_team t,
+                jsonb_to_recordset($$2::jsonb) AS a(person_uuid text,version bigint)
+            WHERE t.uuid=$$1 AND t.id=x.team_id AND (x.person_uuid::text,x.version)=(a.person_uuid,a.version)
+        """,[team.clone(),"[${rows.replace("\n",",")}]"])?
+        redis_invalidate(server.redis,team)
+    }
+}
+
 priv fn identity_flush(server: Server, team: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    // A property-only person update queues no distinct-id rows, so drain the
+    // mirror even when the override loop below has nothing to do.
+    person_mirror_flush(server,team)?
     loop {
         let rows = pg_query(server.pg,"""
             SELECT coalesce(string_agg(row_to_json(q)::text,chr(10)),'') FROM (
@@ -81,11 +151,24 @@ priv fn identity_flush(server: Server, team: str) needs { std.sys.Dns, std.sys.N
     }
 }
 
+test "person mirror schema queues person INSERT/UPDATE/DELETE for the outbox flush" {
+    let schema = identity_schema()
+    assert schema.contains("CREATE TABLE IF NOT EXISTS dashhog.person_outbox(")
+    assert schema.contains("CREATE TRIGGER queue_person_change AFTER INSERT OR UPDATE OR DELETE")
+    assert schema.contains("ON dashhog.posthog_person FOR EACH ROW EXECUTE FUNCTION dashhog.queue_person();")
+    assert schema.contains("SELECT team_id,uuid FROM dashhog.posthog_person ON CONFLICT DO NOTHING;")
+    assert schema.contains("INSERT INTO person_outbox(team_id,person_uuid) VALUES(OLD.team_id,OLD.uuid)")
+    assert schema.contains("INSERT INTO person_outbox(team_id,person_uuid) VALUES(NEW.team_id,NEW.uuid)")
+}
+
 // Drain existing mappings after upgrade and interrupted ClickHouse writes.
 priv fn identity_recover(server: Server) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     let teams=pg_query(server.pg,"""
-        SELECT coalesce(string_agg(DISTINCT t.uuid::text,chr(10)),'')
-        FROM dashhog.identity_outbox x JOIN dashhog.posthog_team t ON t.id=x.team_id
+        SELECT coalesce(string_agg(DISTINCT uuid,chr(10)),'') FROM (
+            SELECT t.uuid::text AS uuid FROM dashhog.identity_outbox x JOIN dashhog.posthog_team t ON t.id=x.team_id
+            UNION
+            SELECT t.uuid::text AS uuid FROM dashhog.person_outbox x JOIN dashhog.posthog_team t ON t.id=x.team_id
+        ) s
     """,[])?
     for team in teams.lines() {
         if !team.is_empty() { identity_flush(server,team)? }
