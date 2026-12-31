@@ -146,7 +146,7 @@ class Stack:
                            DASHHOG_CLICKHOUSE_DATABASE='dashhog')
 
     def ch_query(self, sql):
-        status, body = http(self.ch_port, '/', sql, {'X-ClickHouse-Key': self.password})
+        status, body = http(self.ch_port, '/', sql, {'X-ClickHouse-User': 'default', 'X-ClickHouse-Key': self.password})
         if status != 200:
             raise RuntimeError(body)
         return body.strip()
