@@ -75,6 +75,142 @@ priv struct FlagMatch {
     priv variant: Option<str> = .None
 }
 
+// Evaluation contexts are string tags, not per-context property maps:
+// flag_request.rs:150 (`evaluation_contexts`, alias `evaluation_environments`)
+// and handler/flags.rs::collect_excluded_by_tags (lines 365-386) exclude a
+// flag only when the request sends a non-empty tag list, the flag carries
+// non-empty `evaluation_contexts` (flag_models.rs:369-376), and the two lists
+// are disjoint. Flags without the field (current DB rows) are never excluded.
+priv fn flag_contexts(request: std.json.Value) -> Vec<str> {
+    let raw = request.get("evaluation_contexts") ?? trend_field(request, "evaluation_environments")
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let tag = (raw.at(i) ?? .Null).as_str() ?? continue
+        out.push(tag.clone())
+    }
+    out
+}
+
+priv fn flag_context_excluded(flag: std.json.Value, contexts: Vec<str>) -> bool {
+    if contexts.len() == 0 { return false }
+    let tags = flag.get("evaluation_contexts") ?? flag.get("evaluation_tags") ?? .Null
+    if !tags.is_array() || tags.len() == 0 { return false }
+    for i in 0..tags.len() {
+        let tag = (tags.at(i) ?? .Null).as_str() ?? continue
+        if contexts.contains(tag) { return false }
+    }
+    true
+}
+
+// A filtered-out flag (inactive/deleted/archived, runtime mismatch, or
+// context mismatch) is excluded from the response but pre-seeded as false
+// for dependents (flag_matching.rs:1417-1422), so `flag_evaluates_to=false`
+// can still match it. This mirrors the response filter in flags_response.
+priv fn flag_filtered(flag: std.json.Value, runtime: str, contexts: Vec<str>) -> bool {
+    if trend_field(flag, "active").as_bool() != .Some(true) ||
+        trend_field(flag, "deleted").as_bool() == .Some(true) ||
+        trend_field(flag, "archived").as_bool() == .Some(true) { return true }
+    let allowed = field(flag, "evaluation_runtime")
+    if runtime != "all" && !allowed.is_empty() && allowed != "all" && allowed != runtime { return true }
+    flag_context_excluded(flag, contexts)
+}
+
+priv fn flag_id_of(flag: std.json.Value) -> u64 {
+    let raw = trend_field(flag, "id")
+    raw.as_u64() ?? std.text.parse_u64(raw.as_str() ?? "") ?? 0
+}
+
+// Upstream server filters name the dependency by numeric flag id
+// (property_filter.rs:50-56 get_feature_flag_id, key parsed as an id);
+// Python local evaluation rewrites the id to the flag key
+// (test_local_evaluation.py dependency_chain cases). Resolve ids first,
+// then keys, so both stored shapes evaluate.
+priv fn flag_find(flags: std.json.Value, reference: str) -> Option<std.json.Value> {
+    if reference.is_empty() { return .None }
+    let wanted = std.text.parse_u64(reference) ?? 0
+    if wanted > 0 {
+        for i in 0..flags.len() {
+            let flag = flags.at(i) ?? continue
+            if flag_id_of(flag) == wanted { return .Some(flag) }
+        }
+    }
+    for i in 0..flags.len() {
+        let flag = flags.at(i) ?? continue
+        if field(flag, "key") == reference { return .Some(flag) }
+    }
+    .None
+}
+
+priv fn flag_path_add(path: Vec<str>, flag: std.json.Value) -> Vec<str> {
+    let next = path.clone()
+    let fid = flag_id_of(flag)
+    if fid > 0 { next.push("id:$fid") }
+    let key = field(flag, "key")
+    if !key.is_empty() { next.push("key:$key") }
+    next
+}
+
+priv fn flag_in_path(path: Vec<str>, flag: std.json.Value) -> bool {
+    let fid = flag_id_of(flag)
+    if fid > 0 && path.contains("id:$fid") { return true }
+    let key = field(flag, "key")
+    !key.is_empty() && path.contains("key:$key")
+}
+
+// Transitive missing/cyclic pre-scan, mirroring graph_utils.rs finalize
+// (propagate missing deps transitively, remove cycles) and
+// flag_matching.rs::evaluate_single_flag returning missing_dependency()
+// (lines 1924-1928). Depth-capped so a cycle cannot recurse forever;
+// a filtered-out dependency stops the walk because it is seeded false.
+priv fn flag_ref_broken(reference: str, flags: std.json.Value, runtime: str, contexts: Vec<str>, path: Vec<str>, depth: u64) -> bool {
+    if depth > 32 { return true }
+    let dep = flag_find(flags, reference) ?? return true
+    if flag_in_path(path, dep) { return true }
+    if flag_filtered(dep, runtime, contexts) { return false }
+    let next = flag_path_add(path, dep)
+    let groups = trend_field(trend_field(dep, "filters"), "groups")
+    for i in 0..groups.len() {
+        let group = groups.at(i) ?? continue
+        let properties = trend_field(group, "properties")
+        for j in 0..properties.len() {
+            let filter = properties.at(j) ?? continue
+            if field(filter, "type") == "flag" &&
+                flag_ref_broken(flag_text(trend_field(filter, "key")), flags, runtime, contexts, next, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+// flag_matching_utils.rs::match_flag_value_to_flag_filter (lines 886-918):
+// operator must be flag_evaluates_to; value true matches any non-false
+// result (true or a variant string), value false matches only boolean
+// false, a string value matches only that variant, anything else fails.
+priv fn flag_dep_matches(filter: std.json.Value, dep: FlagMatch) -> bool {
+    if field(filter, "operator") != "flag_evaluates_to" { return false }
+    let expected = trend_field(filter, "value")
+    if expected.as_bool() == .Some(true) { return dep.enabled }
+    if expected.as_bool() == .Some(false) { return !dep.enabled && dep.variant is .None }
+    if expected.is_str() { return dep.variant == .Some(flag_text(expected)) }
+    false
+}
+
+// Resolve one dependency before testing its condition. Missing, cyclic,
+// over-depth, or failed dependencies yield .None, so the condition is
+// false (a flag already broken by the pre-scan reports missing_dependency
+// instead; see flag_match_at). Filtered-out dependencies yield the seeded
+// boolean-false result above.
+priv fn flag_resolve_dep(filter: std.json.Value, flags: std.json.Value, id: str, props: std.json.Value, device: str, runtime: str, contexts: Vec<str>, path: Vec<str>, depth: u64) -> Option<FlagMatch> {
+    if field(filter, "operator") != "flag_evaluates_to" { return .None }
+    if depth > 32 { return .None }
+    let dep = flag_find(flags, flag_text(trend_field(filter, "key"))) ?? return .None
+    if flag_filtered(dep, runtime, contexts) { return .Some(FlagMatch {}) }
+    if flag_in_path(path, dep) { return .None }
+    let next = flag_path_add(path, dep)
+    let matched = flag_match_at(dep, flags, id, props, device, runtime, contexts, next, depth + 1) ?? return .None
+    if matched.code == "missing_dependency" { return .None }
+    .Some(matched)
+}
+
 // flag_operations.rs::condition_needs_bucketing_hash. A missing device
 // cannot change the result of a fully rolled out pinned or single variant.
 priv fn flag_needs_hash(variants: std.json.Value, pinned: str, percentage: f64) -> bool {
@@ -109,12 +245,26 @@ priv fn flag_runtime(request: std.json.Value, headers: Map<str, str>) -> str {
     ""
 }
 
-priv fn flag_match(flag: std.json.Value, id: str, props: std.json.Value, device: str = "") -> FlagMatch fails { std.Malformed } {
+priv fn flag_match_at(flag: std.json.Value, flags: std.json.Value, id: str, props: std.json.Value, device: str, runtime: str, contexts: Vec<str>, path: Vec<str>, depth: u64) -> FlagMatch fails { std.Malformed } {
     let key = field(flag, "key")
     let filters = trend_field(flag, "filters")
     let groups = trend_field(filters, "groups")
     if !groups.is_array() || trend_field(flag, "ensure_experience_continuity").as_bool() == .Some(true) ||
         trend_field(flag, "has_encrypted_payloads").as_bool() == .Some(true) { fail std.Malformed { at: 0 } }
+    // Any missing/cyclic dependency (direct or transitive) fails closed
+    // before super/holdout/condition evaluation, as evaluate_single_flag does.
+    let own_path = flag_path_add(path, flag)
+    for gi in 0..groups.len() {
+        let group = groups.at(gi) ?? continue
+        let properties = trend_field(group, "properties")
+        for pj in 0..properties.len() {
+            let filter = properties.at(pj) ?? continue
+            if field(filter, "type") == "flag" &&
+                flag_ref_broken(flag_text(trend_field(filter, "key")), flags, runtime, contexts, own_path, depth) {
+                return FlagMatch { code: "missing_dependency", description: "Flag cannot be evaluated due to missing dependency" }
+            }
+        }
+    }
     let by_device = field(flag, "bucketing_identifier") == "device_id"
     let bucket_id = if by_device && !device.is_empty() { device } else { id }
     if trend_field(filters, "feature_enrollment").as_bool() == .Some(true) {
@@ -146,7 +296,11 @@ priv fn flag_match(flag: std.json.Value, id: str, props: std.json.Value, device:
         if !properties.is_null() && !properties.is_array() { fail std.Malformed { at: i } }
         let matches = for j in 0..properties.len() {
             let filter = properties.at(j) ?? fail std.Malformed { at: j }
-            if !flag_property(filter, props)? { break false }
+            let matched = if field(filter, "type") == "flag" {
+                let dep = flag_resolve_dep(filter, flags, id, props, device, runtime, contexts, own_path, depth)
+                if dep is .Some(m) { flag_dep_matches(filter, m) } else { false }
+            } else { flag_property(filter, props)? }
+            if !matched { break false }
         } else { true }
         if !matches {
             if result.code == "no_condition_match" { result.index = .Some(i) }
@@ -164,6 +318,14 @@ priv fn flag_match(flag: std.json.Value, id: str, props: std.json.Value, device:
     result
 }
 
+// Legacy single-flag entry used by existing tests: no flag universe, so any
+// flag dependency is unresolvable and reports missing_dependency.
+priv fn flag_match(flag: std.json.Value, id: str, props: std.json.Value, device: str = "") -> FlagMatch fails { std.Malformed } {
+    let contexts: Vec<str> = []
+    let path: Vec<str> = []
+    flag_match_at(flag, std.json.Value.parse("[]") ?? .Null, id, props, device, "", contexts, path, 0)?
+}
+
 // api/types.rs::FlagsResponse, LegacyFlagsResponse, FlagDetailsV4. Record
 // unsupported conditions as failures, never as a successful rollout.
 priv fn flags_response(flags: std.json.Value, request: std.json.Value, id: str, version: str, uuid: str, ms: i64, runtime: str = "") -> str {
@@ -179,14 +341,14 @@ priv fn flags_response(flags: std.json.Value, request: std.json.Value, id: str, 
     let errors = false
     let records: Vec<str> = []
     let payloads: Vec<str> = []
+    let contexts = flag_contexts(request)
     for i in 0..flags.len() {
         let flag = flags.at(i) ?? continue
         let key = field(flag, "key")
         if selected.is_array() && !requested.contains(key) { continue }
-        if trend_field(flag, "active").as_bool() != .Some(true) || trend_field(flag, "deleted").as_bool() == .Some(true) || trend_field(flag, "archived").as_bool() == .Some(true) { continue }
-        let allowed = field(flag, "evaluation_runtime")
-        if runtime != "all" && !allowed.is_empty() && allowed != "all" && allowed != runtime { continue }
-        let result = flag_match(flag, id, props, device) ?? FlagMatch { code: "error", description: "Flag evaluation failed" }
+        if flag_filtered(flag, runtime, contexts) { continue }
+        let path: Vec<str> = []
+        let result = flag_match_at(flag, flags, id, props, device, runtime, contexts, path, 0) ?? FlagMatch { code: "error", description: "Flag evaluation failed" }
         let failed = result.code == "error"
         if failed { errors = true }
         let enabled = result.enabled
@@ -290,4 +452,112 @@ test "PostHog missing device withholds hash-dependent conditions only" {
     let result = flag_match(flag, "user", props)?
     assert result.index == .Some(1) && result.variant == .Some("right")
     assert flag_match(flag, "user", props, "a")?.variant == flag_match(flag, "other", props, "a")?.variant
+}
+
+// rust flag_matching_utils.rs:886-918 match_flag_value_to_flag_filter and its
+// cases at 2649-2683 (test_match_flag_filter_value, asserted at 2662), the
+// wrong-operator case at 2686-2700, filtered-out seeding in
+// test_flag_matching.rs:9567,9669,9770, and transitive/cyclic missing
+// propagation in utils/graph_utils.rs finalize (missing_dependency reason,
+// flag_match_reason.rs:30-31). Dependency filters name the flag by numeric
+// id (property_filter.rs:50-56); the key form is printed by Python local
+// evaluation (test_local_evaluation.py:2275-2290).
+test "PostHog flag dependencies resolve by id and key with variant semantics" {
+    let flags = std.json.Value.parse(r#"[
+{"id":1,"key":"base","active":true,"filters":{"groups":[{}]}},
+{"id":2,"key":"varflag","active":true,"filters":{"groups":[{}],"multivariate":{"variants":[{"key":"some-variant","rollout_percentage":100}]}}},
+{"id":3,"key":"off","active":true,"filters":{"groups":[{"rollout_percentage":0}]}},
+{"id":30,"key":"inactive-base","active":false,"filters":{"groups":[{}]}},
+{"id":10,"key":"dep-true","active":true,"filters":{"groups":[{"properties":[{"key":"1","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}},
+{"id":11,"key":"dep-false-on-base","active":true,"filters":{"groups":[{"properties":[{"key":"1","type":"flag","value":false,"operator":"flag_evaluates_to"}]}]}},
+{"id":12,"key":"dep-false-on-off","active":true,"filters":{"groups":[{"properties":[{"key":"3","type":"flag","value":false,"operator":"flag_evaluates_to"}]}]}},
+{"id":13,"key":"dep-true-on-var","active":true,"filters":{"groups":[{"properties":[{"key":"2","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}},
+{"id":14,"key":"dep-variant-match","active":true,"filters":{"groups":[{"properties":[{"key":"2","type":"flag","value":"some-variant","operator":"flag_evaluates_to"}]}]}},
+{"id":15,"key":"dep-variant-miss","active":true,"filters":{"groups":[{"properties":[{"key":"2","type":"flag","value":"other-variant","operator":"flag_evaluates_to"}]}]}},
+{"id":16,"key":"dep-variant-on-bool","active":true,"filters":{"groups":[{"properties":[{"key":"1","type":"flag","value":"some-variant","operator":"flag_evaluates_to"}]}]}},
+{"id":33,"key":"dep-false-on-var","active":true,"filters":{"groups":[{"properties":[{"key":"2","type":"flag","value":false,"operator":"flag_evaluates_to"}]}]}},
+{"id":34,"key":"dep-variant-on-off","active":true,"filters":{"groups":[{"properties":[{"key":"3","type":"flag","value":"some-variant","operator":"flag_evaluates_to"}]}]}},
+{"id":19,"key":"dep-by-key","active":true,"filters":{"groups":[{"properties":[{"key":"base","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}},
+{"id":18,"key":"dep-wrong-op","active":true,"filters":{"groups":[{"properties":[{"key":"1","type":"flag","value":true,"operator":"icontains"}]}]}},
+{"id":31,"key":"dep-on-inactive-false","active":true,"filters":{"groups":[{"properties":[{"key":"30","type":"flag","value":false,"operator":"flag_evaluates_to"}]}]}},
+{"id":32,"key":"dep-on-inactive-true","active":true,"filters":{"groups":[{"properties":[{"key":"30","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}},
+{"id":23,"key":"trans-mid","active":true,"filters":{"groups":[{"properties":[{"key":"1","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}},
+{"id":24,"key":"trans-top","active":true,"filters":{"groups":[{"properties":[{"key":"23","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}},
+{"id":28,"key":"diamond-left","active":true,"filters":{"groups":[{"properties":[{"key":"1","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}},
+{"id":29,"key":"diamond-right","active":true,"filters":{"groups":[{"properties":[{"key":"1","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}},
+{"id":27,"key":"diamond-top","active":true,"filters":{"groups":[{"properties":[{"key":"28","type":"flag","value":true,"operator":"flag_evaluates_to"},{"key":"29","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}}
+]"#)?
+    let empty = std.json.Value.parse("{}")?
+    let response = std.json.Value.parse(flags_response(flags, empty, "user", "", "id", 100))?
+    assert response.get("errorsWhileComputingFlags")?.as_bool() != .Some(true)
+    let entries = response.get("featureFlags")?
+    assert entries.get("dep-true")?.as_bool() == .Some(true)
+    assert entries.get("dep-false-on-base")?.as_bool() == .Some(false)
+    assert entries.get("dep-false-on-off")?.as_bool() == .Some(true)
+    assert entries.get("dep-true-on-var")?.as_bool() == .Some(true)
+    assert entries.get("dep-variant-match")?.as_bool() == .Some(true)
+    assert entries.get("dep-variant-miss")?.as_bool() == .Some(false)
+    assert entries.get("dep-variant-on-bool")?.as_bool() == .Some(false)
+    assert entries.get("dep-false-on-var")?.as_bool() == .Some(false)
+    assert entries.get("dep-variant-on-off")?.as_bool() == .Some(false)
+    assert entries.get("dep-by-key")?.as_bool() == .Some(true)
+    assert entries.get("dep-wrong-op")?.as_bool() == .Some(false)
+    assert entries.get("dep-on-inactive-false")?.as_bool() == .Some(true)
+    assert entries.get("dep-on-inactive-true")?.as_bool() == .Some(false)
+    assert entries.get("trans-top")?.as_bool() == .Some(true)
+    assert entries.get("diamond-top")?.as_bool() == .Some(true)
+    let v2 = std.json.Value.parse(flags_response(flags, empty, "user", "2", "id", 100))?
+    let details = v2.get("flags")?
+    assert details.get("dep-true")?.get("reason")?.get("condition_index")?.as_u64() == .Some(0)
+}
+
+test "PostHog missing cyclic and transitive dependencies fail closed as missing_dependency" {
+    let flags = std.json.Value.parse(r#"[
+{"id":17,"key":"dep-missing","active":true,"filters":{"groups":[{"properties":[{"key":"999","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}},
+{"id":20,"key":"cycle-a","active":true,"filters":{"groups":[{"properties":[{"key":"21","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}},
+{"id":21,"key":"cycle-b","active":true,"filters":{"groups":[{"properties":[{"key":"20","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}},
+{"id":22,"key":"self-dep","active":true,"filters":{"groups":[{"properties":[{"key":"22","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}},
+{"id":26,"key":"trans-missing-mid","active":true,"filters":{"groups":[{"properties":[{"key":"999","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}},
+{"id":25,"key":"trans-missing-top","active":true,"filters":{"groups":[{"properties":[{"key":"26","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}},
+{"id":35,"key":"dep-on-missing-false","active":true,"filters":{"groups":[{"properties":[{"key":"999","type":"flag","value":false,"operator":"flag_evaluates_to"}]}]}}
+]"#)?
+    let empty = std.json.Value.parse("{}")?
+    let legacy = std.json.Value.parse(flags_response(flags, empty, "user", "", "id", 100))?
+    let entries = legacy.get("featureFlags")?
+    for key in ["dep-missing", "cycle-a", "cycle-b", "self-dep", "trans-missing-mid", "trans-missing-top", "dep-on-missing-false"] {
+        assert entries.get(key)?.as_bool() == .Some(false)
+    }
+    let v2 = std.json.Value.parse(flags_response(flags, empty, "user", "2", "id", 100))?
+    let details = v2.get("flags")?
+    for key in ["dep-missing", "cycle-a", "self-dep", "trans-missing-top"] {
+        let detail = details.get(key)?
+        assert detail.get("enabled")?.as_bool() == .Some(false)
+        assert detail.get("reason")?.get("code")?.as_str() == .Some("missing_dependency")
+    }
+    let single = std.json.Value.parse(r#"{"key":"alone","filters":{"groups":[{"properties":[{"key":"1","type":"flag","value":true,"operator":"flag_evaluates_to"}]}]}}"#)?
+    let result = flag_match(single, "user", std.json.Value.parse("{}")?)?
+    assert !result.enabled && result.code == "missing_dependency"
+}
+
+// handler/flags.rs:365-386 collect_excluded_by_tags and cases at 827-882;
+// request field flag_request.rs:150, flag field flag_models.rs:369-376.
+test "PostHog evaluation contexts exclude disjoint flags and seed dependents false" {
+    let flags = std.json.Value.parse(r#"[
+{"id":1,"key":"ctx-flag","active":true,"evaluation_contexts":["app"],"filters":{"groups":[{}]}},
+{"id":2,"key":"plain","active":true,"filters":{"groups":[{}]}},
+{"id":3,"key":"ctx-dep-false","active":true,"filters":{"groups":[{"properties":[{"key":"1","type":"flag","value":false,"operator":"flag_evaluates_to"}]}]}}
+]"#)?
+    let none = std.json.Value.parse(flags_response(flags, std.json.Value.parse("{}")?, "user", "", "id", 100))?
+    let entries = none.get("featureFlags")?
+    assert entries.get("ctx-flag")?.as_bool() == .Some(true)
+    assert entries.get("ctx-dep-false")?.as_bool() == .Some(false)
+    let other = std.json.Value.parse(flags_response(flags, std.json.Value.parse(r#"{"evaluation_contexts":["dashboard"]}"#)?, "user", "", "id", 100))?
+    let entries = other.get("featureFlags")?
+    assert entries.get_view("ctx-flag") is .None
+    assert entries.get("plain")?.as_bool() == .Some(true)
+    assert entries.get("ctx-dep-false")?.as_bool() == .Some(true)
+    let app = std.json.Value.parse(flags_response(flags, std.json.Value.parse(r#"{"evaluation_contexts":["app"]}"#)?, "user", "", "id", 100))?
+    assert app.get("featureFlags")?.get("ctx-flag")?.as_bool() == .Some(true)
+    let alias = std.json.Value.parse(flags_response(flags, std.json.Value.parse(r#"{"evaluation_environments":["app"]}"#)?, "user", "", "id", 100))?
+    assert alias.get("featureFlags")?.get("ctx-flag")?.as_bool() == .Some(true)
 }

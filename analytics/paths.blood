@@ -2,11 +2,13 @@ namespace dashhog
 
 // products/product_analytics/backend/hogql_queries/paths/paths_query_runner.py
 // _get_event_query, construct_event_hogql, paths_per_person_query and to_query.
-// Actor sessions split at a 30 minute gap. Compact adjacent equal path items
+// Actor sessions split at a 30 minute gap (SESSION_TIME_THRESHOLD_DEFAULT_SECONDS),
+// or at the funnel conversion window when funnelPathsFilter is set
+// (get_session_threshold_clause). Compact adjacent equal path items
 // by keeping the last timestamp in the run, as in the pinned query.
 priv fn path_statement(query: std.json.Value, team: str, range: InsightDays) -> str {
     let filter = trend_field(query, "pathsFilter")
-    if !trend_field(query, "funnelPathsFilter").is_null() { return "" }
+    let funnel_filter = trend_field(query, "funnelPathsFilter")
     if !trend_text(filter,"pathsHogQLExpression").is_empty() { return "" }
     // No team-level path cleaning rules are configured in the local workspace.
     let cleaning = trend_field(filter,"localPathCleaningFilters")
@@ -23,6 +25,10 @@ priv fn path_statement(query: std.json.Value, team: str, range: InsightDays) -> 
         if kind == "$$pageview" { conditions.push("event_name = '$$pageview'") }
         else if kind == "$$screen" { conditions.push("event_name = '$$screen'") }
         else if kind == "custom_event" { conditions.push("NOT startsWith(event_name,'$$')") }
+        // PathType.HOGQL adds no event filter upstream (_get_event_query only
+        // builds conditions for pageview/screen/custom); a HogQL expression
+        // itself is rejected above, so the plain event name is the path item.
+        else if kind == "hogql" { continue }
         else { return "" }
     }
     let clause = sql_properties(trend_field(query, "properties"))
@@ -47,16 +53,30 @@ priv fn path_statement(query: std.json.Value, team: str, range: InsightDays) -> 
         groups.push("match(cleaned,replaceAll(regexpQuoteMeta($name),unhex('5c2a'),'.*')),$name")
     }
     let grouped = if groups.is_empty() { "cleaned" } else { "multiIf(${std.text.join(groups,",")},cleaned)" }
-    let exclude = std.json.decode<Vec<str>>(trend_field(filter, "excludeEvents").encode()) ?? []
+    // _get_event_query returns early with no conditions when includeEventTypes
+    // is unset, so excludeEvents is only applied alongside event types.
+    let exclude = if types.is_empty() { [] } else { std.json.decode<Vec<str>>(trend_field(filter, "excludeEvents").encode()) ?? [] }
     for value in exclude {
         let literal = sql_text(value)
         clause.push(if strip { " AND path_item != cutQueryString($literal)" } else { " AND path_item != $literal" })
     }
     let stamp = "toUnixTimestamp64Micro(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC'))"
-    let source = "SELECT ${sql_actor()} AS actor, $stamp AS stamp, JSONExtractString(payload,'event') AS event_name, $item AS cleaned, $grouped AS path_item FROM events_with_people WHERE team_id = '$team' AND (${sql_day(range.tz)}) BETWEEN ${range.first} AND ${range.last} AND event_name != '$$feature_flag_called' $clause"
+    // Funnel paths restrict events to funnel actors around the anchored step
+    // (handle_funnel + funnel_join upstream) and split sessions at the funnel
+    // conversion window instead of the 30 minute threshold.
+    let gap: u64 = 1800000000
+    let from = "events_with_people"
+    if !funnel_filter.is_null() {
+        let window = path_funnel_window(trend_field(funnel_filter, "funnelSource")) ?? return ""
+        let join = path_funnel_join(funnel_filter, team, range, stamp, window) ?? return ""
+        gap = window
+        from = "events_with_people CROSS JOIN (${join.maps}) AS fa"
+        clause.push(" AND ${join.clause}")
+    }
+    let source = "SELECT ${sql_actor()} AS actor, $stamp AS stamp, JSONExtractString(payload,'event') AS event_name, $item AS cleaned, $grouped AS path_item FROM $from WHERE team_id = '$team' AND (${sql_day(range.tz)}) BETWEEN ${range.first} AND ${range.last} AND event_name != '$$feature_flag_called' $clause"
     if range.end is .Some(upper) { source.push(" AND stamp<=${upper.ns / 1000}") }
     let actors = "SELECT arraySort(x -> x.1, groupArray((stamp,path_item))) AS path FROM ($source) GROUP BY actor"
-    let sessions = "SELECT arrayJoin(arraySplit((x,d) -> d >= 1800000000,path,arrayDifference(path.1))) AS steps FROM ($actors)"
+    let sessions = "SELECT arrayJoin(arraySplit((x,d) -> d >= $gap,path,arrayDifference(path.1))) AS steps FROM ($actors)"
     let compact = "SELECT arrayFilter((x,y) -> x.2 != y,steps,arrayPopFront(arrayPushBack(steps.2,''))) AS compact FROM ($sessions)"
     let start = trend_text(filter, "startPoint")
     let end = trend_text(filter, "endPoint")
@@ -82,6 +102,113 @@ priv fn path_statement(query: std.json.Value, team: str, range: InsightDays) -> 
     let having = "HAVING count() >= $minimum"
     if maximum > 0 { having.push(" AND count() <= $maximum") }
     "SELECT src AS source,dst AS target,toUInt32(count()) AS value,avg(elapsed) AS average_conversion_time FROM ($pairs) GROUP BY src,dst $having ORDER BY value DESC,src,dst LIMIT $edges FORMAT JSONEachRow"
+}
+
+// funnel_window_interval_unit_to_sql + funnelWindowInterval (default 14 days),
+// in microseconds. Month uses the local 31 day DATERANGE_MAP convention from
+// funnels.blood rather than a calendar INTERVAL MONTH.
+priv fn path_funnel_window(source: std.json.Value) -> Option<u64> {
+    let filter = trend_field(source, "funnelsFilter")
+    let size = trend_field(filter, "funnelWindowInterval").as_u64() ?? 14
+    let size = if size == 0 { 14 } else { size }
+    let unit = trend_text(filter, "funnelWindowIntervalUnit")
+    let multiplier: u64 = if unit == "second" { 1 }
+        else if unit == "minute" { 60 }
+        else if unit == "hour" { 3600 }
+        else if unit == "day" || unit.is_empty() { 86400 }
+        else if unit == "week" { 604800 }
+        else if unit == "month" { 2678400 }
+        else { return .None }
+    if size > 9223372036854 / multiplier { return .None }
+    let seconds = size * multiplier
+    if seconds > 9223372036854 { return .None }
+    .Some(seconds * 1000000)
+}
+
+priv struct PathFunnelJoin {
+    priv maps: str
+    priv clause: str
+}
+
+// handle_funnel + funnel_join + _funnel_events_join_expr upstream. Funnel actor
+// step timestamps reuse the ordered funnel fold from funnels.blood: best[k] is
+// the timestamp of step k on the actor's deepest path (0 when skipped/missing).
+// Positive funnelStep anchors on that step for actors reaching it; negative
+// funnelStep (drop-off, |step| >= 2) anchors on the previous step for actors
+// whose deepest path ends there, and after_step adds the conversion window.
+// Actors reach the events side as one-row maps cross-joined to the source:
+// ClickHouse rejects the upstream JOIN..ON shape here (correlated subquery).
+// Exclusions, breakdowns, compare periods and unordered funnels are rejected.
+priv fn path_funnel_join(funnel_filter: std.json.Value, team: str, range: InsightDays, stamp: str, window: u64) -> Option<PathFunnelJoin> {
+    let path_type = trend_text(funnel_filter, "funnelPathType")
+    if path_type != "funnel_path_after_step" && path_type != "funnel_path_before_step" && path_type != "funnel_path_between_steps" { return .None }
+    let source = trend_field(funnel_filter, "funnelSource")
+    if trend_text(source, "kind") != "FunnelsQuery" { return .None }
+    let filter = trend_field(source, "funnelsFilter")
+    let order = trend_text(filter, "funnelOrderType")
+    let viz = trend_text(filter, "funnelVizType")
+    if !order.is_empty() && order != "ordered" && order != "strict" { return .None }
+    if !viz.is_empty() && viz != "steps" { return .None }
+    let step_ref = trend_text(filter, "funnelStepReference")
+    if !step_ref.is_empty() && step_ref != "total" && step_ref != "previous" { return .None }
+    let raw_exclusions = trend_field(filter, "exclusions")
+    if !raw_exclusions.is_null() {
+        if !raw_exclusions.is_array() { return .None }
+        let exclusions = std.json.decode<Vec<std.json.Value>>(raw_exclusions.encode()) ?? return .None
+        if !exclusions.is_empty() { return .None }
+    }
+    let keys = funnel_breakdown_keys(trend_field(source, "breakdownFilter")) ?? return .None
+    if !keys.is_empty() { return .None }
+    if trend_field(trend_field(source, "compareFilter"), "compare") == (.Bool { value: true }) { return .None }
+    if !supports_event_filters(trend_field(source, "properties")) { return .None }
+    let join_actor = funnel_actor(source) ?? return .None
+    let series = std.json.decode<Vec<std.json.Value>>(trend_field(source, "series").encode()) ?? return .None
+    let n = series.len()
+    if n < 2 || n > 32 { return .None }
+    let steps: Vec<str> = []
+    let optional: Vec<u64> = []
+    let base: Vec<u64> = []
+    let required: u64 = 0
+    for item in series {
+        base.push(required)
+        if funnel_step_optional(item) {
+            if steps.is_empty() || steps.len()+1 == n || order == "unordered" { return .None }
+            optional.push(steps.len()+1)
+        } else { required = steps.len()+1 }
+        steps.push(funnel_match(item) ?? return .None)
+    }
+    let step = trend_field(funnel_filter, "funnelStep").as_i64() ?? return .None
+    if step == 0 || step == -1 { return .None }
+    let negative = step < 0
+    let magnitude = if negative { (-step).to_u64() } else { step.to_u64() }
+    let anchor = if negative { magnitude - 1 } else { magnitude }
+    if anchor < 1 || magnitude > n { return .None }
+    let between = path_type == "funnel_path_between_steps"
+    if between && anchor < 2 { return .None }
+    let gaps = Vec.filled<str>(n, "0")
+    // f_ prefixes keep these aliases out of the outer paths source scope,
+    // which ClickHouse otherwise treats as correlated/lateral references.
+    let fsource = "SELECT $join_actor AS f_actor,$stamp AS f_stamp,[${std.text.join(steps,",")}] AS f_matches,[${std.text.join(gaps,",")}] AS f_blocked,JSONExtractString(payload,'uuid') AS f_uid FROM events_with_people WHERE team_id='$team' AND (${sql_day(range.tz)}) BETWEEN ${range.first} AND ${range.last}${sql_properties(trend_field(source,"properties"))}"
+    if join_actor != sql_actor() { fsource.push(" AND notEmpty(f_actor)") }
+    if range.start is .Some(lower) { fsource.push(" AND f_stamp>=${lower.ns / 1000}") }
+    if range.end is .Some(upper) { fsource.push(" AND f_stamp<=${upper.ns / 1000}") }
+    let strict = order == "strict"
+    let keep = if strict { "" } else { " WHERE has(f_matches,1) OR has(f_blocked,1)" }
+    let groups = "SELECT f_actor,arraySort(e -> e.1, groupArray((f_stamp,f_matches,f_blocked,[''],f_uid,toUInt8(1)))) AS hits FROM ($fsource)$keep GROUP BY f_actor"
+    let fold = funnel_ordered_fold(window, base, optional, false, strict, 0)
+    let actors_sql = "SELECT f_actor,arrayMap(x -> x.1,f_state.2) AS f_best FROM (SELECT f_actor,$fold AS f_state FROM ($groups))"
+    let anchor_ts = "f_best[$anchor]"
+    let preceding = "arrayReduce('max',arraySlice(f_best,1,${anchor - 1}))"
+    let condition = if negative { "length(f_best)==$anchor AND $anchor_ts!=0" } else { "length(f_best)>=$anchor AND $anchor_ts!=0" }
+    if between { condition.push(" AND $preceding!=0") }
+    let min_ts = if between { preceding.clone() } else { anchor_ts.clone() }
+    let actors = "SELECT f_actor,$anchor_ts AS f_anchor_ts,$min_ts AS f_min_ts FROM ($actors_sql) WHERE $condition"
+    let maps = "SELECT mapFromArrays(groupArray(f_actor),groupArray(f_anchor_ts)) AS fa_anchor,mapFromArrays(groupArray(f_actor),groupArray(f_min_ts)) AS fa_min FROM ($actors)"
+    let event_condition = if between { "mapContains(fa_min,$join_actor) AND stamp>=fa_min[$join_actor] AND stamp<=fa_anchor[$join_actor]" }
+        else if path_type == "funnel_path_before_step" { "mapContains(fa_anchor,$join_actor) AND stamp<=fa_anchor[$join_actor]" }
+        else if negative { "mapContains(fa_anchor,$join_actor) AND stamp>=fa_anchor[$join_actor]+$window" }
+        else { "mapContains(fa_anchor,$join_actor) AND stamp>=fa_anchor[$join_actor]" }
+    .Some(PathFunnelJoin { maps: maps, clause: event_condition })
 }
 
 priv fn path_target(value: str, strip: bool) -> str {
@@ -122,4 +249,71 @@ test "PostHog Paths rejects disconnected edges after edge limit" {
 {"source":"1_A","target":"2_B"}"#
     let response = std.json.Value.parse(path_response(rows, InsightDays { first: 1, last: 2, start: .None, end: .None })?)?
     assert trend_field(response, "results").len() == 2
+}
+
+// test_paths_query_runner_ee.py:3519-3545 FUNNEL_PATH_CASES and
+// test_funnel_paths_session_aggregation (3712): after step 2 only events at or
+// after the step two timestamp survive; before step 1 only events up to step
+// one; between steps 2 brackets events between step one and step two. The
+// funnel window (7 days there) also replaces the 30 minute session gap
+// (get_session_threshold_clause, paths_query_runner.py:607-621).
+test "PostHog funnel paths anchor events on the funnel step timestamps" {
+    let range = InsightDays { first: 1, last: 2, start: .None, end: .None }
+    let source = "\"funnelSource\":{\"kind\":\"FunnelsQuery\",\"series\":[{\"kind\":\"EventsNode\",\"event\":\"step one\"},{\"kind\":\"EventsNode\",\"event\":\"step two\"}],\"funnelsFilter\":{\"funnelAggregateByHogQL\":\"properties.$$session_id\",\"funnelWindowInterval\":7,\"funnelWindowIntervalUnit\":\"day\"}}"
+    let after = std.json.Value.parse("{\"pathsFilter\":{\"includeEventTypes\":[\"$$pageview\",\"custom_event\"]},\"funnelPathsFilter\":{\"funnelPathType\":\"funnel_path_after_step\",$source,\"funnelStep\":2}}")?
+    let statement = path_statement(after, "test", range)
+    assert !statement.is_empty()
+    assert statement.contains("mapContains(fa_anchor")
+    assert statement.contains(">=fa_anchor[")
+    assert statement.contains("length(f_best)>=2")
+    assert statement.contains("d >= 604800000000")
+    let before = std.json.Value.parse("{\"pathsFilter\":{\"includeEventTypes\":[\"$$pageview\",\"custom_event\"]},\"funnelPathsFilter\":{\"funnelPathType\":\"funnel_path_before_step\",$source,\"funnelStep\":1}}")?
+    let statement = path_statement(before, "test", range)
+    assert statement.contains("<=fa_anchor[")
+    assert statement.contains("length(f_best)>=1")
+    let between = std.json.Value.parse("{\"pathsFilter\":{\"includeEventTypes\":[\"$$pageview\",\"custom_event\"]},\"funnelPathsFilter\":{\"funnelPathType\":\"funnel_path_between_steps\",$source,\"funnelStep\":2}}")?
+    let statement = path_statement(between, "test", range)
+    assert statement.contains(">=fa_min[")
+    assert statement.contains("arraySlice(f_best,1,1)")
+}
+
+// Drop-off funnelStep is negative (frontend sends stepNumber * -1): actors who
+// end at the previous step, with after_step events shifted by the window
+// (handle_funnel, paths_query_runner.py:195-196). Step 0 and -1 are invalid
+// upstream, and unsupported funnel shapes reject cleanly.
+test "PostHog funnel paths support drop-off steps and reject invalid shapes" {
+    let range = InsightDays { first: 1, last: 2, start: .None, end: .None }
+    let source = r#""funnelSource":{"kind":"FunnelsQuery","series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"funnelsFilter":{"funnelWindowInterval":7,"funnelWindowIntervalUnit":"day"}}"#
+    let dropoff = std.json.Value.parse("{\"funnelPathsFilter\":{\"funnelPathType\":\"funnel_path_after_step\",$source,\"funnelStep\":-2}}")?
+    let statement = path_statement(dropoff, "test", range)
+    assert !statement.is_empty()
+    assert statement.contains("length(f_best)==1")
+    assert statement.contains("+604800000000")
+    for bad in ["{\"funnelPathsFilter\":{\"funnelPathType\":\"funnel_path_after_step\",$source,\"funnelStep\":0}}",
+        "{\"funnelPathsFilter\":{\"funnelPathType\":\"funnel_path_after_step\",$source,\"funnelStep\":-1}}",
+        "{\"funnelPathsFilter\":{\"funnelPathType\":\"funnel_path_after_step\",$source,\"funnelStep\":3}}",
+        "{\"funnelPathsFilter\":{\"funnelPathType\":\"sideways\",$source,\"funnelStep\":1}}"] {
+        let query = std.json.Value.parse(bad)?
+        assert path_statement(query, "test", range).is_empty()
+    }
+    let unordered = std.json.Value.parse("{\"funnelPathsFilter\":{\"funnelPathType\":\"funnel_path_after_step\",\"funnelSource\":{\"kind\":\"FunnelsQuery\",\"series\":[{\"kind\":\"EventsNode\",\"event\":\"step one\"},{\"kind\":\"EventsNode\",\"event\":\"step two\"}],\"funnelsFilter\":{\"funnelOrderType\":\"unordered\"}},\"funnelStep\":1}}")?
+    assert path_statement(unordered, "test", range).is_empty()
+}
+
+// test_paths_query_runner.py:1059-1088 strip-query-string exclusions keep one
+// /products -> /checkout edge. _get_event_query returns early without event
+// types (paths_query_runner.py:94-95), so exclusions then never apply, and a
+// hogql event type without an expression keeps plain event names instead of
+// rejecting (PathType.HOGQL, schema_enums.py:2718-2722).
+test "PostHog Paths exclusions need event types and hogql type needs no expression" {
+    let range = InsightDays { first: 1, last: 2, start: .None, end: .None }
+    let stripped = std.json.Value.parse("{\"pathsFilter\":{\"includeEventTypes\":[\"$$pageview\"],\"stripQueryString\":true,\"excludeEvents\":[\"/spam?ref=ad\"]}}")?
+    let statement = path_statement(stripped, "test", range)
+    assert statement.contains("path_item !=") && statement.contains("cutQueryString")
+    let untyped = std.json.Value.parse(r#"{"pathsFilter":{"excludeEvents":["/spam"]}}"#)?
+    assert !path_statement(untyped, "test", range).contains("path_item !=")
+    let hogql = std.json.Value.parse(r#"{"pathsFilter":{"includeEventTypes":["hogql"]}}"#)?
+    assert !path_statement(hogql, "test", range).is_empty()
+    let expression = std.json.Value.parse("{\"pathsFilter\":{\"includeEventTypes\":[\"hogql\"],\"pathsHogQLExpression\":\"properties.$$current_url\"}}")?
+    assert path_statement(expression, "test", range).is_empty()
 }

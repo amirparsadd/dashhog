@@ -15,6 +15,11 @@ priv struct DailyPlan {
     priv names: Vec<str>
     priv criteria_op: str = ""
     priv criteria_value: i64 = -1
+    // Bounded breakdown subset (see trends_breakdown_spec). "" = no breakdown.
+    priv breakdown_prop: str = ""
+    priv breakdown_limit: u64 = 25
+    priv formulas: Vec<str> = []
+    priv formula_names: Vec<str> = []
 }
 
 priv fn daily_plan(query: std.json.Value, today: i64) -> Option<DailyPlan> {
@@ -39,7 +44,15 @@ priv fn daily_plan(query: std.json.Value, today: i64) -> Option<DailyPlan> {
     let cumulative = false
     let criteria_op = ""
     let criteria_value: i64 = -1
+    let breakdown_prop = ""
+    let breakdown_limit: u64 = 25
+    let formulas: Vec<str> = []
+    let formula_names: Vec<str> = []
     if sticky {
+        // Breakdowns/formulae are trends-only in this port; stickiness keeps
+        // its existing rejection of unsupported extras (clean None).
+        let spec = trends_breakdown_spec(query) ?? return .None
+        if !spec.prop.is_empty() { return .None }
         let filter = trend_field(query, "stickinessFilter")
         cumulative = trend_text(filter, "computedAs") == "cumulative"
         if !weekdays.is_empty() { return .None }
@@ -55,9 +68,12 @@ priv fn daily_plan(query: std.json.Value, today: i64) -> Option<DailyPlan> {
         let display = trend_text(filter, "display")
         cumulative = display == "ActionsLineGraphCumulative"
         if !display.is_empty() && !cumulative && display != "ActionsLineGraph" && display != "ActionsBar" { return .None }
-        if !trend_empty(trend_field(filter, "formulaNodes")) || !trend_empty(trend_field(filter, "formulas")) || !trend_text(filter, "formula").is_empty() { return .None }
-        let breakdown = trend_field(query, "breakdownFilter")
-        if !trend_empty(trend_field(breakdown, "breakdown")) || !trend_empty(trend_field(breakdown, "breakdowns")) { return .None }
+        let parsed_formulas = trend_formulas(filter) ?? return .None
+        formulas = parsed_formulas.formulas
+        formula_names = parsed_formulas.names
+        let spec = trends_breakdown_spec(query) ?? return .None
+        breakdown_prop = spec.prop
+        breakdown_limit = spec.limit
     }
     let items = std.json.decode<Vec<std.json.Value>>(trend_field(query, "series").encode()) ?? return .None
     if items.is_empty() || items.len() > 100 { return .None }
@@ -73,11 +89,90 @@ priv fn daily_plan(query: std.json.Value, today: i64) -> Option<DailyPlan> {
         if sticky && math == "hogql" { return .None }
         if !sticky && !math.is_empty() && math != "total" && math != "dau" && math != "weekly_active" && math != "monthly_active" && math != "unique_session" && math != "unique_group" { return .None }
     }
-    .Some(DailyPlan { first, last, width, series: items, filters, weekdays, sticky, cumulative, names, criteria_op, criteria_value })
+    // Validate formulae against the real series count (letters A.. = series order).
+    for formula in formulas.clone() {
+        if formula_eval(formula, Vec.filled<f64>(items.len(), 0.0)) is .None { return .None }
+    }
+    .Some(DailyPlan { first, last, width, series: items, filters, weekdays, sticky, cumulative, names, criteria_op, criteria_value, breakdown_prop, breakdown_limit, formulas, formula_names })
 }
 
 priv fn day_slots(plan: DailyPlan) -> u64 {
     (plan.last - plan.first).to_u64() / plan.width + 1
+}
+
+priv struct BreakdownSpec {
+    priv prop: str
+    priv limit: u64
+}
+
+// Bounded single-property event breakdown (products/product_analytics/backend/
+// hogql_queries/trends/breakdown.py, Breakdown._get_breakdown_col_expr +
+// get_replace_null_values_transform): the property value is stringified,
+// truncated to BREAKDOWN_VALUE_MAX_LENGTH=400 (posthog/hogql/constants.py:81)
+// and empty/missing values become BREAKDOWN_NULL_STRING_LABEL
+// ($$_posthog_breakdown_null_$$, hogql_queries/utils/breakdowns.py:7).
+// Accepted shapes: breakdownFilter.breakdown (string) or a single-element
+// breakdowns[] {property,type:"event"} (upstream treats len-1 breakdowns as
+// the single-breakdown equivalent, trends_query_runner.py has_breakdown_filter).
+// breakdownType/breakdown_type must be "" or "event"; person/group/cohort/
+// element/hogql/histogram/multi-property breakdowns are explicit rejects.
+// Limit: upstream BREAKDOWN_VALUES_LIMIT=25 (hogql/constants.py:79) via
+// TrendsQueryBuilder._get_breakdown_limit (trends_query_builder.py:635); a
+// request breakdown_limit/breakdownLimit in 1..=25 overrides, else reject.
+// aggregation_breakdown_index/aggregationBreakdownIndex is not a pinned
+// BreakdownFilter field (posthog/schema.py:5695); accept 0/null, reject rest.
+priv fn trends_breakdown_spec(query: std.json.Value) -> Option<BreakdownSpec> {
+    let filter = trend_field(query, "breakdownFilter")
+    if filter.is_null() { return .Some(BreakdownSpec { prop: "", limit: 25 }) }
+    let prop = ""
+    let multi = trend_field(filter, "breakdowns")
+    if !trend_empty(multi) {
+        let items: Vec<std.json.Value> = std.json.decode(multi.encode()) ?? return .None
+        if items.len() != 1 { return .None }
+        let item = items[0].clone()
+        prop = trend_text(item, "property")
+        let typ = trend_text(item, "type")
+        if typ != "" && typ != "event" { return .None }
+        if !trend_text(filter, "breakdown").is_empty() { return .None }
+        let btype = trend_text(filter, "breakdownType")
+        if btype != "" && btype != "event" { return .None }
+        let btype2 = trend_text(filter, "breakdown_type")
+        if btype2 != "" && btype2 != "event" { return .None }
+    } else if !trend_field(filter, "breakdown").is_null() {
+        prop = trend_text(filter, "breakdown")
+        // Non-string breakdowns (cohort id lists, numbers) are outside the subset.
+        if prop.is_empty() { return .None }
+        let btype = trend_text(filter, "breakdownType")
+        if btype != "" && btype != "event" { return .None }
+        let btype2 = trend_text(filter, "breakdown_type")
+        if btype2 != "" && btype2 != "event" { return .None }
+    }
+    if prop.is_empty() { return .Some(BreakdownSpec { prop: "", limit: 25 }) }
+    if prop.len() > 256 { return .None }
+    if trend_field(filter, "breakdown_hide_other_aggregation") == (.Bool { value: true }) { return .None }
+    if !trend_field(filter, "breakdown_histogram_bin_count").is_null() { return .None }
+    if trend_field(filter, "breakdown_normalize_url") == (.Bool { value: true }) { return .None }
+    if trend_field(filter, "breakdown_path_cleaning") == (.Bool { value: true }) { return .None }
+    for key in ["aggregation_breakdown_index", "aggregationBreakdownIndex"] {
+        let agg = trend_field(filter, key)
+        if !agg.is_null() && agg.as_u64() != .Some(0) { return .None }
+    }
+    let limit: u64 = 25
+    let raw_limit = trend_field(filter, "breakdown_limit")
+    let raw_limit = if raw_limit.is_null() { trend_field(filter, "breakdownLimit") } else { raw_limit }
+    if !raw_limit.is_null() {
+        limit = raw_limit.as_u64() ?? return .None
+        if limit == 0 || limit > 25 { return .None }
+    }
+    .Some(BreakdownSpec { prop, limit })
+}
+
+// trends/breakdown.py Breakdown.get_replace_null_values_transform, event branch:
+// ifNull(nullIf(left(toString(prop), 400), ''), null_label) over the JSON payload.
+priv fn trend_breakdown_expr(prop: str) -> str {
+    let key = sql_text(prop)
+    let nil = sql_text(trend_breakdown_null())
+    "ifNull(nullIf(left(JSONExtractString(payload,'properties',$key),400),''),$nil)"
 }
 
 // Only fixed operators and typed integers are interpolated as syntax.
@@ -290,24 +385,57 @@ priv fn daily_sql(plan: DailyPlan, team: str, index: u64, action_clause: str, tz
     let earliest = first - window + 1
     predicate.push(" AND ($day) BETWEEN $earliest AND $last")
     let bucket = "($day) - ($first)"
+    let bd_enabled = !plan.breakdown_prop.is_empty()
+    let bd = if bd_enabled { trend_breakdown_expr(plan.breakdown_prop) } else { "" }
     if math.is_empty() || math == "total" {
-        return "SELECT $index, $bucket AS bucket, count() FROM events WHERE $predicate GROUP BY bucket"
+        if !bd_enabled {
+            return "SELECT $index, $bucket AS bucket, count() FROM events WHERE $predicate GROUP BY bucket"
+        }
+        return trend_breakdown_wrap(plan, "SELECT $index AS idx, $bucket AS bucket, count() AS cnt, $bd AS bv FROM events WHERE $predicate GROUP BY bucket, bv")
     }
     predicate.push(" AND $actor != ''")
     if plan.cumulative && (math == "dau" || math == "unique_group") {
-        let actors = "SELECT min($bucket) AS bucket FROM events_with_people WHERE $predicate GROUP BY $actor"
-        return "SELECT $index, bucket, count() FROM ($actors) GROUP BY bucket"
+        if !bd_enabled {
+            let actors = "SELECT min($bucket) AS bucket FROM events_with_people WHERE $predicate GROUP BY $actor"
+            return "SELECT $index, bucket, count() FROM ($actors) GROUP BY bucket"
+        }
+        let actors = "SELECT min($bucket) AS bucket, $bd AS bv FROM events_with_people WHERE $predicate GROUP BY $actor, bv"
+        return trend_breakdown_wrap(plan, "SELECT $index AS idx, bucket, count() AS cnt, bv FROM ($actors) GROUP BY bucket, bv")
     }
     if window > 1 {
         bucket.push(" + toInt64(delta)")
-        return "SELECT $index, $bucket AS bucket, uniqExact($actor) FROM events_with_people ARRAY JOIN range($window) AS delta WHERE $predicate AND bucket BETWEEN 0 AND ${last - first} GROUP BY bucket"
+        if !bd_enabled {
+            return "SELECT $index, $bucket AS bucket, uniqExact($actor) FROM events_with_people ARRAY JOIN range($window) AS delta WHERE $predicate AND bucket BETWEEN 0 AND ${last - first} GROUP BY bucket"
+        }
+        return trend_breakdown_wrap(plan, "SELECT $index AS idx, $bucket AS bucket, uniqExact($actor) AS cnt, $bd AS bv FROM events_with_people ARRAY JOIN range($window) AS delta WHERE $predicate AND bucket BETWEEN 0 AND ${last - first} GROUP BY bucket, bv")
     }
-    "SELECT $index, $bucket AS bucket, uniqExact($actor) FROM events_with_people WHERE $predicate GROUP BY bucket"
+    if !bd_enabled {
+        return "SELECT $index, $bucket AS bucket, uniqExact($actor) FROM events_with_people WHERE $predicate GROUP BY bucket"
+    }
+    trend_breakdown_wrap(plan, "SELECT $index AS idx, $bucket AS bucket, uniqExact($actor) AS cnt, $bd AS bv FROM events_with_people WHERE $predicate GROUP BY bucket, bv")
+}
+
+// TrendsQueryBuilder breakdown ranking (trends_query_builder.py:137-258):
+// rank values by summed count desc (value asc tie-break), keep the top
+// limit-1 (default limit 25, so at most 24 named values plus one Other
+// series = 25 entries, matching test_trends.py::test_breakdown_filtering_limit
+// expecting len==25), merge the rest into BREAKDOWN_OTHER_STRING_LABEL.
+// The value travels hex-encoded so arbitrary bytes survive TabSeparatedRaw.
+priv fn trend_breakdown_wrap(plan: DailyPlan, core: str) -> str {
+    let keep = if plan.breakdown_limit == 0 { 24 } else { plan.breakdown_limit - 1 }
+    let other = sql_text(trend_breakdown_other())
+    "SELECT idx, bucket, cnt, hex(bv) AS bv FROM (WITH raw AS ($core), totals AS (SELECT bv, sum(cnt) AS tot FROM raw GROUP BY bv), ranked AS (SELECT bv, row_number() OVER (ORDER BY tot DESC, bv ASC) AS r FROM totals) SELECT raw.idx AS idx, raw.bucket AS bucket, sum(raw.cnt) AS cnt, if(ranked.r <= $keep, raw.bv, $other) AS bv FROM raw JOIN ranked ON raw.bv = ranked.bv GROUP BY idx, bucket, bv)"
 }
 
 priv struct GroupedCounts {
     priv counts: Vec<u64>
     priv names: Vec<str>
+    // Breakdown layout (when plan.breakdown_prop != ""): counts are indexed
+    // ((series * breakdown_limit) + slot) * day_slots + bucket, and
+    // breakdown_values[series * breakdown_limit + slot] holds the slot's
+    // value ("" = unused slot). Empty for plain/sticky queries.
+    priv breakdown_values: Vec<str> = []
+    priv breakdown_limit: u64 = 25
 }
 
 priv fn grouped_counts(server: Server, plan: DailyPlan) -> GroupedCounts needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
@@ -335,12 +463,16 @@ priv fn grouped_counts(server: Server, plan: DailyPlan) -> GroupedCounts needs {
             clauses.push("")
         }
     }
-    let resolved = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names, criteria_op: plan.criteria_op.clone(), criteria_value: plan.criteria_value }
+    let resolved = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names, criteria_op: plan.criteria_op.clone(), criteria_value: plan.criteria_value, breakdown_prop: plan.breakdown_prop.clone(), breakdown_limit: plan.breakdown_limit, formulas: plan.formulas.clone(), formula_names: plan.formula_names.clone() }
     let parts: Vec<str> = []
     for index in 0..resolved.series.len() { parts.push(daily_sql(resolved, team, index, clauses[index], server.tz)) }
     let statement = std.text.join(parts, " UNION ALL ")
     let rows = sql(server.db, "$statement FORMAT TabSeparatedRaw")?
-    GroupedCounts { counts: decode_counts(rows, resolved.series.len(), day_slots(resolved))?, names: resolved.names.clone() }
+    if resolved.breakdown_prop.is_empty() {
+        return GroupedCounts { counts: decode_counts(rows, resolved.series.len(), day_slots(resolved))?, names: resolved.names.clone(), breakdown_values: [], breakdown_limit: 25 }
+    }
+    let decoded = decode_breakdown_counts(rows, resolved.series.len(), day_slots(resolved), resolved.breakdown_limit)?
+    GroupedCounts { counts: decoded.counts, names: resolved.names.clone(), breakdown_values: decoded.values, breakdown_limit: resolved.breakdown_limit }
 }
 
 priv fn decode_counts(rows: str, size: u64, n: u64) -> Vec<u64> fails { std.Malformed } {
@@ -357,7 +489,109 @@ priv fn decode_counts(rows: str, size: u64, n: u64) -> Vec<u64> fails { std.Malf
     counts
 }
 
+priv struct BreakdownDecode {
+    priv counts: Vec<u64>
+    priv values: Vec<str>
+}
+
+// Rows are (series, bucket, count, hex(breakdown_value)) from trend_breakdown_wrap.
+// Slots are assigned per series in first-appearance order; exceeding the
+// per-series limit (SQL should already cap at limit-1 named + Other) fails.
+priv fn decode_breakdown_counts(rows: str, size: u64, n: u64, limit: u64) -> BreakdownDecode fails { std.Malformed } {
+    let stride = if limit == 0 { 25 } else { limit }
+    let counts = Vec.filled<u64>(size * stride * n, 0)
+    let values = Vec.filled<str>(size * stride, "")
+    for row in rows.lines() {
+        if row.is_empty() { continue }
+        let fields = row.split("\t")
+        if fields.len() != 4 { fail std.Malformed { at: 0 } }
+        let series = std.num.parse_u64(fields[0]) ?? fail std.Malformed { at: 0 }
+        let bucket = std.num.parse_u64(fields[1]) ?? fail std.Malformed { at: 0 }
+        let cnt = std.num.parse_u64(fields[2]) ?? fail std.Malformed { at: 0 }
+        if series >= size || bucket >= n { fail std.Malformed { at: 0 } }
+        let bytes = cookieless_hex_decode(fields[3].clone())
+        if bytes.is_empty() { fail std.Malformed { at: 0 } }
+        let value = std.text.from_utf8_slice(bytes.view_of()) ?? fail std.Malformed { at: 0 }
+        let base = series * stride
+        let slot: u64 = stride
+        for candidate in 0..stride {
+            if values[base + candidate].is_empty() || values[base + candidate] == value {
+                slot = candidate
+                break
+            }
+        }
+        if slot == stride { fail std.Malformed { at: 0 } }
+        values[base + slot] = value
+        let at = (base + slot) * n + bucket
+        counts[at] = counts[at] + cnt
+    }
+    BreakdownDecode { counts, values }
+}
+
 priv fn daily_response(plan: DailyPlan, counts: Vec<u64>) -> str {
     if plan.sticky { return stickiness_response(plan, counts) }
+    if !plan.formulas.is_empty() && plan.breakdown_prop.is_empty() {
+        return trends_formula_response(plan, counts, [], 25)
+    }
+    // Breakdown values cannot travel in the plain counts vec; the grouped
+    // entry point below carries them. "" = unsupported via this entry point.
+    if !plan.breakdown_prop.is_empty() { return "" }
     trends_response(plan, counts)
+}
+
+// WIRING (outside this change's two files): analytics/insights.blood
+// run_insight reconstructs DailyPlan from grouped.names and calls
+// daily_response(plan, grouped.counts), which drops breakdown_prop/formulas
+// (struct defaults) and the breakdown values. It should instead preserve
+// breakdown_prop/breakdown_limit/formulas/formula_names on reconstruction
+// and call daily_response_grouped(plan, grouped).
+// TrendsQueryBuilder._inner_select_query breakdown grouping +
+// trend_breakdown_wrap ranking: top limit-1 values by summed count, the
+// rest merged into the Other sentinel, values hex-encoded for transport.
+test "PostHog breakdown SQL groups and ranks by value" {
+    let query = std.json.Value.parse(r#"{"kind":"TrendsQuery","dateRange":{"date_from":"2020-01-01","date_to":"2020-01-03"},"series":[{"kind":"EventsNode","event":"sign up","math":"dau"}],"breakdownFilter":{"breakdown":"$browser"}}"#)?
+    let plan = daily_plan(query, 0) ?? fail std.Malformed { at: 0 }
+    let dau_sql = daily_sql(plan, "team", 0, "", "UTC")
+    assert dau_sql.contains("uniqExact")
+    assert dau_sql.contains("GROUP BY bucket, bv")
+    assert dau_sql.contains("row_number() OVER (ORDER BY tot DESC, bv ASC)")
+    assert dau_sql.contains("hex(bv)")
+    assert dau_sql.contains("JSONExtractString(payload,'properties'")
+    assert dau_sql.contains("nullIf(left(")
+
+    let total_query = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"sign up"}],"breakdownFilter":{"breakdown":"$browser"}}"#)?
+    let total_plan = daily_plan(total_query, 0) ?? fail std.Malformed { at: 0 }
+    let total_sql = daily_sql(total_plan, "team", 0, "", "UTC")
+    assert total_sql.contains("count() AS cnt")
+    assert total_sql.contains("FROM events WHERE")
+
+    let plain_query = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"sign up","math":"dau"}]}"#)?
+    let plain_plan = daily_plan(plain_query, 0) ?? fail std.Malformed { at: 0 }
+    assert daily_sql(plain_plan, "team", 0, "", "UTC").contains("row_number()") == false
+}
+
+// test_trends.py:5248 test_breakdown_filtering_limit expects 25 entries at
+// the default limit; decode enforces the per-series slot cap.
+test "PostHog breakdown decode assigns slots and caps values" {
+    let decoded = decode_breakdown_counts("0\t1\t3\t4c6f6e646f6e\n0\t1\t2\t5061726973\n0\t2\t1\t4c6f6e646f6e\n", 1, 3, 2)?
+    assert decoded.values[0] == "London"
+    assert decoded.values[1] == "Paris"
+    assert decoded.counts[1] == 3
+    assert decoded.counts[4] == 2
+    assert decoded.counts[2] == 1
+    assert (try decode_breakdown_counts("0\t0\t1\t41\n0\t0\t1\t42\n", 1, 3, 1)).is_err()
+    assert (try decode_breakdown_counts("0\t0\t1\t\n", 1, 3, 2)).is_err()
+    assert (try decode_breakdown_counts("0\t0\t1\n", 1, 3, 2)).is_err()
+}
+
+priv fn daily_response_grouped(plan: DailyPlan, grouped: GroupedCounts) -> str {
+    if plan.sticky { return stickiness_response(plan, grouped.counts) }
+    let resolved = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names: grouped.names.clone(), criteria_op: plan.criteria_op.clone(), criteria_value: plan.criteria_value, breakdown_prop: plan.breakdown_prop.clone(), breakdown_limit: plan.breakdown_limit, formulas: plan.formulas.clone(), formula_names: plan.formula_names.clone() }
+    if !resolved.formulas.is_empty() {
+        return trends_formula_response(resolved, grouped.counts, grouped.breakdown_values, grouped.breakdown_limit)
+    }
+    if !resolved.breakdown_prop.is_empty() {
+        return trends_breakdown_response(resolved, grouped.counts, grouped.breakdown_values, grouped.breakdown_limit)
+    }
+    trends_response(resolved, grouped.counts)
 }

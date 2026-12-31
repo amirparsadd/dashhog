@@ -4,6 +4,14 @@ namespace dashhog
 // and products/product_analytics/backend/{models,presentation}/insight.py at
 // verify/posthog.rev. Keep placement identity across removal and re-addition.
 // Composite FKs also enforce scope for writes outside the HTTP handler.
+// Sharing (posthog/api/sharing.py + posthog/models/sharing_configuration.py at
+// the pin): upstream keeps a SharingConfiguration row per resource with a
+// plaintext unique access_token, enabled flag, settings, password_required and
+// SharePassword rows. DashHog folds that one dashboard row into
+// posthog_dashboard: only SHA-256 digests of the share token (current and the
+// pre-refresh grace token) and of the 24h password unlock token are stored,
+// plus one Django-PBKDF2 share-password hash. Raw tokens are returned exactly
+// once, by the authenticated enable/refresh response that minted them.
 priv fn dashboard_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     let _ = pg_query(pg, """
     BEGIN;
@@ -19,8 +27,22 @@ priv fn dashboard_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sy
         customization jsonb NOT NULL DEFAULT '{}', breakdown_colors jsonb DEFAULT '[]',
         quick_filter_ids jsonb DEFAULT '[]', tags jsonb NOT NULL DEFAULT '[]',
         creation_mode varchar(16) NOT NULL DEFAULT 'default',
+        share_token_hash text, share_token_prev_hash text,
+        share_token_prev_expires_at timestamptz,
+        share_enabled boolean NOT NULL DEFAULT false,
+        share_password_hash text, share_password_required boolean NOT NULL DEFAULT false,
+        share_settings jsonb, share_unlock_hash text, share_unlock_expires_at timestamptz,
         UNIQUE(team_id,id)
     );
+    ALTER TABLE posthog_dashboard ADD COLUMN IF NOT EXISTS share_token_hash text;
+    ALTER TABLE posthog_dashboard ADD COLUMN IF NOT EXISTS share_token_prev_hash text;
+    ALTER TABLE posthog_dashboard ADD COLUMN IF NOT EXISTS share_token_prev_expires_at timestamptz;
+    ALTER TABLE posthog_dashboard ADD COLUMN IF NOT EXISTS share_enabled boolean NOT NULL DEFAULT false;
+    ALTER TABLE posthog_dashboard ADD COLUMN IF NOT EXISTS share_password_hash text;
+    ALTER TABLE posthog_dashboard ADD COLUMN IF NOT EXISTS share_password_required boolean NOT NULL DEFAULT false;
+    ALTER TABLE posthog_dashboard ADD COLUMN IF NOT EXISTS share_settings jsonb;
+    ALTER TABLE posthog_dashboard ADD COLUMN IF NOT EXISTS share_unlock_hash text;
+    ALTER TABLE posthog_dashboard ADD COLUMN IF NOT EXISTS share_unlock_expires_at timestamptz;
     CREATE TABLE IF NOT EXISTS posthog_insight (
         id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
         team_id bigint NOT NULL REFERENCES posthog_team,
@@ -67,9 +89,16 @@ priv fn dashboard_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sy
       LEFT JOIN saved_insights i ON (i.team_id,i.id)=(t.team_id,t.insight_id)
       LEFT JOIN posthog_text x ON (x.team_id,x.id)=(t.team_id,t.text_id)
       WHERE t.deleted IS NOT TRUE AND (t.insight_id IS NULL OR NOT i.deleted);
+    -- is_shared mirrors Dashboard.is_sharing_enabled (dashboards backend
+    -- models/dashboard.py:126-129) over the folded sharing row. Every secret
+    -- share column is stripped so token/password/unlock digests never ride
+    -- the authenticated dashboard payloads either.
     CREATE OR REPLACE VIEW dashboard_records AS
-      SELECT d.team_id,d.id,d.deleted,to_jsonb(d) ||
-        jsonb_build_object('created_by',author,'user_access_level','admin','is_shared',false,
+      SELECT d.team_id,d.id,d.deleted,
+        (to_jsonb(d)-ARRAY['team_id','share_token_hash','share_token_prev_hash',
+          'share_token_prev_expires_at','share_enabled','share_password_hash',
+          'share_password_required','share_settings','share_unlock_hash','share_unlock_expires_at']) ||
+        jsonb_build_object('created_by',author,'user_access_level','admin','is_shared',d.share_enabled,
             'last_refresh',null,'last_accessed_at',null,'last_viewed_at',null,
             'folder',null,'file_system_id',null,'file_system_path',null) doc
       FROM posthog_dashboard d CROSS JOIN dashboard_author;
@@ -199,7 +228,10 @@ priv fn dashboard_write_sql() -> str {
                 UPDATE posthog_dashboardtile SET deleted=false WHERE team_id=tid AND dashboard_id=d.id;
             END IF;
         END IF;
-        SELECT * INTO d FROM jsonb_populate_record(d,patch-ARRAY['id','team_id','created_at','creation_mode']);
+        SELECT * INTO d FROM jsonb_populate_record(d,patch-ARRAY['id','team_id','created_at','creation_mode',
+            'share_token_hash','share_token_prev_hash','share_token_prev_expires_at','share_enabled',
+            'share_password_hash','share_password_required','share_settings','share_unlock_hash',
+            'share_unlock_expires_at']);
         IF jsonb_typeof(d.filters)<>'object' OR jsonb_typeof(d.variables)<>'object'
             OR jsonb_typeof(d.customization)<>'object' OR jsonb_typeof(d.breakdown_colors)<>'array'
             OR jsonb_typeof(d.quick_filter_ids)<>'array' THEN RAISE invalid_parameter_value; END IF;

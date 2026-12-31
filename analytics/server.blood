@@ -334,6 +334,8 @@ priv fn route(fd: std.os.Fd, base: Server, req: Request) needs { std.sys.Env, st
         }
         return scoped_route(fd, server, req)?
     }
+    let shared = dashboard_shared_api(base, req) ?? return reply(fd, 503, "{}")?
+    if shared is .Some(res) { return reply(fd, res.status, res.body)? }
     if path == "/_ready" || path == "/_health" { return scoped_route(fd,base,req)? }
     let web = base.web
     if path.starts_with("/static/") {
