@@ -27,7 +27,7 @@ priv fn run_insight(server: Server, body: str) -> str needs { std.sys.Clock, std
         parsed.to_i64()
     }
     if kind == "HogQLQuery" {
-        let .Some(plan) = hog_plan(query,sql_team(server)?,server.team_id,today,server.tz) else { return "" }
+        let .Some(plan) = hog_plan(query,sql_team(server)?,server.team_id,today,server.tz,server.week_start) else { return "" }
         return hog_response(plan,sql(server.db,plan.sql)?)
     }
     if kind == "LifecycleQuery" || kind == "PathsQuery" || kind == "FunnelsQuery" {
