@@ -48,7 +48,7 @@ priv fn hog_lex(source: str) -> Option<Vec<str>> {
                 }
             }
         } else {
-            if c > 127 || !"(),.=<>!;{}*-".contains(source[start..i]) { return .None }
+            if c > 127 || !"(),.=<>!;{}*-+/%[]".contains(source[start..i]) { return .None }
             if (c == 60 || c == 62 || c == 33) && i < source.len() && std.text.byte(source,i) == 61 { i += 1 }
         }
         if tokens.len() >= 512 { return .None }
@@ -76,10 +76,234 @@ priv fn hog_name(token: str) -> Option<str> {
 }
 
 priv fn hog_expr(mut p: HogParser, depth: u64) -> Option<str> {
+    hog_addsub(mut p,depth)
+}
+
+// Arithmetic layers. Every operator is emitted from a fixed template around
+// parsed operands; nothing user-supplied reaches the SQL text.
+priv fn hog_addsub(mut p: HogParser, depth: u64) -> Option<str> {
+    if depth > 12 { return .None }
+    let left = hog_muldiv(mut p,depth) ?? return .None
+    loop {
+        if hog_eat(mut p,"+") {
+            let right = hog_muldiv(mut p,depth) ?? return .None
+            left = "($left + $right)"
+        } else if hog_eat(mut p,"-") {
+            let right = hog_muldiv(mut p,depth) ?? return .None
+            left = "($left - $right)"
+        } else { break }
+    }
+    .Some(left)
+}
+
+priv fn hog_muldiv(mut p: HogParser, depth: u64) -> Option<str> {
+    if depth > 12 { return .None }
+    let left = hog_primary(mut p,depth) ?? return .None
+    loop {
+        if hog_eat(mut p,"*") {
+            let right = hog_primary(mut p,depth) ?? return .None
+            left = "($left * $right)"
+        } else if hog_eat(mut p,"/") {
+            let right = hog_primary(mut p,depth) ?? return .None
+            left = "($left / $right)"
+        } else if hog_eat(mut p,"%") {
+            let right = hog_primary(mut p,depth) ?? return .None
+            left = "($left % $right)"
+        } else { break }
+    }
+    .Some(left)
+}
+
+// Full scalar expression: NOT, comparisons, IN lists and IS NULL on top of
+// arithmetic. Used for SELECT/GROUP/ORDER items and function arguments;
+// WHERE predicates keep their own AND/OR loop (hog_predicate).
+priv fn hog_full(mut p: HogParser, depth: u64) -> Option<str> {
+    if depth > 12 { return .None }
+    if hog_eat(mut p,"NOT") {
+        let inner = hog_full(mut p,depth+1) ?? return .None
+        return .Some("(NOT $inner)")
+    }
+    let left = hog_expr(mut p,depth) ?? return .None
+    if hog_eat(mut p,"IS") {
+        let neg = hog_eat(mut p,"NOT")
+        if !hog_eat(mut p,"NULL") { return .None }
+        return .Some(if neg { "($left IS NOT NULL)" } else { "($left IS NULL)" })
+    }
+    let up = std.text.ascii_upper_str(hog_peek(p))
+    let neg = false
+    if up == "IN" { p.pos += 1 }
+    else if up == "NOT" && p.pos+1 < p.tokens.len() && std.text.ascii_upper_str(p.tokens[p.pos+1]) == "IN" { p.pos += 2; neg = true }
+    if up == "IN" || neg {
+        if !hog_eat(mut p,"(") { return .None }
+        let items: Vec<str> = []
+        loop {
+            if items.len() >= 64 { return .None }
+            items.push(hog_expr(mut p,depth+1) ?? return .None)
+            if !hog_eat(mut p,",") { break }
+        }
+        if !hog_eat(mut p,")") { return .None }
+        let joined = std.text.join(items,",")
+        return .Some(if neg { "($left NOT IN ($joined))" } else { "($left IN ($joined))" })
+    }
+    if up == "NOT" && p.pos+1 < p.tokens.len() && (std.text.ascii_upper_str(p.tokens[p.pos+1]) == "LIKE" || std.text.ascii_upper_str(p.tokens[p.pos+1]) == "ILIKE") {
+        let op = std.text.ascii_upper_str(p.tokens[p.pos+1])
+        p.pos += 2
+        let right = hog_expr(mut p,depth) ?? return .None
+        return .Some("($left NOT $op $right)")
+    }
+    let operators: Vec<str> = ["=","!=","<",">","<=",">=","LIKE","ILIKE"]
+    if operators.contains(up) {
+        p.pos += 1
+        let right = hog_expr(mut p,depth) ?? return .None
+        return .Some("($left $up $right)")
+    }
+    .Some(left)
+}
+
+priv fn hog_args(mut p: HogParser, depth: u64, min_args: u64, max_args: u64) -> Option<Vec<str>> {
+    let args: Vec<str> = []
+    loop {
+        if args.len() >= max_args { return .None }
+        args.push(hog_full(mut p,depth) ?? return .None)
+        if !hog_eat(mut p,",") { break }
+    }
+    if args.len() < min_args { return .None }
+    if !hog_eat(mut p,")") { return .None }
+    .Some(args)
+}
+
+// Canonical emitted name for a user function name, case-insensitively.
+// Upstream mappings with HogQL-side names: toInt/toFloat canonicalize to the
+// *OrNull ClickHouse forms (like the pre-existing toFloat64OrNull emission),
+// left/right to leftUTF8/rightUTF8, countDistinct to uniqExact.
+priv fn hog_emit_name(name: str) -> str {
+    let n = std.text.ascii_lower_str(name)
+    if n == "count" { return "count" }
+    if n == "countdistinct" { return "uniqExact" }
+    if n == "uniq" || n == "uniqexact" || n == "lower" || n == "upper" || n == "tostring" || n == "length" || n == "min" || n == "max" || n == "avg" || n == "sum" || n == "median" || n == "any" || n == "abs" || n == "empty" || n == "notempty" || n == "trimleft" || n == "trimright" || n == "tonullable" || n == "arrayjoin" || n == "tojsonstring" { return hog_emit_one(n) }
+    if n == "countif" { return "countIf" }
+    if n == "toint" || n == "tointornull" || n == "toint64ornull" { return "toInt64OrNull" }
+    if n == "toint32ornull" { return "toInt32OrNull" }
+    if n == "tofloat" || n == "tofloatornull" || n == "tofloat64ornull" { return "toFloat64OrNull" }
+    if n == "todate" { return "toDate" }
+    if n == "tohour" { return "toHour" }
+    if n == "tominute" { return "toMinute" }
+    if n == "tosecond" { return "toSecond" }
+    if n == "toyear" { return "toYear" }
+    if n == "tomonth" { return "toMonth" }
+    if n == "toquarter" { return "toQuarter" }
+    if n == "todayofyear" { return "toDayOfYear" }
+    if n == "todayofmonth" { return "toDayOfMonth" }
+    if n == "todayofweek" { return "toDayOfWeek" }
+    if n == "tostartofday" { return "toStartOfDay" }
+    if n == "tostartofmonth" { return "toStartOfMonth" }
+    if n == "tostartofhour" { return "toStartOfHour" }
+    if n == "tostartofyear" { return "toStartOfYear" }
+    if n == "tostartofquarter" { return "toStartOfQuarter" }
+    if n == "tostartofweek" { return "toStartOfWeek" }
+    if n == "tolastdayofmonth" { return "toLastDayOfMonth" }
+    if n == "toyyyymm" { return "toYYYYMM" }
+    if n == "toyyyymmdd" { return "toYYYYMMDD" }
+    if n == "tounixtimestamp" { return "toUnixTimestamp" }
+    if n == "datetrunc" || n == "date_trunc" { return "dateTrunc" }
+    if n == "datediff" || n == "date_diff" { return "dateDiff" }
+    if n == "formatdatetime" { return "formatDateTime" }
+    if n == "ifnull" { return "ifNull" }
+    if n == "nullif" { return "nullIf" }
+    if n == "equals" || n == "less" || n == "greater" { return hog_emit_one(n) }
+    if n == "notequals" { return "notEquals" }
+    if n == "lessorequals" { return "lessOrEquals" }
+    if n == "greaterorequals" { return "greaterOrEquals" }
+    if n == "in" || n == "notin" || n == "globalin" || n == "globalnotin" || n == "plus" || n == "minus" || n == "multiply" || n == "divide" || n == "modulo" || n == "extract" { return hog_emit_one(n) }
+    if n == "intdiv" { return "intDiv" }
+    if n == "arrayelement" { return "arrayElement" }
+    if n == "left" { return "leftUTF8" }
+    if n == "right" { return "rightUTF8" }
+    if n == "sumif" { return "sumIf" }
+    if n == "avgif" { return "avgIf" }
+    if n == "minif" { return "minIf" }
+    if n == "maxif" { return "maxIf" }
+    if n == "adddays" || n == "addhours" || n == "addminutes" || n == "addseconds" || n == "addweeks" || n == "addmonths" || n == "addyears" || n == "addquarters" || n == "subtractdays" || n == "subtracthours" || n == "subtractminutes" || n == "subtractseconds" || n == "subtractweeks" || n == "subtractmonths" || n == "subtractyears" || n == "substring" { return hog_emit_one(n) }
+    if n == "if" { return "if" }
+    if n == "coalesce" || n == "concat" || n == "greatest" || n == "least" || n == "and" || n == "or" || n == "xor" { return hog_emit_one(n) }
+    if n == "multiif" { return "multiIf" }
+    ""
+}
+
+priv fn hog_emit_one(n: str) -> str {
+    if n == "uniq" { return "uniq" }
+    if n == "uniqexact" { return "uniqExact" }
+    if n == "lower" { return "lower" }
+    if n == "upper" { return "upper" }
+    if n == "tostring" { return "toString" }
+    if n == "length" { return "length" }
+    if n == "min" { return "min" }
+    if n == "max" { return "max" }
+    if n == "avg" { return "avg" }
+    if n == "sum" { return "sum" }
+    if n == "median" { return "median" }
+    if n == "any" { return "any" }
+    if n == "abs" { return "abs" }
+    if n == "empty" { return "empty" }
+    if n == "notempty" { return "notEmpty" }
+    if n == "trimleft" { return "trimLeft" }
+    if n == "trimright" { return "trimRight" }
+    if n == "tonullable" { return "toNullable" }
+    if n == "arrayjoin" { return "arrayJoin" }
+    if n == "tojsonstring" { return "toJSONString" }
+    if n == "in" { return "in" }
+    if n == "equals" { return "equals" }
+    if n == "less" { return "less" }
+    if n == "greater" { return "greater" }
+    if n == "notin" { return "notIn" }
+    if n == "globalin" { return "globalIn" }
+    if n == "globalnotin" { return "globalNotIn" }
+    if n == "plus" { return "plus" }
+    if n == "minus" { return "minus" }
+    if n == "multiply" { return "multiply" }
+    if n == "divide" { return "divide" }
+    if n == "modulo" { return "modulo" }
+    if n == "extract" { return "extract" }
+    if n == "adddays" { return "addDays" }
+    if n == "addhours" { return "addHours" }
+    if n == "addminutes" { return "addMinutes" }
+    if n == "addseconds" { return "addSeconds" }
+    if n == "addweeks" { return "addWeeks" }
+    if n == "addmonths" { return "addMonths" }
+    if n == "addyears" { return "addYears" }
+    if n == "addquarters" { return "addQuarters" }
+    if n == "subtractdays" { return "subtractDays" }
+    if n == "subtracthours" { return "subtractHours" }
+    if n == "subtractminutes" { return "subtractMinutes" }
+    if n == "subtractseconds" { return "subtractSeconds" }
+    if n == "subtractweeks" { return "subtractWeeks" }
+    if n == "subtractmonths" { return "subtractMonths" }
+    if n == "subtractyears" { return "subtractYears" }
+    if n == "substring" { return "substring" }
+    if n == "coalesce" { return "coalesce" }
+    if n == "concat" { return "concat" }
+    if n == "greatest" { return "greatest" }
+    if n == "least" { return "least" }
+    if n == "and" { return "and" }
+    if n == "or" { return "or" }
+    if n == "xor" { return "xor" }
+    ""
+}
+
+priv fn hog_primary(mut p: HogParser, depth: u64) -> Option<str> {
     if depth > 12 { return .None }
     let raw = hog_peek(p)
     if raw.is_empty() { return .None }
     p.pos += 1
+    if raw == "(" {
+        let inner = hog_full(mut p,depth+1) ?? return .None
+        if !hog_eat(mut p,")") { return .None }
+        return .Some("($inner)")
+    }
+    if raw == "-" {
+        let inner = hog_primary(mut p,depth+1) ?? return .None
+        return .Some("-($inner)")
+    }
     if raw.starts_with("'") { return .Some(sql_text(raw[1..raw.len()-1].clone().replace("''","'"))) }
     if raw == "{" {
         let key = hog_name(hog_peek(p)) ?? return .None
@@ -104,7 +328,17 @@ priv fn hog_expr(mut p: HogParser, depth: u64) -> Option<str> {
         let n = value.as_u64() ?? return .None
         return .Some("$n")
     }
-    if std.text.is_ascii_digit(std.text.byte(raw,0)) { let n = std.text.parse_u64(raw) ?? return .None; return .Some("$n") }
+    if std.text.is_ascii_digit(std.text.byte(raw,0)) {
+        if p.pos+1 < p.tokens.len() && p.tokens[p.pos] == "." && !p.tokens[p.pos+1].is_empty() && std.text.is_ascii_digit(std.text.byte(p.tokens[p.pos+1],0)) {
+            let whole = std.text.parse_u64(raw) ?? return .None
+            let frac = p.tokens[p.pos+1].clone()
+            let _ = std.text.parse_u64(frac) ?? return .None
+            p.pos += 2
+            return .Some("$whole.$frac")
+        }
+        let n = std.text.parse_u64(raw) ?? return .None
+        return .Some("$n")
+    }
     let name = hog_name(raw) ?? return .None
     if hog_eat(mut p,"(") {
         if std.text.eq_ignore_ascii_case(name,"now") || std.text.eq_ignore_ascii_case(name,"today") {
@@ -123,9 +357,7 @@ priv fn hog_expr(mut p: HogParser, depth: u64) -> Option<str> {
             }
             return .Some(time)
         }
-        let allowed: Vec<str> = ["count","uniq","uniqExact","lower","upper","toDate","toHour","toStartOfDay","toStartOfWeek","toStartOfMonth","toStartOfHour","toString","toFloat64OrNull","length","min","max","avg","sum"]
-        let function = ""
-        for f in allowed { if std.text.eq_ignore_ascii_case(f,name) { function = f.clone(); break } }
+        let function = hog_emit_name(name)
         if function.is_empty() { return .None }
         if function == "count" {
             if hog_eat(mut p,")") { return .Some("count()") }
@@ -135,22 +367,95 @@ priv fn hog_expr(mut p: HogParser, depth: u64) -> Option<str> {
             }
             if hog_eat(mut p,"distinct") { function = "uniqExact" }
         }
-        let inner = hog_expr(mut p,depth+1) ?? return .None
-        if !hog_eat(mut p,")") { return .None }
         let zone = tz_literal(p.tz)
+        if function == "dateTrunc" || function == "dateDiff" {
+            let unit_tok = hog_peek(p)
+            if !unit_tok.starts_with("'") { return .None }
+            p.pos += 1
+            let unit = std.text.ascii_lower_str(unit_tok[1..unit_tok.len()-1].clone().replace("''","'"))
+            let units: Vec<str> = ["year","quarter","month","week","day","hour","minute","second"]
+            if !units.contains(unit) { return .None }
+            if !hog_eat(mut p,",") { return .None }
+            let unit_sql = sql_text(unit)
+            if function == "dateTrunc" {
+                let inner = hog_full(mut p,depth+1) ?? return .None
+                if !hog_eat(mut p,")") { return .None }
+                return .Some("dateTrunc($unit_sql,$inner,$zone)")
+            }
+            let first = hog_full(mut p,depth+1) ?? return .None
+            if !hog_eat(mut p,",") { return .None }
+            let second = hog_full(mut p,depth+1) ?? return .None
+            if !hog_eat(mut p,")") { return .None }
+            return .Some("dateDiff($unit_sql,$first,$second)")
+        }
         if function == "toStartOfWeek" {
+            let inner = hog_full(mut p,depth+1) ?? return .None
+            if !hog_eat(mut p,")") { return .None }
             let mode = if p.week_start == "1" { "3" } else { "0" }
             return .Some("$function($inner,$mode,$zone)")
         }
-        if function == "toDate" || function == "toHour" || function == "toStartOfDay" || function == "toStartOfMonth" || function == "toStartOfHour" {
+        if function == "toDayOfWeek" {
+            let inner = hog_full(mut p,depth+1) ?? return .None
+            if !hog_eat(mut p,")") { return .None }
+            return .Some("toDayOfWeek($inner,0,$zone)")
+        }
+        let one: Vec<str> = ["count","uniq","uniqExact","lower","upper","toString","length","min","max","avg","sum","median","any","countIf","abs","empty","notEmpty","trimLeft","trimRight","toNullable","arrayJoin","toJSONString","toInt64OrNull","toInt32OrNull","toFloat64OrNull"]
+        if one.contains(function) {
+            let inner = hog_full(mut p,depth+1) ?? return .None
+            if !hog_eat(mut p,")") { return .None }
+            return .Some("$function($inner)")
+        }
+        let tzarg: Vec<str> = ["toDate","toHour","toMinute","toSecond","toYear","toMonth","toQuarter","toDayOfYear","toDayOfMonth","toStartOfDay","toStartOfMonth","toStartOfHour","toStartOfYear","toStartOfQuarter","toLastDayOfMonth","toYYYYMM","toYYYYMMDD","toUnixTimestamp"]
+        if tzarg.contains(function) {
+            let inner = hog_full(mut p,depth+1) ?? return .None
+            if !hog_eat(mut p,")") { return .None }
             return .Some("$function($inner,$zone)")
         }
-        return .Some("$function($inner)")
+        if function == "formatDateTime" {
+            let args = hog_args(mut p,depth+1,2,2) ?? return .None
+            return .Some("formatDateTime(${args[0]},${args[1]},$zone)")
+        }
+        let two: Vec<str> = ["ifNull","nullIf","equals","notEquals","less","greater","lessOrEquals","greaterOrEquals","in","notIn","globalIn","globalNotIn","plus","minus","multiply","divide","intDiv","modulo","arrayElement","leftUTF8","rightUTF8","extract","sumIf","avgIf","minIf","maxIf","addDays","addHours","addMinutes","addSeconds","addWeeks","addMonths","addYears","addQuarters","subtractDays","subtractHours","subtractMinutes","subtractSeconds","subtractWeeks","subtractMonths","subtractYears"]
+        if two.contains(function) {
+            let args = hog_args(mut p,depth+1,2,2) ?? return .None
+            return .Some("$function(${std.text.join(args,",")})")
+        }
+        if function == "if" {
+            let args = hog_args(mut p,depth+1,3,3) ?? return .None
+            return .Some("if(${std.text.join(args,",")})")
+        }
+        if function == "substring" {
+            let args = hog_args(mut p,depth+1,2,3) ?? return .None
+            return .Some("substring(${std.text.join(args,",")})")
+        }
+        if function == "multiIf" {
+            let args = hog_args(mut p,depth+1,3,64) ?? return .None
+            if args.len() % 2 == 0 { return .None }
+            return .Some("multiIf(${std.text.join(args,",")})")
+        }
+        let varargs: Vec<str> = ["coalesce","concat","greatest","least","and","or","xor"]
+        if varargs.contains(function) {
+            let min_args: u64 = if function == "coalesce" { 1 } else { 2 }
+            let args = hog_args(mut p,depth+1,min_args,64) ?? return .None
+            return .Some("$function(${std.text.join(args,",")})")
+        }
+        return .None
     }
+    if std.text.eq_ignore_ascii_case(name,"true") { return .Some("true") }
+    if std.text.eq_ignore_ascii_case(name,"false") { return .Some("false") }
+    if std.text.eq_ignore_ascii_case(name,"null") { return .Some("NULL") }
     if name == "properties" {
-        if !hog_eat(mut p,".") { return .Some("JSONExtractRaw(payload,'properties')") }
-        let key = hog_name(hog_peek(p)) ?? return .None
-        p.pos += 1
+        let key = ""
+        if hog_eat(mut p,"[") {
+            let tok = hog_peek(p)
+            if !tok.starts_with("'") { return .None }
+            p.pos += 1
+            key = tok[1..tok.len()-1].clone().replace("''","'")
+            if !hog_eat(mut p,"]") { return .None }
+        } else if hog_eat(mut p,".") {
+            key = hog_name(hog_peek(p)) ?? return .None
+            p.pos += 1
+        } else { return .Some("JSONExtractRaw(payload,'properties')") }
         let token = "JSONExtractRaw(payload,'properties',${sql_text(key)})"
         return .Some("multiIf($token IN ('','null'),NULL,JSONType($token)='String',JSONExtractString($token),$token)")
     }
@@ -178,15 +483,38 @@ priv fn hog_predicate(mut p: HogParser, depth: u64) -> Option<str> {
             out.push("($inner)")
         } else {
             let left = hog_expr(mut p,0) ?? return .None
-            let op = std.text.ascii_upper_str(hog_peek(p))
-            let operators: Vec<str> = ["=","!=","<",">","<=",">=","LIKE","ILIKE"]
-            if !operators.contains(op) { return .None }
-            p.pos += 1
-            let right = hog_expr(mut p,0) ?? return .None
-            if left.starts_with("parseDateTime64BestEffort(") && right.starts_with("unhex(") {
-                right = "parseDateTime64BestEffort($right,6,'UTC')"
+            if hog_eat(mut p,"IS") {
+                let neg = hog_eat(mut p,"NOT")
+                if !hog_eat(mut p,"NULL") { return .None }
+                out.push(if neg { "($left IS NOT NULL)" } else { "($left IS NULL)" })
+            } else {
+                let up = std.text.ascii_upper_str(hog_peek(p))
+                let neg_in = false
+                if up == "IN" { p.pos += 1 }
+                else if up == "NOT" && p.pos+1 < p.tokens.len() && std.text.ascii_upper_str(p.tokens[p.pos+1]) == "IN" { p.pos += 2; neg_in = true }
+                if up == "IN" || neg_in {
+                    if !hog_eat(mut p,"(") { return .None }
+                    let items: Vec<str> = []
+                    loop {
+                        if items.len() >= 64 { return .None }
+                        items.push(hog_expr(mut p,0) ?? return .None)
+                        if !hog_eat(mut p,",") { break }
+                    }
+                    if !hog_eat(mut p,")") { return .None }
+                    let joined = std.text.join(items,",")
+                    out.push(if neg_in { "($left NOT IN ($joined))" } else { "($left IN ($joined))" })
+                } else {
+                    let op = std.text.ascii_upper_str(hog_peek(p))
+                    let operators: Vec<str> = ["=","!=","<",">","<=",">=","LIKE","ILIKE"]
+                    if !operators.contains(op) { return .None }
+                    p.pos += 1
+                    let right = hog_expr(mut p,0) ?? return .None
+                    if left.starts_with("parseDateTime64BestEffort(") && right.starts_with("unhex(") {
+                        right = "parseDateTime64BestEffort($right,6,'UTC')"
+                    }
+                    out.push("$left $op $right")
+                }
             }
-            out.push("$left $op $right")
         }
         if hog_eat(mut p,"AND") { out.push(" AND ") }
         else if hog_eat(mut p,"OR") { out.push(" OR ") }
@@ -249,7 +577,7 @@ priv fn hog_order(mut p: HogParser, sort: bool) -> Option<str> {
         for i in 0..p.aliases.len() {
             if key == p.aliases[i] { item = "${i+1}"; p.pos += 1; break }
         }
-        if item.is_empty() { item = hog_expr(mut p,0) ?? return .None }
+        if item.is_empty() { item = hog_full(mut p,0) ?? return .None }
         if sort {
             if hog_eat(mut p,"DESC") { item.push(" DESC") }
             else if hog_eat(mut p,"ASC") { item.push(" ASC") }
@@ -271,7 +599,7 @@ priv fn hog_plan(query: std.json.Value, team: str, team_id: u64, today: i64, tz:
     loop {
         if columns.len() >= 64 { return .None }
         let start = p.pos
-        let expr = hog_expr(mut p,0) ?? return .None
+        let expr = hog_full(mut p,0) ?? return .None
         let label = ""
         for i in start..p.pos { label.push(p.tokens[i]) }
         if hog_eat(mut p,"AS") {
@@ -379,4 +707,69 @@ test "HogQL date functions use the project timezone and week start" {
     assert plan.sql.contains("now('Asia/Tokyo')")
     let utc_plan = hog_plan(query, "demo", 1, 0, "UTC", "0") ?? fail std.Malformed { at: 0 }
     assert utc_plan.sql.contains("toStartOfWeek(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC'),0,'UTC')")
+}
+
+test "HogQL arithmetic, floats and unary minus stay inside fixed templates" {
+    let query = std.json.Value.parse(r#"{"query":"select number + 1 * 2 - 3 / 4, (number + 1) * 2, sum(number * 2), 1.5 + -2 from numbers(10)"}"#)?
+    let plan = hog_plan(query,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert plan.sql.contains("((number + (1 * 2)) - (3 / 4))")
+    assert plan.sql.contains("(((number + 1)) * 2)")
+    assert plan.sql.contains("sum((number * 2))")
+    assert plan.sql.contains("(1.5 + -(2))")
+}
+
+test "HogQL comparisons, IN and IS NULL emit boolean SQL in SELECT and WHERE" {
+    let ev = "JSONExtractString(payload,${sql_text("event")})"
+    let query = std.json.Value.parse(r#"{"query":"select event = 'x', number > 1, number is not null, event in ('a','b') from events where event in ('a','b') and number is not null"}"#)?
+    let plan = hog_plan(query,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert plan.sql.contains("($ev = ${sql_text("x")})")
+    assert plan.sql.contains("(number > 1)")
+    assert plan.sql.contains("(number IS NOT NULL)")
+    assert plan.sql.contains("($ev IN (${sql_text("a")},${sql_text("b")}))")
+}
+
+test "HogQL calendar functions take the project timezone argument" {
+    let ts = "parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC')"
+    let query = std.json.Value.parse(r#"{"query":"select toYear(timestamp) as y, toMonth(timestamp) as m, toDayOfWeek(timestamp) as dow, toDayOfMonth(timestamp) as dom, dateTrunc('month', timestamp) as t, dateDiff('day', toStartOfDay(timestamp), now()) as d from events"}"#)?
+    let plan = hog_plan(query, "demo", 1, 0, "Asia/Tokyo", "1") ?? fail std.Malformed { at: 0 }
+    assert plan.sql.contains("toYear($ts,'Asia/Tokyo')")
+    assert plan.sql.contains("toMonth($ts,'Asia/Tokyo')")
+    assert plan.sql.contains("toDayOfWeek($ts,0,'Asia/Tokyo')")
+    assert plan.sql.contains("toDayOfMonth($ts,'Asia/Tokyo')")
+    assert plan.sql.contains("dateTrunc(${sql_text("month")},$ts,'Asia/Tokyo')")
+    assert plan.sql.contains("dateDiff(${sql_text("day")},toStartOfDay($ts,'Asia/Tokyo'),now('Asia/Tokyo'))")
+}
+
+test "HogQL coalesce, ifNull, multiIf, if, concat and conversions use fixed templates" {
+    let ev = "JSONExtractString(payload,${sql_text("event")})"
+    let tok = "JSONExtractRaw(payload,'properties',${sql_text("$$browser")})"
+    let prop = "multiIf($tok IN ('','null'),NULL,JSONType($tok)='String',JSONExtractString($tok),$tok)"
+    let query = std.json.Value.parse(r#"{"query":"select coalesce(properties.$browser, 'unknown'), ifNull(toString(number), 'x'), multiIf(number > 1, 'big', 'small'), if(number > 1, 1, 0), concat(event, '-', toString(number)), toInt(properties.score), toFloat(properties.score), properties['$browser'] from events"}"#)?
+    let plan = hog_plan(query,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert plan.sql.contains("coalesce($prop,${sql_text("unknown")})")
+    assert plan.sql.contains("ifNull(toString(number),${sql_text("x")})")
+    assert plan.sql.contains("multiIf((number > 1),${sql_text("big")},${sql_text("small")})")
+    assert plan.sql.contains("if((number > 1),1,0)")
+    assert plan.sql.contains("concat($ev,${sql_text("-")},toString(number))")
+    assert plan.sql.contains("toInt64OrNull(multiIf(")
+    assert plan.sql.contains("toFloat64OrNull(multiIf(")
+    assert plan.sql.contains("$prop AS col7")
+}
+
+test "HogQL aggregates accept expressions and conditional forms" {
+    let ev = "JSONExtractString(payload,${sql_text("event")})"
+    let query = std.json.Value.parse(r#"{"query":"select countIf(event = 'x'), sumIf(number, number > 2), count(distinct event), uniq(event), countDistinct(event) from events group by event = 'x'"}"#)?
+    let plan = hog_plan(query,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert plan.sql.contains("countIf(($ev = ${sql_text("x")}))")
+    assert plan.sql.contains("sumIf(number,(number > 2))")
+    assert plan.sql.contains("uniqExact($ev)")
+    assert plan.sql.contains("GROUP BY ($ev = ${sql_text("x")})")
+}
+
+test "HogQL still rejects lambdas, unknown functions and spliced arguments" {
+    for unsupported in ["select arrayMap(x -> x + 1, properties.arr) from events","select evil(event) from events","select toYear(timestamp, 'UTC') from events","select multiIf(number > 1, 1) from events","select multiIf(number > 1, 1, 2, 3) from events","select person.properties.$$email from events","select dateTrunc('century', timestamp) from events","select coalesce() from events","select number + from events","select event from events where number -> 1"] {
+        let obj = std.json.object()
+        obj.push("query",.Str {value:unsupported.clone()})
+        assert hog_plan(obj.finish(),"demo",1,0,"UTC","0") is .None
+    }
 }
