@@ -84,6 +84,610 @@ priv fn trends_response(plan: DailyPlan, counts: Vec<u64>) -> str {
     "{\"results\":${std.json.encode(results)},\"hasMore\":false,\"resolved_date_range\":{\"date_from\":\"${from}T00:00:00Z\",\"date_to\":\"${to}T23:59:59.999999Z\"}}"
 }
 
+// posthog/hogql_queries/utils/breakdowns.py:6-11 sentinel labels. Series
+// labels carry the raw sentinel (trends_query_runner.py build_series_response
+// keeps breakdown_value as-is for single breakdowns; the display text
+// "Other (i.e. all remaining values)" / "None (i.e. no value)" is only used
+// for the breakdowns metadata list, which this subset does not emit).
+priv fn trend_breakdown_null() -> str { "$$$$_posthog_breakdown_null_$$$$" }
+priv fn trend_breakdown_other() -> str { "$$$$_posthog_breakdown_other_$$$$" }
+
+priv fn trend_sentinel_rank(value: str) -> u64 {
+    if value == trend_breakdown_other() { 1 } else if value == trend_breakdown_null() { 2 } else { 0 }
+}
+
+priv fn trend_base_label(plan: DailyPlan, index: u64) -> str {
+    let event = trend_text(plan.series[index].clone(), "event")
+    if !event.is_empty() { return event }
+    if index < plan.names.len() && !plan.names[index].is_empty() { return plan.names[index].clone() }
+    "All events"
+}
+
+priv fn trend_count_at(counts: Vec<u64>, at: u64) -> u64 {
+    if at < counts.len() { counts[at] } else { 0 }
+}
+
+priv fn trend_value_at(values: Vec<str>, at: u64) -> str {
+    if at < values.len() { values[at].clone() } else { "" }
+}
+
+priv fn trend_slot(values: Vec<str>, stride: u64, series: u64, value: str) -> Option<u64> {
+    for slot in 0..stride {
+        if trend_value_at(values, series * stride + slot) == value { return .Some(slot) }
+    }
+    .None
+}
+
+// trends_query_runner.py:286-294 formula precedence (formulaNodes, else
+// formulas, else formula) and :1541 label = custom_name or "Formula (<f>)".
+// Pinned TrendsFormulaNode is {formula, custom_name?} (posthog/schema.py:3803,
+// frontend schema-general.ts:1900) — there is no operation field upstream.
+// Cap of 10 formulae is a bounded-subset choice (upstream is unbounded).
+priv struct TrendsFormulas {
+    priv formulas: Vec<str>
+    priv names: Vec<str>
+}
+
+priv fn trend_formulas(filter: std.json.Value) -> Option<TrendsFormulas> {
+    let formulas: Vec<str> = []
+    let names: Vec<str> = []
+    let nodes = trend_field(filter, "formulaNodes")
+    if !trend_empty(nodes) {
+        let items: Vec<std.json.Value> = std.json.decode(nodes.encode()) ?? return .None
+        for node in items {
+            let formula = trend_text(node, "formula")
+            if formula.is_empty() { return .None }
+            formulas.push(formula.clone())
+            names.push(trend_text(node, "custom_name"))
+        }
+    } else if !trend_empty(trend_field(filter, "formulas")) {
+        let list: Vec<str> = std.json.decode(trend_field(filter, "formulas").encode()) ?? return .None
+        for formula in list {
+            if formula.is_empty() { return .None }
+            formulas.push(formula.clone())
+            names.push("")
+        }
+    } else {
+        let formula = trend_text(filter, "formula")
+        if !formula.is_empty() {
+            formulas.push(formula.clone())
+            names.push("")
+        }
+    }
+    if formulas.len() > 10 { return .None }
+    .Some(TrendsFormulas { formulas, names })
+}
+
+// posthog/hogql_queries/utils/formula_ast.py, FormulaAST: arithmetic
+// (+ - * / % **) and unary +/- over series letters A.. (case-insensitive)
+// and numeric constants, evaluated per bucket; None operands count as 0
+// and ZeroDivisionError yields 0. Bounded recursive-descent subset:
+// depth <= 12, length <= 512 (divergences: non-integral powers of negative
+// bases and non-finite results become 0 instead of Python complex/inf).
+priv struct FormulaParser {
+    priv text: str
+    priv pos: u64
+    priv values: Vec<f64>
+}
+
+priv fn formula_skip(mut p: FormulaParser) {
+    while p.pos < p.text.len() && std.text.is_ascii_space(std.text.byte(p.text, p.pos)) { p.pos += 1 }
+}
+
+priv fn formula_peek(p: FormulaParser) -> u8 {
+    if p.pos >= p.text.len() { 0 } else { std.text.byte(p.text, p.pos) }
+}
+
+priv fn formula_pow(base: f64, exp: f64) -> f64 {
+    let ei = exp.to_i64()
+    if exp == ei.to_f64() && ei >= -64 && ei <= 64 {
+        let e = if ei < 0 { -ei } else { ei }
+        let result = 1.0
+        let b = base
+        while e > 0 {
+            if e % 2 == 1 { result *= b }
+            e /= 2
+            if e > 0 { b *= b }
+        }
+        if ei < 0 { return 1.0 / result }
+        return result
+    }
+    if base > 0.0 { return std.f64.exp(exp * std.f64.ln(base)) }
+    if base == 0.0 && exp > 0.0 { return 0.0 }
+    0.0
+}
+
+priv fn formula_primary(mut p: FormulaParser, depth: u64) -> Option<f64> {
+    if depth > 12 { return .None }
+    formula_skip(mut p)
+    let c = formula_peek(p)
+    if c == 40 {
+        p.pos += 1
+        let value = formula_addsub(mut p, depth + 1) ?? return .None
+        formula_skip(mut p)
+        if formula_peek(p) != 41 { return .None }
+        p.pos += 1
+        return .Some(value)
+    }
+    if (c >= 48 && c <= 57) || c == 46 {
+        let start = p.pos
+        while p.pos < p.text.len() {
+            let d = std.text.byte(p.text, p.pos)
+            if d >= 48 && d <= 57 { p.pos += 1 } else { break }
+        }
+        if formula_peek(p) == 46 {
+            p.pos += 1
+            while p.pos < p.text.len() {
+                let d = std.text.byte(p.text, p.pos)
+                if d >= 48 && d <= 57 { p.pos += 1 } else { break }
+            }
+        }
+        let e = formula_peek(p)
+        if e == 101 || e == 69 {
+            let look = p.pos + 1
+            if look < p.text.len() && (std.text.byte(p.text, look) == 43 || std.text.byte(p.text, look) == 45) { look += 1 }
+            if look >= p.text.len() || std.text.byte(p.text, look) < 48 || std.text.byte(p.text, look) > 57 { return .None }
+            p.pos = look
+            while p.pos < p.text.len() {
+                let d = std.text.byte(p.text, p.pos)
+                if d >= 48 && d <= 57 { p.pos += 1 } else { break }
+            }
+        }
+        let parsed: Option<f64> = try std.num.parse_f64(p.text[start..p.pos].clone())
+        return parsed
+    }
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+        p.pos += 1
+        if p.pos < p.text.len() {
+            let d = std.text.byte(p.text, p.pos)
+            if (d >= 48 && d <= 57) || (d >= 65 && d <= 90) || (d >= 97 && d <= 122) || d == 95 { return .None }
+        }
+        let index = if c >= 97 { (c - 97).to_u64() } else { (c - 65).to_u64() }
+        if index >= p.values.len() { return .None }
+        return .Some(p.values[index])
+    }
+    .None
+}
+
+priv fn formula_factor(mut p: FormulaParser, depth: u64) -> Option<f64> {
+    if depth > 12 { return .None }
+    formula_skip(mut p)
+    let c = formula_peek(p)
+    if c == 45 {
+        p.pos += 1
+        let value = formula_factor(mut p, depth + 1) ?? return .None
+        return .Some(-value)
+    }
+    if c == 43 {
+        p.pos += 1
+        return formula_factor(mut p, depth + 1)
+    }
+    let base = formula_primary(mut p, depth) ?? return .None
+    formula_skip(mut p)
+    if formula_peek(p) == 42 && p.pos + 1 < p.text.len() && std.text.byte(p.text, p.pos + 1) == 42 {
+        p.pos += 2
+        let exp = formula_factor(mut p, depth + 1) ?? return .None
+        return .Some(formula_pow(base, exp))
+    }
+    .Some(base)
+}
+
+priv fn formula_muldiv(mut p: FormulaParser, depth: u64) -> Option<f64> {
+    if depth > 12 { return .None }
+    let left = formula_factor(mut p, depth) ?? return .None
+    loop {
+        formula_skip(mut p)
+        let c = formula_peek(p)
+        if c == 42 {
+            p.pos += 1
+            let right = formula_factor(mut p, depth) ?? return .None
+            left = left * right
+        } else if c == 47 {
+            p.pos += 1
+            let right = formula_factor(mut p, depth) ?? return .None
+            left = if right == 0.0 { 0.0 } else { left / right }
+        } else if c == 37 {
+            p.pos += 1
+            let right = formula_factor(mut p, depth) ?? return .None
+            left = if right == 0.0 { 0.0 } else { left % right }
+        } else { break }
+    }
+    .Some(left)
+}
+
+priv fn formula_addsub(mut p: FormulaParser, depth: u64) -> Option<f64> {
+    if depth > 12 { return .None }
+    let left = formula_muldiv(mut p, depth) ?? return .None
+    loop {
+        formula_skip(mut p)
+        let c = formula_peek(p)
+        if c == 43 {
+            p.pos += 1
+            let right = formula_muldiv(mut p, depth) ?? return .None
+            left = left + right
+        } else if c == 45 {
+            p.pos += 1
+            let right = formula_muldiv(mut p, depth) ?? return .None
+            left = left - right
+        } else { break }
+    }
+    .Some(left)
+}
+
+priv fn formula_eval(text: str, values: Vec<f64>) -> Option<f64> {
+    if text.is_empty() || text.len() > 512 { return .None }
+    let p = FormulaParser { text: text.clone(), pos: 0, values: values.clone() }
+    let value = formula_addsub(mut p, 0) ?? return .None
+    formula_skip(mut p)
+    if p.pos != p.text.len() { return .None }
+    if !std.f64.is_finite(value) { return .Some(0.0) }
+    .Some(value)
+}
+
+@derive(std.Json)
+priv struct BreakdownSeries {
+    priv data: Vec<u64>
+    priv labels: Vec<str>
+    priv days: Vec<str>
+    priv count: u64
+    priv label: str
+    priv order: u64
+    priv custom_name: Option<str>
+    priv breakdown_value: str
+}
+
+@derive(std.Json)
+priv struct FormulaSeries {
+    priv data: Vec<f64>
+    priv labels: Vec<str>
+    priv days: Vec<str>
+    priv count: f64
+    priv label: str
+    priv order: u64
+    priv custom_name: Option<str>
+    priv breakdown_value: Option<str>
+}
+
+priv fn trend_envelope(results_json: str, first: i64, last: i64) -> str {
+    let from = std.time.format_date(std.time.civil_from_days(first))
+    let to = std.time.format_date(std.time.civil_from_days(last))
+    "{\"results\":${results_json},\"hasMore\":false,\"resolved_date_range\":{\"date_from\":\"${from}T00:00:00Z\",\"date_to\":\"${to}T23:59:59.999999Z\"}}"
+}
+
+priv fn trend_day_axes(plan: DailyPlan) -> Vec<u64> {
+    let n = day_slots(plan)
+    let included: Vec<u64> = []
+    for i in 0..n {
+        let day = plan.first + i.to_i64()
+        let iso = (((day + 3) % 7 + 7) % 7 + 1).to_u64()
+        if !plan.weekdays.is_empty() && !plan.weekdays.contains(iso) { continue }
+        included.push(i)
+    }
+    included
+}
+
+priv fn trend_axes(plan: DailyPlan, included: Vec<u64>) -> Vec<str> {
+    let labels: Vec<str> = []
+    for k in 0..included.len() { let i = included[k];
+        let date = std.time.civil_from_days(plan.first + i.to_i64())
+        labels.push("${date.day.to_u64()}-${std.time.month_short(date.month)}-${date.year}")
+    }
+    labels
+}
+
+priv fn trend_days(plan: DailyPlan, included: Vec<u64>) -> Vec<str> {
+    let days: Vec<str> = []
+    for k in 0..included.len() { let i = included[k];
+        days.push(std.time.format_date(std.time.civil_from_days(plan.first + i.to_i64())))
+    }
+    days
+}
+
+// Breakdown-only response (trends_query_runner.py build_series_response,
+// breakdown branch): one entry per breakdown value per series; label is the
+// value alone for a single series, "<series> - <value>" for several.
+// Ordering: total desc, then value asc with Other/Null sentinels last.
+priv fn trends_breakdown_response(plan: DailyPlan, counts: Vec<u64>, values: Vec<str>, limit: u64) -> str {
+    let stride = if limit == 0 { 25 } else { limit }
+    let n = day_slots(plan)
+    let included = trend_day_axes(plan)
+    let labels = trend_axes(plan, included)
+    let days = trend_days(plan, included)
+    let results: Vec<BreakdownSeries> = []
+    for index in 0..plan.series.len() {
+        let series = plan.series[index].clone()
+        let event = trend_text(series, "event")
+        let slots: Vec<u64> = []
+        let totals: Vec<u64> = []
+        for slot in 0..stride {
+            let value = trend_value_at(values, index * stride + slot)
+            if value.is_empty() { continue }
+            let total: u64 = 0
+            for k in 0..included.len() { let i = included[k]; total += trend_count_at(counts, ((index * stride + slot) * n) + i) }
+            slots.push(slot)
+            totals.push(total)
+        }
+        for a in 0..slots.len() {
+            for b in a + 1..slots.len() {
+                let va = trend_value_at(values, index * stride + slots[a])
+                let vb = trend_value_at(values, index * stride + slots[b])
+                let swap = totals[b] > totals[a] || (totals[b] == totals[a] && (trend_sentinel_rank(vb) < trend_sentinel_rank(va) || (trend_sentinel_rank(vb) == trend_sentinel_rank(va) && vb < va)))
+                if swap {
+                    let t = totals[a]
+                    totals[a] = totals[b]
+                    totals[b] = t
+                    let s = slots[a]
+                    slots[a] = slots[b]
+                    slots[b] = s
+                }
+            }
+        }
+        for sk in 0..slots.len() { let slot = slots[sk];
+            let value = trend_value_at(values, index * stride + slot)
+            let data: Vec<u64> = []
+            let count: u64 = 0
+            for k in 0..included.len() { let i = included[k];
+                let raw = trend_count_at(counts, ((index * stride + slot) * n) + i)
+                count += raw
+                data.push(if plan.cumulative { count } else { raw })
+            }
+            let base = trend_base_label(plan, index)
+            let label = if plan.series.len() > 1 { "$base - $value" } else { value.clone() }
+            let order = results.len()
+            results.push(BreakdownSeries { data, labels: labels.clone(), days: days.clone(), count, label, order, custom_name: trend_name(series, event), breakdown_value: value })
+        }
+    }
+    trend_envelope(std.json.encode(results), plan.first, plan.last)
+}
+
+// Formula response (trends_query_runner.py apply_formula /
+// apply_formula_to_results_group): per-bucket evaluation over series in
+// order; count is the formula applied to per-series totals (ratio-of-sums,
+// not the sum of per-bucket results). With a breakdown, a value missing
+// from a series contributes 0 for that series (upstream filler rows).
+// Divergences: values are ranked per series in SQL (upstream shares the
+// top values across series when formulae are present), and entries are
+// ordered by formula count desc/value asc (upstream sorts groups first).
+priv fn trends_formula_response(plan: DailyPlan, counts: Vec<u64>, values: Vec<str>, limit: u64) -> str {
+    let stride = if limit == 0 { 25 } else { limit }
+    let n = day_slots(plan)
+    let breakdown = !plan.breakdown_prop.is_empty()
+    let included = trend_day_axes(plan)
+    let labels = trend_axes(plan, included)
+    let days = trend_days(plan, included)
+    let m = included.len()
+    let series_count = plan.series.len()
+    let width = if breakdown { stride } else { 1 }
+    let transformed = Vec.filled<f64>(series_count * width * m, 0.0)
+    for s in 0..series_count {
+        for slot in 0..width {
+            let base = if breakdown { (s * stride + slot) * n } else { s * n }
+            let run = 0.0
+            for k in 0..m {
+                let raw = trend_count_at(counts, base + included[k]).to_f64()
+                run += raw
+                transformed[((s * width + slot) * m) + k] = if plan.cumulative { run } else { raw }
+            }
+        }
+    }
+    let union: Vec<str> = []
+    if breakdown {
+        for s in 0..series_count {
+            for slot in 0..stride {
+                let value = trend_value_at(values, s * stride + slot)
+                if !value.is_empty() && !union.contains(value) { union.push(value) }
+            }
+        }
+    }
+    let results: Vec<FormulaSeries> = []
+    for fi in 0..plan.formulas.len() {
+        let formula = plan.formulas[fi].clone()
+        let custom = if fi < plan.formula_names.len() { plan.formula_names[fi].clone() } else { "" }
+        let label = if custom.is_empty() { "Formula ($formula)" } else { custom.clone() }
+        let custom_name: Option<str> = if custom.is_empty() { .None } else { .Some(custom.clone()) }
+        if !breakdown {
+            let data: Vec<f64> = []
+            for k in 0..m {
+                let vals: Vec<f64> = []
+                for s in 0..series_count { vals.push(transformed[(s * m) + k]) }
+                data.push(formula_eval(formula, vals) ?? 0.0)
+            }
+            let totals: Vec<f64> = []
+            for s in 0..series_count {
+                let total = 0.0
+                for k in 0..m { total += transformed[(s * m) + k] }
+                totals.push(total)
+            }
+            results.push(FormulaSeries { data, labels: labels.clone(), days: days.clone(), count: formula_eval(formula, totals) ?? 0.0, label, order: fi, custom_name, breakdown_value: .None })
+        } else {
+            let entry_values: Vec<str> = []
+            let entry_data: Vec<Vec<f64>> = []
+            let entry_counts: Vec<f64> = []
+            for uk in 0..union.len() { let value = union[uk].clone();
+                let slots: Vec<u64> = []
+                for s in 0..series_count {
+                    slots.push(trend_slot(values, stride, s, value) ?? stride)
+                }
+                let data: Vec<f64> = []
+                for k in 0..m {
+                    let vals: Vec<f64> = []
+                    for s in 0..series_count {
+                        if slots[s] < stride { vals.push(transformed[(((s * stride) + slots[s]) * m) + k]) } else { vals.push(0.0) }
+                    }
+                    data.push(formula_eval(formula, vals) ?? 0.0)
+                }
+                let totals: Vec<f64> = []
+                for s in 0..series_count {
+                    let total = 0.0
+                    if slots[s] < stride {
+                        for k in 0..m { total += transformed[(((s * stride) + slots[s]) * m) + k] }
+                    }
+                    totals.push(total)
+                }
+                entry_values.push(value.clone())
+                entry_data.push(data)
+                entry_counts.push(formula_eval(formula, totals) ?? 0.0)
+            }
+            for a in 0..entry_values.len() {
+                for b in a + 1..entry_values.len() {
+                    let va = entry_values[a].clone()
+                    let vb = entry_values[b].clone()
+                    let swap = entry_counts[b] > entry_counts[a] || (entry_counts[b] == entry_counts[a] && (trend_sentinel_rank(vb) < trend_sentinel_rank(va) || (trend_sentinel_rank(vb) == trend_sentinel_rank(va) && vb < va)))
+                    if swap {
+                        let tc = entry_counts[a]
+                        entry_counts[a] = entry_counts[b]
+                        entry_counts[b] = tc
+                        let tv = entry_values[a].clone()
+                        entry_values[a] = entry_values[b].clone()
+                        entry_values[b] = tv
+                        let td = entry_data[a].clone()
+                        entry_data[a] = entry_data[b].clone()
+                        entry_data[b] = td
+                    }
+                }
+            }
+            for idx in 0..entry_values.len() {
+                results.push(FormulaSeries { data: entry_data[idx].clone(), labels: labels.clone(), days: days.clone(), count: entry_counts[idx], label: label.clone(), order: fi, custom_name: custom_name.clone(), breakdown_value: .Some(entry_values[idx].clone()) })
+            }
+        }
+    }
+    trend_envelope(std.json.encode(results), plan.first, plan.last)
+}
+
+// products/product_analytics/backend/hogql_queries/trends/test/test_formula.py:275
+// test_formula (A-B / A*B / A/B / (A/3600)/B ratio-of-sums count / A/0 -> 0).
+test "PostHog trends formulae over series letters" {
+    let query = std.json.Value.parse(r#"{"kind":"TrendsQuery","dateRange":{"date_from":"2020-01-01","date_to":"2020-01-03"},"series":[{"kind":"EventsNode","event":"a"},{"kind":"EventsNode","event":"b"}],"trendsFilter":{"formula":"A - B"}}"#)?
+    let plan = daily_plan(query, 0) ?? fail std.Malformed { at: 0 }
+    let response = std.json.Value.parse(daily_response(plan, [0,600,450, 0,300,225]))?
+    let first = trend_field(response, "results").at(0)?
+    assert trend_field(first, "data").encode() == "[0.0,300.0,225.0]"
+    assert trend_field(first, "label").encode() == r#""Formula (A - B)""#
+    assert trend_field(first, "count").encode() == "525.0"
+
+    let query2 = std.json.Value.parse(r#"{"kind":"TrendsQuery","dateRange":{"date_from":"2020-01-01","date_to":"2020-01-03"},"series":[{"kind":"EventsNode","event":"a"},{"kind":"EventsNode","event":"b"}],"trendsFilter":{"formulas":["A / B","A * B"]}}"#)?
+    let plan2 = daily_plan(query2, 0) ?? fail std.Malformed { at: 0 }
+    let response2 = std.json.Value.parse(daily_response(plan2, [0,600,450, 0,300,225]))?
+    let results2 = trend_field(response2, "results")
+    assert trend_field(results2.at(0)?, "data").encode() == "[0.0,2.0,2.0]"
+    assert trend_field(results2.at(0)?, "count").encode() == "2.0"
+    assert trend_field(results2.at(0)?, "order").encode() == "0"
+    assert trend_field(results2.at(1)?, "data").encode() == "[0.0,180000.0,101250.0]"
+    assert trend_field(results2.at(1)?, "label").encode() == r#""Formula (A * B)""#
+
+    let query3 = std.json.Value.parse(r#"{"kind":"TrendsQuery","dateRange":{"date_from":"2020-01-01","date_to":"2020-01-03"},"series":[{"kind":"EventsNode","event":"a"},{"kind":"EventsNode","event":"b"}],"trendsFilter":{"formula":"A / 0"}}"#)?
+    let plan3 = daily_plan(query3, 0) ?? fail std.Malformed { at: 0 }
+    let response3 = std.json.Value.parse(daily_response(plan3, [1,2,3, 1,1,1]))?
+    let first3 = trend_field(response3, "results").at(0)?
+    assert trend_field(first3, "data").encode() == "[0.0,0.0,0.0]"
+    assert trend_field(first3, "count").encode() == "0.0"
+
+    let query4 = std.json.Value.parse(r#"{"kind":"TrendsQuery","dateRange":{"date_from":"2020-01-01","date_to":"2020-01-03"},"series":[{"kind":"EventsNode","event":"a"},{"kind":"EventsNode","event":"b"}],"trendsFilter":{"formulaNodes":[{"formula":"(A/3600)/B","custom_name":"PerHour"}]}}"#)?
+    let plan4 = daily_plan(query4, 0) ?? fail std.Malformed { at: 0 }
+    let response4 = std.json.Value.parse(daily_response(plan4, [1800,0,0, 750,0,0]))?
+    let first4 = trend_field(response4, "results").at(0)?
+    assert trend_field(first4, "label").encode() == r#""PerHour""#
+    let count4 = trend_field(first4, "count").as_f64() ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(count4 - (1.0 / 1500.0)) < 0.000000001
+}
+
+// Formula validation: unknown series letters and non-arithmetic are rejects
+// (formula_ast.py raises ExposedHogQLError; daily_plan returns None here).
+test "PostHog trends formulae reject unknown series and calls" {
+    let bad_letter = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"},{"kind":"EventsNode","event":"b"}],"trendsFilter":{"formula":"A - C"}}"#)?
+    assert daily_plan(bad_letter, 0).is_none()
+    let bad_call = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"trendsFilter":{"formula":"max(A)"}}"#)?
+    assert daily_plan(bad_call, 0).is_none()
+    let bad_word = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"trendsFilter":{"formula":"A + foo"}}"#)?
+    assert daily_plan(bad_word, 0).is_none()
+    assert formula_eval("A**2 + -B", [3.0, 1.0]) == .Some(8.0)
+    assert formula_eval("(a + b) / 2", [1.0, 3.0]) == .Some(2.0)
+    assert formula_eval("A / B", [1.0, 0.0]) == .Some(0.0)
+    assert formula_eval("A % 0", [1.0]) == .Some(0.0)
+}
+
+// products/.../trends/test/test_trends.py:5982 test_dau_with_breakdown_filtering:
+// one entry per value, label == value, null bucket is the raw sentinel.
+test "PostHog dau breakdown labels and null bucket" {
+    let query = std.json.Value.parse(r#"{"kind":"TrendsQuery","dateRange":{"date_from":"2020-01-01","date_to":"2020-01-03"},"series":[{"kind":"EventsNode","event":"sign up","math":"dau"}],"breakdownFilter":{"breakdown":"$some_property","breakdownType":"event"}}"#)?
+    let plan = daily_plan(query, 0) ?? fail std.Malformed { at: 0 }
+    assert plan.breakdown_prop == "$$some_property"
+    assert plan.breakdown_limit == 25
+    let values = Vec.filled<str>(25, "")
+    values[0] = "other_value"
+    values[1] = "value"
+    values[2] = "$$$$_posthog_breakdown_null_$$$$"
+    let counts = Vec.filled<u64>(25 * 3, 0)
+    counts[1] = 1
+    counts[3] = 1
+    counts[8] = 1
+    let response = std.json.Value.parse(trends_breakdown_response(plan, counts, values, 25))?
+    let results = trend_field(response, "results")
+    assert results.len() == 3
+    assert trend_field(results.at(0)?, "label").encode() == r#""other_value""#
+    assert trend_field(results.at(0)?, "breakdown_value").encode() == r#""other_value""#
+    assert trend_field(results.at(0)?, "data").encode() == "[0,1,0]"
+    assert trend_field(results.at(1)?, "label").encode() == r#""value""#
+    assert trend_field(results.at(1)?, "data").encode() == "[1,0,0]"
+    assert trend_field(results.at(2)?, "label").encode() == r#""$$_posthog_breakdown_null_$$""#
+    assert trend_field(results.at(2)?, "breakdown_value").encode() == r#""$$_posthog_breakdown_null_$$""#
+    assert trend_field(results.at(2)?, "count").encode() == "1"
+}
+
+// products/.../trends/test/test_formula.py:448 test_breakdown and :471
+// test_breakdown_with_different_breakdown_values_per_series: formulae join
+// on breakdown value, missing values contribute 0 (filler rows).
+test "PostHog formula joins breakdown values with zero fillers" {
+    let query = std.json.Value.parse(r#"{"kind":"TrendsQuery","dateRange":{"date_from":"2020-01-01","date_to":"2020-01-03"},"series":[{"kind":"EventsNode","event":"a"},{"kind":"EventsNode","event":"b"}],"trendsFilter":{"formula":"A - B"},"breakdownFilter":{"breakdown":"location"}}"#)?
+    let plan = daily_plan(query, 0) ?? fail std.Malformed { at: 0 }
+    let values = Vec.filled<str>(50, "")
+    values[0] = "London"
+    values[1] = "Paris"
+    values[25] = "London"
+    values[26] = "Belo Horizonte"
+    values[27] = "$$$$_posthog_breakdown_null_$$$$"
+    let counts = Vec.filled<u64>(50 * 3, 0)
+    counts[2] = 600
+    counts[4] = 250
+    counts[77] = 150
+    counts[80] = 500
+    counts[82] = 400
+    let response = std.json.Value.parse(trends_formula_response(plan, counts, values, 25))?
+    let results = trend_field(response, "results")
+    assert results.len() == 4
+    assert trend_field(results.at(0)?, "breakdown_value").encode() == r#""London""#
+    assert trend_field(results.at(0)?, "label").encode() == r#""Formula (A - B)""#
+    assert trend_field(results.at(0)?, "data").encode() == "[0.0,0.0,450.0]"
+    assert trend_field(results.at(0)?, "count").encode() == "450.0"
+    assert trend_field(results.at(1)?, "breakdown_value").encode() == r#""Paris""#
+    assert trend_field(results.at(1)?, "data").encode() == "[0.0,250.0,0.0]"
+    assert trend_field(results.at(2)?, "breakdown_value").encode() == r#""$$_posthog_breakdown_null_$$""#
+    assert trend_field(results.at(2)?, "data").encode() == "[0.0,-400.0,0.0]"
+    assert trend_field(results.at(3)?, "breakdown_value").encode() == r#""Belo Horizonte""#
+    assert trend_field(results.at(3)?, "data").encode() == "[0.0,0.0,-500.0]"
+}
+
+// Breakdown plan acceptance/rejection boundaries of the bounded subset.
+test "PostHog single event breakdown plan boundaries" {
+    let multi = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"breakdownFilter":{"breakdowns":[{"property":"$browser","type":"event"}]}}"#)?
+    let multi_plan = daily_plan(multi, 0) ?? fail std.Malformed { at: 0 }
+    assert multi_plan.breakdown_prop == "$$browser"
+
+    let person = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"breakdownFilter":{"breakdown":"name","breakdownType":"person"}}"#)?
+    assert daily_plan(person, 0).is_none()
+    let two = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"breakdownFilter":{"breakdowns":[{"property":"x","type":"event"},{"property":"y","type":"event"}]}}"#)?
+    assert daily_plan(two, 0).is_none()
+    let big_limit = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"breakdownFilter":{"breakdown":"$browser","breakdown_limit":30}}"#)?
+    assert daily_plan(big_limit, 0).is_none()
+    let small_limit = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"breakdownFilter":{"breakdown":"$browser","breakdown_limit":10}}"#)?
+    let small_plan = daily_plan(small_limit, 0) ?? fail std.Malformed { at: 0 }
+    assert small_plan.breakdown_limit == 10
+    let sticky = std.json.Value.parse(r#"{"kind":"StickinessQuery","series":[{"kind":"EventsNode","event":"a"}],"breakdownFilter":{"breakdown":"$browser"}}"#)?
+    assert daily_plan(sticky, 0).is_none()
+    let agg_index = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"breakdownFilter":{"breakdown":"$browser","aggregation_breakdown_index":1}}"#)?
+    assert daily_plan(agg_index, 0).is_none()
+}
+
 // test/test_trends_query_runner.py::test_days_of_week_filters_events_and_day_buckets
 test "PostHog filters both events and day buckets" {
     let request = r#"{"query":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"$pageview"}],"dateRange":{"date_from":"2020-01-06","date_to":"2020-01-12","daysOfWeek":[1,2]},"interval":"day"}}"#
