@@ -78,7 +78,7 @@ def run(stack, binary):
     check(app.request(base, auth=reader)['count'] == 1, 'scoped read key')
     app.request(base, {'name': 'Nope'}, expected=403, auth=reader)
 
-    app.request(base + str(created['id']) + '/', {'deleted': True})
+    send('PATCH', base + str(created['id']) + '/', {'deleted': True})
     app.request(base + str(created['id']) + '/', expected=404)
     gone = trends({'kind': 'ActionsNode', 'id': created['id']})
     check(gone['results'][0]['count'] == 0, f'deleted action matches nothing: {gone}')
