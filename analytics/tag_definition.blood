@@ -1,0 +1,133 @@
+namespace dashhog
+
+// posthog/models/{tag,tagged_item}.py. The table name disambiguates equal
+// integer or UUID keys across object types. Install after the resource tables.
+priv fn tag_definition_migrations(persisted: bool = false) -> str {
+    """
+    CREATE TABLE IF NOT EXISTS posthog_tag (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+        name varchar(255) NOT NULL,
+        UNIQUE(team_id,name), UNIQUE(team_id,id)
+    );
+    CREATE TABLE IF NOT EXISTS posthog_taggeditem (
+        team_id bigint NOT NULL, tag_id uuid NOT NULL,
+        content_type text NOT NULL, object_id text NOT NULL,
+        PRIMARY KEY(team_id,tag_id,content_type,object_id),
+        FOREIGN KEY(team_id,tag_id) REFERENCES posthog_tag(team_id,id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS tagged_object ON posthog_taggeditem(team_id,content_type,object_id);
+    CREATE TABLE IF NOT EXISTS tag_management (
+        environment_id bigint PRIMARY KEY REFERENCES posthog_team ON DELETE CASCADE,
+        enabled boolean NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS tag_mutation (
+        team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+        user_id bigint NOT NULL REFERENCES posthog_user ON DELETE CASCADE,
+        attempted_at timestamptz NOT NULL DEFAULT clock_timestamp()
+    );
+    CREATE INDEX IF NOT EXISTS tag_mutation_window ON tag_mutation(team_id,user_id,attempted_at);
+    CREATE OR REPLACE FUNCTION tagify(label text) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$normalize$$
+        SELECT lower(regexp_replace(label,'^[[:space:]]+|[[:space:]]+$$','','g'))
+    $$normalize$$;
+    ${tag_definition_assignments()}
+    ${tag_definition_management(persisted)}
+    ${tag_bulk_sql()}
+    """
+}
+
+priv fn tag_definition_migrate(pg: Postgres) needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let persisted = false
+    for flag in (std.os.env("PERSISTED_FEATURE_FLAGS") ?? "").split(",") {
+        if flag.trim()=="tag-management" { persisted=true }
+    }
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        ${tag_definition_migrations(persisted)}
+        COMMIT;
+    """, [])?
+}
+
+// Keep existing resource serializers and tag management on one write path.
+// AFTER triggers only see accepted rows, including INSERT ... ON CONFLICT.
+// Do not collect unrelated unassigned definitions when replacing a tag list.
+priv fn tag_definition_assignments() -> str {
+    """
+    CREATE OR REPLACE FUNCTION normalize_tags() RETURNS trigger LANGUAGE plpgsql SET search_path=dashhog AS $$normalize$$
+    DECLARE
+        labels jsonb;
+    BEGIN
+        IF TG_ARGV[0]='doc' THEN labels:=NEW.doc->'tags'; ELSE labels:=to_jsonb(NEW.tags); END IF;
+        IF labels IS NULL THEN RETURN NEW; END IF;
+        IF jsonb_typeof(labels)<>'array' OR EXISTS (
+            SELECT FROM jsonb_array_elements(labels) x WHERE jsonb_typeof(x)<>'string'
+        ) THEN RAISE invalid_parameter_value; END IF;
+        SELECT coalesce(jsonb_agg(DISTINCT tagify(x) ORDER BY tagify(x)),'[]')
+          INTO labels FROM jsonb_array_elements_text(labels) x;
+        IF TG_ARGV[0]='doc' THEN NEW.doc:=jsonb_set(NEW.doc,'{tags}',labels);
+        ELSIF TG_ARGV[0]='array' THEN NEW.tags:=ARRAY(SELECT jsonb_array_elements_text(labels));
+        ELSE NEW.tags:=labels; END IF;
+        RETURN NEW;
+    END $$normalize$$;
+
+    CREATE OR REPLACE FUNCTION sync_tag_assignments() RETURNS trigger LANGUAGE plpgsql SET search_path=dashhog AS $$sync$$
+    DECLARE
+        tid bigint;
+        object_key text;
+        labels jsonb := '[]';
+        detached uuid[];
+    BEGIN
+        IF TG_OP='DELETE' THEN
+            tid:=OLD.team_id; object_key:=OLD.id::text;
+        ELSE
+            tid:=NEW.team_id; object_key:=NEW.id::text;
+            IF TG_ARGV[0]='doc' THEN labels:=NEW.doc->'tags'; ELSE labels:=to_jsonb(NEW.tags); END IF;
+            labels:=coalesce(labels,'[]');
+            IF TG_OP='INSERT' AND labels='[]' THEN RETURN NULL; END IF;
+        END IF;
+        SELECT project_id INTO STRICT tid FROM posthog_team WHERE id=tid;
+        PERFORM pg_advisory_xact_lock(5521735,tid::integer);
+        INSERT INTO posthog_tag(team_id,name)
+            SELECT tid,x FROM jsonb_array_elements_text(labels) x ORDER BY x
+            ON CONFLICT(team_id,name) DO NOTHING;
+        INSERT INTO posthog_taggeditem(team_id,tag_id,content_type,object_id)
+            SELECT tid,t.id,TG_TABLE_NAME,object_key FROM jsonb_array_elements_text(labels) x
+            JOIN posthog_tag t ON t.team_id=tid AND t.name=x ON CONFLICT DO NOTHING;
+        WITH removed AS (
+            DELETE FROM posthog_taggeditem i USING posthog_tag t
+            WHERE i.team_id=tid AND i.content_type=TG_TABLE_NAME AND i.object_id=object_key
+              AND t.team_id=tid AND t.id=i.tag_id AND NOT labels ? t.name
+            RETURNING i.tag_id
+        ) SELECT array_agg(tag_id) INTO detached FROM removed;
+        IF detached IS NOT NULL THEN
+            DELETE FROM posthog_tag t WHERE t.team_id=tid AND t.id=ANY(detached)
+              AND NOT EXISTS(SELECT FROM posthog_taggeditem i WHERE i.team_id=tid AND i.tag_id=t.id);
+        END IF;
+        RETURN NULL;
+    END $$sync$$;
+
+    -- The definition tables are optional. Only bind a table once, and backfill
+    -- its existing rows in the same transaction that installs both triggers.
+    DO $$bind$$
+    DECLARE
+        source record;
+    BEGIN
+        FOR source IN SELECT * FROM (VALUES
+            ('posthog_dashboard','tags','json'), ('posthog_insight','tags','json'),
+            ('posthog_experiment','doc','doc'), ('posthog_eventdefinition','tags','array'),
+            ('posthog_propertydefinition','tags','array')
+        ) AS models(tbl,col,kind) LOOP
+            IF to_regclass(source.tbl) IS NULL OR EXISTS (SELECT FROM pg_trigger
+                WHERE tgrelid=to_regclass(source.tbl) AND tgname='sync_tag_assignments') THEN CONTINUE; END IF;
+            EXECUTE format('CREATE TRIGGER normalize_tags BEFORE INSERT OR UPDATE OF %I ON %I
+                FOR EACH ROW EXECUTE FUNCTION normalize_tags(%L)',source.col,source.tbl,source.kind);
+            EXECUTE format('CREATE TRIGGER sync_tag_assignments AFTER INSERT OR UPDATE OF %I OR DELETE ON %I
+                FOR EACH ROW EXECUTE FUNCTION sync_tag_assignments(%L)',source.col,source.tbl,source.kind);
+            EXECUTE format('UPDATE %I SET %I=%I WHERE %s',source.tbl,source.col,source.col,
+                CASE WHEN source.kind='doc' THEN 'doc->''tags'' <> ''[]''' ELSE 'to_jsonb(tags) <> ''[]''' END);
+        END LOOP;
+    END $$bind$$;
+    """
+}

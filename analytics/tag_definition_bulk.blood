@@ -1,0 +1,66 @@
+namespace dashhog
+
+// posthog/api/tagged_item.py apply_bulk_tag_changes. Read the current tags
+// after acquiring the same team lock as write_dashboard and manage_tag.
+priv fn tag_bulk_sql() -> str {
+    """
+    CREATE OR REPLACE FUNCTION bulk_tags(tid bigint, tenant uuid, org uuid, resource text, patch jsonb)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog AS $$bulk$$
+    DECLARE
+        model text;
+        names text[];
+        result jsonb;
+        bad constant jsonb := '{"detail":"Invalid bulk tag changes."}';
+    BEGIN
+        model:=CASE resource WHEN 'dashboards' THEN 'posthog_dashboard' WHEN 'insights' THEN 'posthog_insight' END;
+        IF model IS NULL THEN RETURN bad; END IF;
+        SELECT array_agg(DISTINCT tagify(x)) INTO names FROM jsonb_array_elements_text(patch->'tags') x;
+        IF jsonb_array_length(patch->'ids')*cardinality(names)>10000 OR
+            EXISTS(SELECT FROM unnest(names) x WHERE length(x) NOT BETWEEN 1 AND 255) THEN RETURN bad; END IF;
+        PERFORM FROM posthog_team WHERE id=tid AND uuid=tenant AND organization_id=org FOR UPDATE;
+        IF NOT FOUND THEN RETURN bad; END IF;
+        PERFORM pg_advisory_xact_lock(5521735,tid::integer);
+        EXECUTE format('
+            WITH requested AS (
+                SELECT DISTINCT value::bigint id FROM jsonb_array_elements_text($$2->''ids'')
+            ), changed AS (
+                UPDATE %I r SET tags=CASE $$2->>''action''
+                    WHEN ''add'' THEN r.tags || to_jsonb($$3)
+                    WHEN ''remove'' THEN r.tags - $$3
+                    ELSE coalesce(to_jsonb($$3),''[]'') END
+                FROM requested q WHERE r.team_id=$$1 AND r.id=q.id AND NOT r.deleted
+                RETURNING r.id,r.tags
+            )
+            SELECT jsonb_build_object(
+                ''updated'',coalesce((SELECT jsonb_agg(c ORDER BY c.id) FROM changed c),''[]''),
+                ''skipped'',coalesce((SELECT jsonb_agg(jsonb_build_object(
+                    ''id'',q.id,''reason'',''Not found or no edit access'') ORDER BY q.id)
+                    FROM requested q LEFT JOIN changed c USING(id) WHERE c.id IS NULL),''[]''))',model)
+            INTO result USING tid,patch,names;
+        RETURN result;
+    EXCEPTION WHEN data_exception THEN RETURN bad;
+    END $$bulk$$;
+    """
+}
+
+priv fn tag_bulk_api(server: Server, req: Request, resource: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    if req.method!="POST" { return pg_response(405,"{}") }
+    if !server.key_hash.is_empty() { return pg_response(403,"{}") }
+    let bad = PgResponse { status: 400, body: r#"{"detail":"Invalid bulk tag changes."}"# }
+    if req.body.contains("\\u0000") { return .Some(bad) }
+    let patch = std.json.Value.parse(req.body) ?? return .Some(bad)
+    let ids = trend_field(patch,"ids")
+    let tags = trend_field(patch,"tags")
+    let action = field(patch,"action")
+    if !dashboard_ids(ids) || ids.len()==0 || ids.len()>500 || !tags.is_array() || tags.len()>100 ||
+        (action!="set" && (tags.len()==0 || (action!="add" && action!="remove"))) { return .Some(bad) }
+    for i in 0..tags.len() {
+        let name = (tags.at(i) ?? .Null).as_str() ?? return .Some(bad)
+        if name.trim().is_empty() || name.contains("\u{0}") { return .Some(bad) }
+    }
+    let raw = pg_query(server.pg,"SELECT dashhog.bulk_tags($$1,$$2,$$3,$$4,$$5)",
+        ["${server.team_id}",server.instance.team.clone(),server.instance.org.clone(),resource.clone(),patch.encode()])?
+    let result = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+    if result.get_view("detail") is .Some(_) { return .Some(bad) }
+    pg_response(200,raw)
+}
