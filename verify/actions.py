@@ -1,4 +1,5 @@
 """HTTP cases adapted from products/actions/backend/tests/api/test_action.py at verify/posthog.rev."""
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -17,6 +18,19 @@ def run(stack, binary):
     base = '/api/projects/1/actions/'
     app.request(base, auth='', expected=401)
 
+    def send(method, path, data, status=200, auth=None):
+        from http.client import HTTPConnection
+        client = HTTPConnection('127.0.0.1', app.port, timeout=10)
+        try:
+            client.request(method, path, json.dumps(data), {
+                'Authorization': 'Bearer ' + (auth or app.admin), 'Content-Type': 'application/json'})
+            response = client.getresponse()
+            body = response.read()
+            check(response.status == status, f'{method} {path}: {response.status}, expected {status}')
+            return json.loads(body) if body else None
+        finally:
+            client.close()
+
     def capture(event, browser, distinct):
         app.request('/batch/', {'api_key': app.token, 'batch': [{
             'event': event, 'distinct_id': distinct, 'uuid': str(uuid4()),
@@ -28,11 +42,11 @@ def run(stack, binary):
     capture('$pageview', 'Chrome', 'chrome-user-2')
     capture('$pageview', 'Firefox', 'firefox-user')
 
-    created = app.request(base, {
+    created = send('POST', base, {
         'name': 'Chrome pageviews',
         'steps': [{'event': '$pageview', 'properties': [
             {'key': '$browser', 'value': 'Chrome', 'operator': 'exact', 'type': 'event'}]}],
-    }, expected=201)
+    }, 201)
     check(created['name'] == 'Chrome pageviews', f'action name: {created}')
     check(created['is_action'] is True and created['deleted'] is False, f'action flags: {created}')
     check(created['steps'][0]['event'] == '$pageview', f'action steps: {created}')
@@ -59,8 +73,8 @@ def run(stack, binary):
           f'action/event trend parity: {by_action} vs {by_event}')
     check(by_action['results'][0]['label'] == 'Chrome pageviews', f'action label: {by_action}')
 
-    reader = app.request('/api/personal_api_keys/', {
-        'label': 'reader', 'scopes': ['action:read'], 'scoped_teams': [1]}, expected=201)['value']
+    reader = send('POST', '/api/personal_api_keys/', {
+        'label': 'reader', 'scopes': ['action:read'], 'scoped_teams': [1]}, 201)['value']
     check(app.request(base, auth=reader)['count'] == 1, 'scoped read key')
     app.request(base, {'name': 'Nope'}, expected=403, auth=reader)
 
