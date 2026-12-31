@@ -432,7 +432,8 @@ priv fn route(fd: std.os.Fd, base: Server, req: Request) needs { std.sys.Env, st
     // above (and key_access requires owner membership); token admins resolve
     // to the bootstrap owner (15). Missing level fails closed to Member.
     let level = trend_field(scope,"level").as_u64() ?? 1
-    let p = normalized.path.clone()
+    let p_raw = normalized.path.clone()
+    let p = if p_raw.len() > 1 && p_raw.ends_with("/") { p_raw[0..p_raw.len() - 1].clone() } else { p_raw }
     let org_admin_write = req.method != "GET" && p.starts_with("/api/organizations/")
         && !p.contains("/members") && !p.contains("/invites")
     let project_admin_write = ((p == "/api/projects" || p == "/api/environments") && req.method == "POST")
