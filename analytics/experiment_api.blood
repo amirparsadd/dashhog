@@ -44,6 +44,457 @@ priv fn experiment_api(server: Server, req: Request) -> Option<PgResponse> needs
     pg_response(if op=="create" { 201 } else { 200 },result)
 }
 
+// --- Breakdown / winsorization / CUPED config (hogql_queries) ----------------
+// BreakdownFilter parsing mirrors experiment_query_runner.py
+// _get_breakdowns_for_builder (max 3, element breakdowns rejected) and
+// breakdown_injector.py: only event properties can be read from the event
+// payload this scan sees, and a missing value takes the upstream null label.
+priv struct ExperimentBreakdownSpec {
+    priv property: str
+}
+
+priv fn experiment_breakdown_property(value: std.json.Value) -> str {
+    value.as_str() ?? value.encode()
+}
+
+priv fn experiment_breakdown_specs(filter: std.json.Value) -> Option<Vec<ExperimentBreakdownSpec>> {
+    if filter.is_null() { return .Some([]) }
+    let listed = trend_field(filter, "breakdowns")
+    if !listed.is_null() {
+        if !listed.is_array() || listed.len() > 3 { return .None }
+        let specs: Vec<ExperimentBreakdownSpec> = []
+        for i in 0..listed.len() {
+            let item = listed.at(i) ?? return .None
+            if !item.is_object() { return .None }
+            let kind = trend_text(item, "type")
+            if kind == "element" || (!kind.is_empty() && kind != "event") { return .None }
+            if !trend_field(item, "group_type_index").is_null() { return .None }
+            let property = experiment_breakdown_property(trend_field(item, "property"))
+            if property.is_empty() { return .None }
+            specs.push(ExperimentBreakdownSpec { property })
+        }
+        return .Some(specs)
+    }
+    let mode = trend_text(filter, "breakdown_type")
+    if (!mode.is_empty() && mode != "event") || !trend_field(filter, "breakdown_group_type_index").is_null() { return .None }
+    if trend_field(filter, "breakdown_normalize_url") == (.Bool { value: true }) { return .None }
+    let raw = trend_field(filter, "breakdown")
+    if raw.is_null() { return .Some([]) }
+    if raw is .Str { value } {
+        if value.is_empty() { return .Some([]) }
+        return .Some([ExperimentBreakdownSpec { property: value.clone() }])
+    }
+    if !raw.is_array() || raw.len() > 3 { return .None }
+    let specs: Vec<ExperimentBreakdownSpec> = []
+    for i in 0..raw.len() {
+        let property = experiment_breakdown_property(raw.at(i) ?? return .None)
+        if property.is_empty() { return .None }
+        specs.push(ExperimentBreakdownSpec { property })
+    }
+    .Some(specs)
+}
+
+priv fn experiment_breakdown_expr(property: str) -> str {
+    let raw = "JSONExtractRaw(payload,'properties',${sql_text(property)})"
+    let label = sql_text("$$$$_posthog_breakdown_null_$$$$")
+    "multiIf($raw IN ('','null'),$label,JSONType($raw)='String',JSONExtractString($raw),$raw)"
+}
+
+priv fn experiment_breakdown_hits_cols(specs: Vec<ExperimentBreakdownSpec>) -> str {
+    let cols = ""
+    let index: u64 = 0
+    for spec in specs {
+        index += 1
+        cols.push(", ${experiment_breakdown_expr(spec.property)} AS breakdown_value_$index")
+    }
+    cols
+}
+
+priv fn experiment_breakdown_actor_cols(specs: Vec<ExperimentBreakdownSpec>) -> str {
+    let cols = ""
+    let index: u64 = 0
+    for _spec in specs {
+        index += 1
+        cols.push(", argMinIf(breakdown_value_$index,ts,exposed) AS breakdown_value_$index")
+    }
+    cols
+}
+
+priv fn experiment_breakdown_group_cols(specs: Vec<ExperimentBreakdownSpec>) -> str {
+    let cols = ""
+    let index: u64 = 0
+    for _spec in specs {
+        index += 1
+        cols.push(",breakdown_value_$index")
+    }
+    cols
+}
+
+// Conversion window in seconds: outer None is invalid (400), inner None is unset.
+priv fn experiment_conversion_seconds(metric: std.json.Value) -> Option<Option<u64>> {
+    let window = trend_field(metric, "conversion_window")
+    if window.is_null() { return .Some(.None) }
+    let n = window.as_u64() ?? return .None
+    let unit = trend_text(metric, "conversion_window_unit")
+    let seconds = if unit == "minute" { 60 } else if unit == "hour" { 3600 } else if unit == "day" { 86400 } else if unit == "week" { 604800 } else { return .None }
+    if n == 0 || n > 315360000 / seconds { return .None }
+    .Some(.Some(n * seconds))
+}
+
+// base_query_utils.py winsorization_bound_expr: quantileExact(level) of the
+// per-entity value pooled across variants, min/max when the bound is unset.
+priv fn experiment_winsor_bound(level: std.json.Value, value_expr: str, ignore_zeros: bool) -> Option<str> {
+    if level.is_null() { return .Some("min($value_expr)") }
+    let pct = level.as_f64() ?? return .None
+    if !std.f64.is_finite(pct) || pct < 0.0 || pct > 1.0 { return .None }
+    let over = if ignore_zeros { "if($value_expr != 0,$value_expr,null)" } else { value_expr.clone() }
+    .Some("quantileExact(${std.json.encode(pct)})($over)")
+}
+
+// cuped_config.py: experiment `cuped` dict wins, lookback clamped to [1, 30]
+// with invalid values falling back to 14 (no team defaults exist here).
+@derive(Copy)
+priv struct ExperimentCupedConfig {
+    priv enabled: bool
+    priv lookback_days: u64
+}
+
+priv fn experiment_cuped_lookback(value: std.json.Value, fallback: u64) -> u64 {
+    let n = value.as_f64() ?? (std.num.parse_f64((value.as_str() ?? "").trim()) ?? return fallback)
+    if !std.f64.is_finite(n) { return fallback }
+    let days = n.to_i64()
+    if days < 1 { 1 } else if days > 30 { 30 } else { days.to_u64() }
+}
+
+priv fn experiment_cuped_config(config: std.json.Value, supported: bool) -> ExperimentCupedConfig {
+    let disabled = ExperimentCupedConfig { enabled: false, lookback_days: 14 }
+    if !supported { return disabled }
+    let cuped = trend_field(config, "cuped")
+    if !(trend_field(cuped, "enabled").as_bool() ?? false) { return disabled }
+    ExperimentCupedConfig { enabled: true, lookback_days: experiment_cuped_lookback(trend_field(cuped, "lookback_days"), 14) }
+}
+
+priv fn experiment_variant_keys(doc: std.json.Value) -> Vec<str> {
+    let flag = trend_field(doc, "feature_flag")
+    let variants = trend_field(trend_field(trend_field(flag, "filters"), "multivariate"), "variants")
+    let excluded = trend_field(doc, "excluded_variants")
+    let keys: Vec<str> = []
+    for i in 0..variants.len() {
+        let item = variants.at(i) ?? .Null
+        let key = trend_text(item, "key")
+        if key.is_empty() { continue }
+        let skip = false
+        for j in 0..excluded.len() {
+            if experiment_breakdown_property(excluded.at(j) ?? .Null) == key { skip = true }
+        }
+        if !skip { keys.push(key) }
+    }
+    keys
+}
+
+// One result row of the extended paths, mirroring ExperimentStatsBase plus
+// the overall_* quantile columns and the extra sums ratio/CUPED carry.
+priv struct ExperimentApiArm {
+    priv key: str
+    priv breakdown: Vec<str>
+    priv number_of_samples: u64
+    priv sum: f64
+    priv sum_squares: f64
+    priv has_denominator: bool
+    priv denominator_sum: f64
+    priv denominator_sum_squares: f64
+    priv numerator_denominator_sum_product: f64
+    priv has_covariate: bool
+    priv covariate_sum: f64
+    priv covariate_sum_squares: f64
+    priv covariate_sum_product: f64
+    priv has_quantile: bool
+    priv quantile_grid: Vec<f64>
+    priv overall_sum: f64
+    priv overall_sum_squares: f64
+    priv overall_numerator_denominator_product: f64
+    priv overall_quantile_grid: Vec<f64>
+}
+
+priv fn experiment_zero_api_arm(key: str, breakdown: Vec<str>) -> ExperimentApiArm {
+    ExperimentApiArm { key: key.clone(), breakdown: breakdown.clone(), number_of_samples: 0, sum: 0.0, sum_squares: 0.0,
+        has_denominator: false, denominator_sum: 0.0, denominator_sum_squares: 0.0,
+        numerator_denominator_sum_product: 0.0, has_covariate: false, covariate_sum: 0.0,
+        covariate_sum_squares: 0.0, covariate_sum_product: 0.0, has_quantile: false,
+        quantile_grid: [], overall_sum: 0.0, overall_sum_squares: 0.0,
+        overall_numerator_denominator_product: 0.0, overall_quantile_grid: [] }
+}
+
+priv fn experiment_row_f64(row: std.json.Value, key: str) -> f64 {
+    trend_field(row, key).as_f64() ?? 0.0
+}
+
+priv fn experiment_row_grid(row: std.json.Value, key: str) -> Vec<f64> {
+    std.json.decode<Vec<f64>>(trend_field(row, key).encode()) ?? []
+}
+
+priv fn experiment_api_arm(row: std.json.Value, spec_count: u64, mode: str) -> ExperimentApiArm {
+    let breakdown: Vec<str> = []
+    for i in 0..spec_count {
+        let alias = "breakdown_value_${i + 1}"
+        let value = trend_field(row, alias)
+        breakdown.push(value.as_str() ?? (if value.is_null() { "$$$$_posthog_breakdown_null_$$$$" } else { value.encode() }))
+    }
+    let arm = experiment_zero_api_arm(trend_text(row, "key"), breakdown)
+    arm.number_of_samples = trend_field(row, "number_of_samples").as_u64() ?? 0
+    arm.sum = experiment_row_f64(row, "sum")
+    arm.sum_squares = experiment_row_f64(row, "sum_squares")
+    if mode == "ratio" || mode == "quantile" {
+        arm.has_denominator = true
+        arm.denominator_sum = experiment_row_f64(row, "denominator_sum")
+        arm.denominator_sum_squares = experiment_row_f64(row, "denominator_sum_squares")
+        arm.numerator_denominator_sum_product = experiment_row_f64(row, "numerator_denominator_sum_product")
+    }
+    if mode == "cuped" {
+        arm.has_covariate = true
+        arm.covariate_sum = experiment_row_f64(row, "covariate_sum")
+        arm.covariate_sum_squares = experiment_row_f64(row, "covariate_sum_squares")
+        arm.covariate_sum_product = experiment_row_f64(row, "covariate_sum_product")
+    }
+    if mode == "quantile" {
+        arm.has_quantile = true
+        arm.quantile_grid = experiment_row_grid(row, "quantile_grid")
+        arm.overall_sum = experiment_row_f64(row, "overall_sum")
+        arm.overall_sum_squares = experiment_row_f64(row, "overall_sum_squares")
+        arm.overall_numerator_denominator_product = experiment_row_f64(row, "overall_numerator_denominator_product")
+        arm.overall_quantile_grid = experiment_row_grid(row, "overall_quantile_grid")
+    }
+    arm
+}
+
+// utils.py read_variant_quantile/quantile_statistic over one arm's grid.
+priv fn experiment_quantile_stat(arm: ExperimentApiArm, nu: f64) -> Option<ExperimentQuantile> {
+    let levels = experiment_quantile_grid_levels(nu)
+    let grid = arm.quantile_grid.clone()
+    let n_events = arm.denominator_sum
+    if n_events <= 0.0 || grid.len() != 1 + 2 * levels.len() { return .None }
+    let bounds: Vec<ExperimentQuantileBounds> = []
+    for j in 0..levels.len() {
+        bounds.push(ExperimentQuantileBounds { n_star: levels[j].n_star, lower: grid[1 + 2 * j], upper: grid[2 + 2 * j] })
+    }
+    let chosen = experiment_choose_quantile_bounds(n_events, bounds) ?? return .None
+    .Some(ExperimentQuantile { nu, n: n_events, n_clusters: arm.number_of_samples.to_f64(),
+        quantile: grid[0], quantile_lower: chosen.lower, quantile_upper: chosen.upper, n_star: chosen.n_star,
+        s_sum: arm.sum, s_sum_squares: arm.sum_squares, n_sum: arm.denominator_sum,
+        n_sum_squares: arm.denominator_sum_squares, s_n_sum_of_products: arm.numerator_denominator_sum_product })
+}
+
+// utils.py validate_variant_result for the modes wired here.
+priv fn experiment_api_validation(arm: ExperimentApiArm, mode: str, is_baseline: bool, absolute: bool,
+                                  quantile: Option<ExperimentQuantile>) -> Vec<str> {
+    let failures: Vec<str> = []
+    if arm.number_of_samples < 50 { failures.push("not-enough-exposures") }
+    if mode == "ratio" && arm.denominator_sum == 0.0 { failures.push("not-enough-metric-data") }
+    if mode == "quantile" {
+        if quantile is .None { failures.push("not-enough-metric-data") }
+        else if quantile is .Some(q) {
+            if !experiment_quantile_validation_errors(q.clone()).is_empty() { failures.push("not-enough-metric-data") }
+            else if is_baseline && !absolute && q.quantile == 0.0 { failures.push("baseline-mean-is-zero") }
+        }
+    } else if is_baseline && arm.sum == 0.0 { failures.push("baseline-mean-is-zero") }
+    failures
+}
+
+priv fn experiment_api_arm_fields(arm: ExperimentApiArm, failures: Vec<str>) -> str {
+    let raw = "\"key\":${std.json.encode(arm.key.clone())},\"number_of_samples\":${arm.number_of_samples},\"sum\":${std.json.encode(arm.sum)},\"sum_squares\":${std.json.encode(arm.sum_squares)}"
+    let fields = "$raw,\"validation_failures\":${std.json.encode(failures)}"
+    if arm.has_denominator {
+        fields.push(",\"denominator_sum\":${std.json.encode(arm.denominator_sum)},\"denominator_sum_squares\":${std.json.encode(arm.denominator_sum_squares)},\"numerator_denominator_sum_product\":${std.json.encode(arm.numerator_denominator_sum_product)}")
+    }
+    if arm.has_quantile { fields.push(",\"quantile_grid\":${std.json.encode(arm.quantile_grid.clone())}") }
+    if arm.has_covariate {
+        fields.push(",\"covariate_sum\":${std.json.encode(arm.covariate_sum)},\"covariate_sum_squares\":${std.json.encode(arm.covariate_sum_squares)},\"covariate_sum_product\":${std.json.encode(arm.covariate_sum_product)}")
+    }
+    fields
+}
+
+priv fn experiment_baseline_key(config: std.json.Value, keys: Vec<str>) -> str {
+    let key = trend_text(config, "baseline_variant_key")
+    if key.is_empty() && keys.is_empty() { return "control" }
+    if key.is_empty() {
+        for candidate in keys {
+            if key.is_empty() || candidate == "control" { key = candidate.clone() }
+        }
+    }
+    key
+}
+
+// The 400s experiment_report emits, checked before a parts build so the
+// breakdown assembly can reuse the same responses.
+priv fn experiment_api_reportable(arms: Vec<ExperimentApiArm>, config: std.json.Value) -> Option<PgResponse> {
+    let settings = experiment_settings(config)
+    if settings.level == 0.0 || settings.level == 1.0 {
+        return pg_response(400, r#"{"detail":"Alpha and credible interval level must be strictly between zero and one."}"#)
+    }
+    let keys: Vec<str> = []
+    for arm in arms { keys.push(arm.key.clone()) }
+    let key = experiment_baseline_key(config, keys)
+    for candidate in keys {
+        if candidate == key { return .None }
+    }
+    let detail = std.json.encode("No exposures for the '$key' variant yet. Results can be calculated once it has data.")
+    pg_response(400, "{\"code\":\"no_data\",\"detail\":$detail}")
+}
+
+priv struct ExperimentApiParts {
+    priv baseline: str
+    priv variants: Vec<str>
+}
+
+priv fn experiment_api_sample(arm: ExperimentApiArm) -> ExperimentSample {
+    ExperimentSample { n: arm.number_of_samples.to_f64(), sum: arm.sum, squares: arm.sum_squares }
+}
+
+priv fn experiment_api_parts(arms: Vec<ExperimentApiArm>, config: std.json.Value, mode: str, binary: bool, nu: f64) -> ExperimentApiParts {
+    let settings = experiment_settings(config)
+    let keys: Vec<str> = []
+    for arm in arms { keys.push(arm.key.clone()) }
+    let key = experiment_baseline_key(config, keys)
+    let baseline: Option<u64> = .None
+    for i in 0..arms.len() {
+        if arms[i].key == key { baseline = .Some(i) }
+    }
+    let .Some(index) = baseline else { return ExperimentApiParts { baseline: "{}", variants: [] } }
+    let base_quantile: Option<ExperimentQuantile> = if mode == "quantile" { experiment_quantile_stat(arms[index].clone(), nu) } else { .None }
+    let base_failures = experiment_api_validation(arms[index].clone(), mode, true, settings.absolute, base_quantile.clone())
+    let base = experiment_api_arm_fields(arms[index].clone(), base_failures)
+    let base_arm = arms[index].clone()
+    let variants: Vec<str> = []
+    for arm in arms {
+        if arm.key == key { continue }
+        let quantile: Option<ExperimentQuantile> = if mode == "quantile" { experiment_quantile_stat(arm, nu) } else { .None }
+        let failures = experiment_api_validation(arm, mode, false, settings.absolute, quantile.clone())
+        let result: Option<ExperimentInference> = .None
+        if base_failures.is_empty() && failures.is_empty() {
+            if mode == "ratio" {
+                let control = experiment_ratio(arms[index].number_of_samples.to_f64(), experiment_api_sample(base_arm), false,
+                    ExperimentSample { n: arms[index].number_of_samples.to_f64(), sum: arms[index].denominator_sum, squares: arms[index].denominator_sum_squares },
+                    false, arms[index].numerator_denominator_sum_product)
+                let treatment = experiment_ratio(arm.number_of_samples.to_f64(), experiment_api_sample(arm), false,
+                    ExperimentSample { n: arm.number_of_samples.to_f64(), sum: arm.denominator_sum, squares: arm.denominator_sum_squares },
+                    false, arm.numerator_denominator_sum_product)
+                if control is .Some(c) && treatment is .Some(t) { result = experiment_ratio_compare(c, t, settings) }
+            } else if mode == "quantile" {
+                if base_quantile is .Some(c) && quantile is .Some(t) { result = experiment_quantile_compare(c, t, settings) }
+            } else if mode == "cuped" {
+                let t_cov = ExperimentCupedCovariate { pre: ExperimentSample { n: arm.number_of_samples.to_f64(), sum: arm.covariate_sum, squares: arm.covariate_sum_squares }, sum_of_cross_products: arm.covariate_sum_product }
+                let c_cov = ExperimentCupedCovariate { pre: ExperimentSample { n: arms[index].number_of_samples.to_f64(), sum: arms[index].covariate_sum, squares: arms[index].covariate_sum_squares }, sum_of_cross_products: arms[index].covariate_sum_product }
+                let adjusted = experiment_cuped_adjust(experiment_api_sample(arm), experiment_api_sample(base_arm), t_cov, c_cov, false)
+                if adjusted is .Some(adj) { result = experiment_cuped_compare(adj, settings) }
+            } else {
+                result = experiment_compare(experiment_api_sample(base_arm), experiment_api_sample(arm), binary, settings)
+            }
+        }
+        let fields = experiment_api_arm_fields(arm, failures)
+        let inference = experiment_inference_fields(result, settings.frequentist)
+        variants.push("{$fields,$inference}")
+    }
+    ExperimentApiParts { baseline: base, variants }
+}
+
+// utils.py aggregate_variants_across_breakdowns over the additive fields;
+// for quantiles the sums come from the overall_* columns and the grid is
+// the first non-empty overall grid.
+priv fn experiment_aggregate_api_arms(rows: Vec<ExperimentApiArm>, overall_quantile: bool) -> Vec<ExperimentApiArm> {
+    let keys: Vec<str> = []
+    for row in rows {
+        if !keys.contains(row.key.clone()) { keys.push(row.key.clone()) }
+    }
+    let aggregated: Vec<ExperimentApiArm> = []
+    for key in keys {
+        let arm = experiment_zero_api_arm(key, [])
+        for row in rows {
+            if row.key != key { continue }
+            arm.number_of_samples += row.number_of_samples
+            arm.has_denominator = row.has_denominator
+            arm.has_covariate = row.has_covariate
+            arm.has_quantile = row.has_quantile
+            if overall_quantile {
+                arm.sum += row.overall_sum
+                arm.sum_squares += row.overall_sum_squares
+                arm.numerator_denominator_sum_product += row.overall_numerator_denominator_product
+                if arm.quantile_grid.is_empty() && !row.overall_quantile_grid.is_empty() { arm.quantile_grid = row.overall_quantile_grid.clone() }
+            } else {
+                arm.sum += row.sum
+                arm.sum_squares += row.sum_squares
+                arm.numerator_denominator_sum_product += row.numerator_denominator_sum_product
+                if arm.quantile_grid.is_empty() && !row.quantile_grid.is_empty() { arm.quantile_grid = row.quantile_grid.clone() }
+            }
+            arm.denominator_sum += row.denominator_sum
+            arm.denominator_sum_squares += row.denominator_sum_squares
+            arm.covariate_sum += row.covariate_sum
+            arm.covariate_sum_squares += row.covariate_sum_squares
+            arm.covariate_sum_product += row.covariate_sum_product
+        }
+        if overall_quantile {
+            arm.overall_sum = arm.sum
+            arm.overall_sum_squares = arm.sum_squares
+            arm.overall_numerator_denominator_product = arm.numerator_denominator_sum_product
+            arm.overall_quantile_grid = arm.quantile_grid.clone()
+        }
+        aggregated.push(arm)
+    }
+    aggregated
+}
+
+priv fn experiment_breakdown_rows(rows: Vec<ExperimentApiArm>, keys: Vec<str>) -> Vec<ExperimentApiArm> {
+    let tuples: Vec<Vec<str>> = []
+    for row in rows {
+        if !row.breakdown.is_empty() && !tuples.contains(row.breakdown.clone()) { tuples.push(row.breakdown.clone()) }
+    }
+    let filled = rows.clone()
+    for tuple in tuples {
+        for key in keys {
+            let present = false
+            for row in filled {
+                if row.key == key && row.breakdown == tuple { present = true }
+            }
+            if !present { filled.push(experiment_zero_api_arm(key, tuple)) }
+        }
+    }
+    filled
+}
+
+priv fn experiment_api_response(rows: Vec<ExperimentApiArm>, keys: Vec<str>, config: std.json.Value, mode: str,
+                                binary: bool, nu: f64, overall_quantile: bool) -> Option<PgResponse> {
+    let source = if rows.is_empty() {
+        let zeros: Vec<ExperimentApiArm> = []
+        for key in keys { zeros.push(experiment_zero_api_arm(key, [])) }
+        zeros
+    } else { rows.clone() }
+    let overall = experiment_aggregate_api_arms(source, overall_quantile)
+    if experiment_api_reportable(overall, config) is .Some(bad) { return .Some(bad) }
+    let parts = experiment_api_parts(overall, config, mode, binary, nu)
+    let rows_joined = std.text.join(parts.variants, ",")
+    let body = "{\"kind\":\"ExperimentQuery\",\"is_precomputed\":false,\"baseline\":${parts.baseline},\"variant_results\":[$rows_joined]}"
+    let filled = experiment_breakdown_rows(source, keys)
+    let tuples: Vec<Vec<str>> = []
+    for row in filled {
+        if !row.breakdown.is_empty() && !tuples.contains(row.breakdown.clone()) { tuples.push(row.breakdown.clone()) }
+    }
+    if !tuples.is_empty() {
+        let entries: Vec<str> = []
+        for tuple in tuples {
+            let group: Vec<ExperimentApiArm> = []
+            for row in filled {
+                if row.breakdown == tuple { group.push(row.clone()) }
+            }
+            let group_parts = experiment_api_parts(group, config, mode, binary, nu)
+            let joined = std.text.join(group_parts.variants, ",")
+            entries.push("{\"breakdown_value\":${std.json.encode(tuple.clone())},\"baseline\":${group_parts.baseline},\"variants\":[$joined]}")
+        }
+        let breakdown_results = std.text.join(entries, ",")
+        let trimmed = body[0..body.len() - 1].clone()
+        body = "$trimmed,\"breakdown_results\":[$breakdown_results]}"
+    }
+    pg_response(200, body)
+}
+
 priv fn experiment_results(server: Server, doc: std.json.Value, requested: std.json.Value) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     let team = sql_team(server)?
     let key = sql_text(trend_text(doc,"feature_flag_key"))
@@ -56,7 +507,24 @@ priv fn experiment_results(server: Server, doc: std.json.Value, requested: std.j
     let event = trend_text(source,"event")
     let math = trend_text(source,"math")
     let kind = trend_text(metric,"metric_type")
-    if (!math.is_empty() && math!="total" && math!="dau") || (kind!="mean" && !kind.is_empty()) || !trend_field(metric,"breakdownFilter").is_null() || !trend_field(metric,"lower_bound_percentile").is_null() || !trend_field(metric,"upper_bound_percentile").is_null() { return pg_response(400,"{}") }
+    if kind=="ratio" {
+        if !direct { return pg_response(400,"{}") }
+        return experiment_ratio_results(server,doc,metric)?
+    }
+    if kind=="quantile" {
+        if !direct { return pg_response(400,"{}") }
+        return experiment_quantile_results(server,doc,metric)?
+    }
+    if kind!="mean" && !kind.is_empty() { return pg_response(400,"{}") }
+    let specs = experiment_breakdown_specs(trend_field(metric,"breakdownFilter")) ?? return pg_response(400,"{}")
+    let winsor = !trend_field(metric,"lower_bound_percentile").is_null() || !trend_field(metric,"upper_bound_percentile").is_null()
+    let threshold = trend_field(metric,"threshold")
+    let cuped = experiment_cuped_config(trend_field(doc,"stats_config"), threshold.is_null())
+    if direct && (!specs.is_empty() || winsor || cuped.enabled) {
+        if winsor && !threshold.is_null() { return pg_response(400,"{}") }
+        return experiment_extended_mean_results(server,doc,metric,specs,winsor,cuped)?
+    }
+    if (!math.is_empty() && math!="total" && math!="dau") || !specs.is_empty() || winsor { return pg_response(400,"{}") }
     let window = trend_field(metric,"conversion_window")
     let bound = ""
     if !window.is_null() {
@@ -67,7 +535,6 @@ priv fn experiment_results(server: Server, doc: std.json.Value, requested: std.j
         bound.push(" AND t<=addSeconds(first_seen,${n*seconds})")
     }
     let count = "arrayCount(t -> t>=first_seen$bound, conversions)"
-    let threshold = trend_field(metric,"threshold")
     let value = if math=="dau" { "toUInt64($count>0)" } else { count.clone() }
     if !threshold.is_null() {
         let minimum = threshold.as_f64() ?? return pg_response(400,"{}")
@@ -104,6 +571,261 @@ priv fn experiment_results(server: Server, doc: std.json.Value, requested: std.j
     experiment_report(arms, trend_field(doc, "stats_config"), !threshold.is_null())
 }
 
+// Mean metrics with breakdowns, winsorization or CUPED. Breakdown values
+// come from each actor's first exposure (breakdown_injector.py); winsorized
+// values clamp per-entity counts to pooled percentile bounds
+// (experiment_mean_query_builder.py); the CUPED covariate is the same event
+// count in the pre-exposure lookback window of the widened scan, guarded so
+// exposures before the experiment start never count (cuped_config.py,
+// experiment_cuped_query_builder.py). Aggregating the per-breakdown arms
+// here matches aggregate_variants_across_breakdowns upstream.
+priv fn experiment_extended_mean_results(server: Server, doc: std.json.Value, metric: std.json.Value, specs: Vec<ExperimentBreakdownSpec>, winsor: bool, cuped: ExperimentCupedConfig) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let team = sql_team(server)?
+    let key = sql_text(trend_text(doc,"feature_flag_key"))
+    let start = sql_text(trend_text(doc,"start_date"))
+    let end = sql_text(trend_text(doc,"end_date"))
+    let source = trend_field(metric,"source")
+    let event = trend_text(source,"event")
+    let math = trend_text(source,"math")
+    if (!math.is_empty() && math!="total" && math!="dau") || event.is_empty() || !supports_event_filters(trend_field(source,"properties")) || trend_text(doc,"start_date").is_empty() { return pg_response(400,"{}") }
+    let seconds = experiment_conversion_seconds(metric) ?? return pg_response(400,"{}")
+    let bound = if seconds is .Some(s) { " AND t<=addSeconds(first_seen,${s})" } else { "" }
+    let count = "arrayCount(t -> t>=first_seen$bound, conversions)"
+    let threshold = trend_field(metric,"threshold")
+    let value = if math=="dau" { "toUInt64($count>0)" } else { count.clone() }
+    let binary = !threshold.is_null()
+    if binary {
+        let minimum = threshold.as_f64() ?? return pg_response(400,"{}")
+        if !std.f64.is_finite(minimum) { return pg_response(400,"{}") }
+        value = "toUInt64($value >= ${std.json.encode(minimum)})"
+    }
+    let ignore_zeros = trend_field(metric,"ignore_zeros").as_bool() ?? false
+    let lower = if winsor { experiment_winsor_bound(trend_field(metric,"lower_bound_percentile"),"value",false) ?? return pg_response(400,"{}") } else { "" }
+    let upper = if winsor { experiment_winsor_bound(trend_field(metric,"upper_bound_percentile"),"value",ignore_zeros) ?? return pg_response(400,"{}") } else { "" }
+    let mode = if cuped.enabled { "cuped" } else { "mean" }
+    let covariate = if cuped.enabled {
+        let pre = "arrayCount(t -> t>=first_seen-toIntervalDay(${cuped.lookback_days}) AND t<first_seen, conversions)"
+        if math=="dau" { "toUInt64(($pre)>0)" } else { pre }
+    } else { "0" }
+    let keep = if winsor { "" } else if ignore_zeros { "WHERE $count>0" } else { "" }
+    let bd_hits = experiment_breakdown_hits_cols(specs)
+    let bd_actor = experiment_breakdown_actor_cols(specs)
+    let bd_group = experiment_breakdown_group_cols(specs)
+    let bd_by = if specs.is_empty() { "" } else { " GROUP BY ${bd_group[1..bd_group.len()].clone()}" }
+    let bd_order = if specs.is_empty() { "variant" } else { "${bd_group[1..bd_group.len()].clone()},variant" }
+    let scan_start = if cuped.enabled { "parseDateTime64BestEffort($start,6)-toIntervalDay(${cuped.lookback_days})" } else { "parseDateTime64BestEffort($start,6)" }
+    let exposed_guard = if cuped.enabled { " AND ts>=parseDateTime64BestEffort($start,6)" } else { "" }
+    let bounds_cte = if winsor { ", bounds AS (SELECT $lower AS lo,$upper AS hi$bd_group FROM scored$bd_by)" } else { "" }
+    let bounds_join = if !winsor { "" }
+        else if specs.is_empty() { " CROSS JOIN bounds" }
+        else {
+            let join = " JOIN bounds ON "
+            let index: u64 = 0
+            for _spec in specs {
+                index += 1
+                if index > 1 { join.push(" AND ") }
+                join.push("bounds.breakdown_value_$index=scored.breakdown_value_$index")
+            }
+            join
+        }
+    let clamped = if winsor { "least(greatest(bounds.lo,scored.value),bounds.hi) AS v" } else { "scored.value AS v" }
+    let cov_selects = if cuped.enabled { ",sum(covariate) AS covariate_sum,sum(covariate*covariate) AS covariate_sum_squares,sum(v*covariate) AS covariate_sum_product" } else { "" }
+    let query = """
+      WITH hits AS (SELECT ${sql_actor()} AS actor, JSONExtractString(payload,'event') AS ev,
+        (ev=${sql_text(event)} ${sql_properties(trend_field(source,"properties"))}) AS goal,
+        parseDateTime64BestEffortOrNull(JSONExtractString(payload,'timestamp'),6) AS ts,
+        JSONExtractString(payload,'properties','$$feature_flag_response') AS variant,
+        ev='$$feature_flag_called' AND JSONExtractString(payload,'properties','$$feature_flag')=$key AND variant!=''$exposed_guard AS exposed$bd_hits
+        FROM events_with_people WHERE team_id='$team' AND actor!='' AND ts>=$scan_start
+          AND ts<=coalesce(parseDateTime64BestEffortOrNull($end,6),now64(6))),
+      actors AS (SELECT actor, anyIf(variant,exposed) AS arm,minIf(ts,exposed) AS first_seen,
+        groupArrayIf(ts,goal) AS conversions$bd_actor FROM hits GROUP BY actor HAVING uniqExactIf(variant,exposed)=1),
+      scored AS (SELECT arm AS variant$bd_group,($value) AS value,($covariate) AS covariate FROM actors $keep)$bounds_cte
+      SELECT variant AS key$bd_group,count() AS number_of_samples,sum(v) AS sum,sum(v*v) AS sum_squares$cov_selects
+      FROM (SELECT variant$bd_group,$clamped,covariate FROM scored$bounds_join)
+      GROUP BY variant$bd_group ORDER BY $bd_order SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSON
+    """
+    let raw = sql(server.db,query) ?? fail std.Malformed { at: 0 }
+    let data = trend_field(std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 },"data")
+    let rows: Vec<ExperimentApiArm> = []
+    for i in 0..data.len() { rows.push(experiment_api_arm(data.at(i) ?? .Null, specs.len(), mode)) }
+    experiment_api_response(rows, experiment_variant_keys(doc), trend_field(doc,"stats_config"), mode, binary, 0.0, false)
+}
+
+// Ratio metrics (experiment_ratio_query_builder.py): per-entity numerator
+// and denominator values from the same total/dau math the mean path
+// supports, aggregated with their cross product for the delta-method
+// variance. Outlier handling on either side winsorizes that side against
+// its own pooled bounds, per breakdown group when broken down.
+priv fn experiment_ratio_results(server: Server, doc: std.json.Value, metric: std.json.Value) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let team = sql_team(server)?
+    let key = sql_text(trend_text(doc,"feature_flag_key"))
+    let start = sql_text(trend_text(doc,"start_date"))
+    let end = sql_text(trend_text(doc,"end_date"))
+    let numerator = trend_field(metric,"numerator")
+    let denominator = trend_field(metric,"denominator")
+    let num_event = trend_text(numerator,"event")
+    let den_event = trend_text(denominator,"event")
+    let num_math = trend_text(numerator,"math")
+    let den_math = trend_text(denominator,"math")
+    let specs = experiment_breakdown_specs(trend_field(metric,"breakdownFilter")) ?? return pg_response(400,"{}")
+    if num_event.is_empty() || den_event.is_empty()
+        || (!num_math.is_empty() && num_math!="total" && num_math!="dau")
+        || (!den_math.is_empty() && den_math!="total" && den_math!="dau")
+        || !supports_event_filters(trend_field(numerator,"properties"))
+        || !supports_event_filters(trend_field(denominator,"properties"))
+        || trend_text(doc,"start_date").is_empty() { return pg_response(400,"{}") }
+    let seconds = experiment_conversion_seconds(metric) ?? return pg_response(400,"{}")
+    let bound = if seconds is .Some(s) { " AND t<=addSeconds(first_seen,${s})" } else { "" }
+    let num_count = "arrayCount(t -> t>=first_seen$bound, num_conversions)"
+    let den_count = "arrayCount(t -> t>=first_seen$bound, den_conversions)"
+    let num_value = if num_math=="dau" { "toUInt64(($num_count)>0)" } else { num_count.clone() }
+    let den_value = if den_math=="dau" { "toUInt64(($den_count)>0)" } else { den_count.clone() }
+    let num_handling = trend_field(metric,"numerator_outlier_handling")
+    let den_handling = trend_field(metric,"denominator_outlier_handling")
+    let winsor = !trend_field(num_handling,"lower_bound_percentile").is_null() || !trend_field(num_handling,"upper_bound_percentile").is_null()
+        || !trend_field(den_handling,"lower_bound_percentile").is_null() || !trend_field(den_handling,"upper_bound_percentile").is_null()
+    let num_lower = if winsor { experiment_winsor_bound(trend_field(num_handling,"lower_bound_percentile"),"num_value",false) ?? return pg_response(400,"{}") } else { "" }
+    let num_upper = if winsor { experiment_winsor_bound(trend_field(num_handling,"upper_bound_percentile"),"num_value",trend_field(num_handling,"ignore_zeros").as_bool() ?? false) ?? return pg_response(400,"{}") } else { "" }
+    let den_lower = if winsor { experiment_winsor_bound(trend_field(den_handling,"lower_bound_percentile"),"den_value",false) ?? return pg_response(400,"{}") } else { "" }
+    let den_upper = if winsor { experiment_winsor_bound(trend_field(den_handling,"upper_bound_percentile"),"den_value",trend_field(den_handling,"ignore_zeros").as_bool() ?? false) ?? return pg_response(400,"{}") } else { "" }
+    let bd_hits = experiment_breakdown_hits_cols(specs)
+    let bd_actor = experiment_breakdown_actor_cols(specs)
+    let bd_group = experiment_breakdown_group_cols(specs)
+    let bd_by = if specs.is_empty() { "" } else { " GROUP BY ${bd_group[1..bd_group.len()].clone()}" }
+    let bd_order = if specs.is_empty() { "variant" } else { "${bd_group[1..bd_group.len()].clone()},variant" }
+    let bounds_cte = if winsor { ", bounds AS (SELECT $num_lower AS num_lo,$num_upper AS num_hi,$den_lower AS den_lo,$den_upper AS den_hi$bd_group FROM scored$bd_by)" } else { "" }
+    let bounds_join = if !winsor { "" }
+        else if specs.is_empty() { " CROSS JOIN bounds" }
+        else {
+            let join = " JOIN bounds ON "
+            let index: u64 = 0
+            for _spec in specs {
+                index += 1
+                if index > 1 { join.push(" AND ") }
+                join.push("bounds.breakdown_value_$index=scored.breakdown_value_$index")
+            }
+            join
+        }
+    let num_clamped = if winsor { "least(greatest(bounds.num_lo,scored.num_value),bounds.num_hi) AS num_v" } else { "scored.num_value AS num_v" }
+    let den_clamped = if winsor { "least(greatest(bounds.den_lo,scored.den_value),bounds.den_hi) AS den_v" } else { "scored.den_value AS den_v" }
+    let query = """
+      WITH hits AS (SELECT ${sql_actor()} AS actor, JSONExtractString(payload,'event') AS ev,
+        (ev=${sql_text(num_event)} ${sql_properties(trend_field(numerator,"properties"))}) AS goal_num,
+        (ev=${sql_text(den_event)} ${sql_properties(trend_field(denominator,"properties"))}) AS goal_den,
+        parseDateTime64BestEffortOrNull(JSONExtractString(payload,'timestamp'),6) AS ts,
+        JSONExtractString(payload,'properties','$$feature_flag_response') AS variant,
+        ev='$$feature_flag_called' AND JSONExtractString(payload,'properties','$$feature_flag')=$key AND variant!='' AS exposed$bd_hits
+        FROM events_with_people WHERE team_id='$team' AND actor!='' AND ts>=parseDateTime64BestEffort($start,6)
+          AND ts<=coalesce(parseDateTime64BestEffortOrNull($end,6),now64(6))),
+      actors AS (SELECT actor, anyIf(variant,exposed) AS arm,minIf(ts,exposed) AS first_seen,
+        groupArrayIf(ts,goal_num) AS num_conversions,groupArrayIf(ts,goal_den) AS den_conversions$bd_actor
+        FROM hits GROUP BY actor HAVING uniqExactIf(variant,exposed)=1),
+      scored AS (SELECT arm AS variant$bd_group,($num_value) AS num_value,($den_value) AS den_value FROM actors)$bounds_cte
+      SELECT variant AS key$bd_group,count() AS number_of_samples,sum(num_v) AS sum,sum(num_v*num_v) AS sum_squares,
+        sum(den_v) AS denominator_sum,sum(den_v*den_v) AS denominator_sum_squares,sum(num_v*den_v) AS numerator_denominator_sum_product
+      FROM (SELECT variant$bd_group,$num_clamped,$den_clamped FROM scored$bounds_join)
+      GROUP BY variant$bd_group ORDER BY $bd_order SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSON
+    """
+    let raw = sql(server.db,query) ?? fail std.Malformed { at: 0 }
+    let data = trend_field(std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 },"data")
+    let rows: Vec<ExperimentApiArm> = []
+    for i in 0..data.len() { rows.push(experiment_api_arm(data.at(i) ?? .Null, specs.len(), "ratio")) }
+    experiment_api_response(rows, experiment_variant_keys(doc), trend_field(doc,"stats_config"), "ratio", false, 0.0, false)
+}
+
+// Quantile metrics (experiment_quantile_query_builder.py): quantilesExact
+// over the pooled event values, with the per-entity sums the clustered
+// variance needs. With breakdowns each row also carries the overall_*
+// columns counted against the whole variant's quantile, since breakdown
+// quantiles do not add up to the variant quantile.
+priv fn experiment_quantile_levels_sql(nu: f64) -> str {
+    let levels: Vec<str> = []
+    for level in experiment_quantile_grid_levels(nu) {
+        levels.push(std.json.encode(level.lower_level))
+        levels.push(std.json.encode(level.upper_level))
+    }
+    "quantilesExact(${std.json.encode(nu)},${std.text.join(levels,",")})(value)"
+}
+
+priv fn experiment_quantile_results(server: Server, doc: std.json.Value, metric: std.json.Value) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let team = sql_team(server)?
+    let key = sql_text(trend_text(doc,"feature_flag_key"))
+    let start = sql_text(trend_text(doc,"start_date"))
+    let end = sql_text(trend_text(doc,"end_date"))
+    let source = trend_field(metric,"source")
+    let event = trend_text(source,"event")
+    let math_property = trend_text(source,"math_property")
+    let nu = trend_field(metric,"quantile").as_f64() ?? return pg_response(400,"{}")
+    let specs = experiment_breakdown_specs(trend_field(metric,"breakdownFilter")) ?? return pg_response(400,"{}")
+    if !std.f64.is_finite(nu) || nu < 0.01 || nu > 0.99 || event.is_empty() || math_property.is_empty() || math_property=="$$session_duration"
+        || !supports_event_filters(trend_field(source,"properties")) || trend_text(doc,"start_date").is_empty() { return pg_response(400,"{}") }
+    let seconds = experiment_conversion_seconds(metric) ?? return pg_response(400,"{}")
+    let win = if seconds is .Some(s) { " AND ets<=addSeconds(first_seen,${s})" } else { "" }
+    let grid_expr = experiment_quantile_levels_sql(nu)
+    let qraw = "JSONExtractRaw(payload,'properties',${sql_text(math_property)})"
+    let qexpr = "toFloat64OrNull($qraw)"
+    let bd_hits = experiment_breakdown_hits_cols(specs)
+    let bd_actor = experiment_breakdown_actor_cols(specs)
+    let bd_group = experiment_breakdown_group_cols(specs)
+    let bd_order = if specs.is_empty() { "arm" } else { "${bd_group[1..bd_group.len()].clone()},arm" }
+    let ve_cols = if specs.is_empty() { "" }
+        else {
+            let cols = ""
+            let index: u64 = 0
+            for _spec in specs { index += 1; cols.push(",ve.breakdown_value_$index") }
+            cols
+        }
+    let a_cols = if specs.is_empty() { "" }
+        else {
+            let cols = ""
+            let index: u64 = 0
+            for _spec in specs { index += 1; cols.push(",a.breakdown_value_$index") }
+            cols
+        }
+    let vq_join = if specs.is_empty() { "" }
+        else {
+            let join = ""
+            let index: u64 = 0
+            for _spec in specs { index += 1; join.push(" AND vq.breakdown_value_$index=ve.breakdown_value_$index") }
+            join
+        }
+    let has_bd = !specs.is_empty()
+    let overall_cte = if has_bd { ", overall_quantiles AS (SELECT arm, $grid_expr AS grid FROM variant_events GROUP BY arm)" } else { "" }
+    let overall_join = if has_bd { " JOIN overall_quantiles AS oq ON ve.arm=oq.arm" } else { "" }
+    let overall_entity = if has_bd { ",countIf(ve.value<=oq.grid[1]) AS s_overall,any(oq.grid) AS overall_grid" } else { "" }
+    let overall_select = if has_bd { ",sum(coalesce(es.s_overall,0)) AS overall_sum,sum(power(coalesce(es.s_overall,0),2)) AS overall_sum_squares,sum(coalesce(es.s_overall,0)*coalesce(es.n,0)) AS overall_numerator_denominator_product,coalesce(anyIf(es.overall_grid,notEmpty(es.overall_grid)),CAST([] AS Array(Float64))) AS overall_quantile_grid" } else { "" }
+    let query = """
+      WITH hits AS (SELECT ${sql_actor()} AS actor, JSONExtractString(payload,'event') AS ev,
+        (ev=${sql_text(event)} ${sql_properties(trend_field(source,"properties"))}) AS goal,
+        if(goal,$qexpr,CAST(NULL AS Nullable(Float64))) AS qvalue,
+        parseDateTime64BestEffortOrNull(JSONExtractString(payload,'timestamp'),6) AS ts,
+        JSONExtractString(payload,'properties','$$feature_flag_response') AS variant,
+        ev='$$feature_flag_called' AND JSONExtractString(payload,'properties','$$feature_flag')=$key AND variant!='' AS exposed$bd_hits
+        FROM events_with_people WHERE team_id='$team' AND actor!='' AND ts>=parseDateTime64BestEffort($start,6)
+          AND ts<=coalesce(parseDateTime64BestEffortOrNull($end,6),now64(6))),
+      actors AS (SELECT actor, anyIf(variant,exposed) AS arm,minIf(ts,exposed) AS first_seen,
+        groupArrayIf(ts,goal AND $qexpr IS NOT NULL) AS qts,groupArrayIf(qvalue,goal AND $qexpr IS NOT NULL) AS qvals$bd_actor
+        FROM hits GROUP BY actor HAVING uniqExactIf(variant,exposed)=1),
+      variant_events AS (SELECT arm,actor$bd_group,ets AS ts,value FROM actors ARRAY JOIN qts AS ets,qvals AS value
+        WHERE ets>=first_seen$win AND value IS NOT NULL),
+      variant_quantiles AS (SELECT arm$bd_group,$grid_expr AS grid FROM variant_events GROUP BY arm$bd_group)$overall_cte,
+      entity_stats AS (SELECT ve.arm AS arm,ve.actor AS actor$ve_cols,countIf(ve.value<=vq.grid[1]) AS s,count() AS n,any(vq.grid) AS grid$overall_entity
+        FROM variant_events AS ve JOIN variant_quantiles AS vq ON ve.arm=vq.arm$vq_join$overall_join GROUP BY ve.arm,ve.actor$ve_cols)
+      SELECT a.arm AS key$a_cols,count() AS number_of_samples,sum(coalesce(es.s,0)) AS sum,sum(power(coalesce(es.s,0),2)) AS sum_squares,
+        sum(coalesce(es.n,0)) AS denominator_sum,sum(power(coalesce(es.n,0),2)) AS denominator_sum_squares,
+        sum(coalesce(es.s,0)*coalesce(es.n,0)) AS numerator_denominator_sum_product,
+        coalesce(anyIf(es.grid,notEmpty(es.grid)),CAST([] AS Array(Float64))) AS quantile_grid$overall_select
+      FROM actors AS a LEFT JOIN entity_stats AS es ON es.actor=a.actor AND es.arm=a.arm
+      GROUP BY a.arm$bd_group ORDER BY $bd_order SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSON
+    """
+    let raw = sql(server.db,query) ?? fail std.Malformed { at: 0 }
+    let data = trend_field(std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 },"data")
+    let rows: Vec<ExperimentApiArm> = []
+    for i in 0..data.len() { rows.push(experiment_api_arm(data.at(i) ?? .Null, specs.len(), "quantile")) }
+    experiment_api_response(rows, experiment_variant_keys(doc), trend_field(doc,"stats_config"), "quantile", false, nu, has_bd)
+}
+
 priv fn experiment_list(server: Server, req: Request, family: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     let query = req.query
     let limit = std.text.parse_u64(pg_filter(query,"limit")) ?? 100
@@ -127,4 +849,240 @@ priv fn experiment_list(server: Server, req: Request, family: str) -> Option<PgR
           'results',coalesce((SELECT jsonb_agg(doc ORDER BY id DESC) FROM page),'[]')) FROM filtered
     """,[server.instance.team.clone(),pg_filter(query,"search"),if status=="complete" { "stopped" } else { status.clone() },"$limit","$offset",url])?
     pg_response(200,body)
+}
+
+// --- Wiring tests -------------------------------------------------------------
+priv fn experiment_test_arm(key: str, bd: Vec<str>, n: u64, sum: f64, squares: f64) -> ExperimentApiArm {
+    let arm = experiment_zero_api_arm(key, bd)
+    arm.number_of_samples = n
+    arm.sum = sum
+    arm.sum_squares = squares
+    arm
+}
+
+priv fn experiment_test_grid(quantile: f64, lower: f64, upper: f64, distinct: bool, tied3: bool) -> Vec<f64> {
+    let grid: Vec<f64> = [quantile]
+    for j in 0..20 {
+        if distinct {
+            grid.push((10 * j + 1).to_f64())
+            grid.push(if tied3 && j == 3 { (10 * j + 1).to_f64() } else { (10 * j + 2).to_f64() })
+        } else {
+            grid.push(lower)
+            grid.push(upper)
+        }
+    }
+    grid
+}
+
+priv fn experiment_test_quantile_arm(key: str, quantile: f64, lower: f64, upper: f64) -> ExperimentApiArm {
+    let arm = experiment_zero_api_arm(key, [])
+    arm.number_of_samples = 500
+    arm.sum = 900.0
+    arm.sum_squares = 2000.0
+    arm.has_denominator = true
+    arm.has_quantile = true
+    arm.denominator_sum = 1000.0
+    arm.denominator_sum_squares = 2500.0
+    arm.numerator_denominator_sum_product = 2200.0
+    arm.quantile_grid = experiment_test_grid(quantile, lower, upper, false, false)
+    arm
+}
+
+// hogql_queries/test/test_experiment_utils.py::test_multiple_results_with_breakdown
+// (breakdowns list config) and experiment_query_runner.py
+// _get_breakdowns_for_builder (max 3 at line 247, element rejected 250-254).
+test "PostHog experiment breakdown specs parse, cap and reject element or person" {
+    let filter = std.json.Value.parse(r#"{"breakdowns":[{"property":"$browser"}]}"#)?
+    let specs = experiment_breakdown_specs(filter) ?? fail std.Malformed { at: 0 }
+    assert specs.len() == 1 && specs[0].property == "$$browser"
+    assert experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdowns":[{"property":"$browser","type":"element"}]}"#)?) is .None
+    assert experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdowns":[{"property":"$browser","type":"person"}]}"#)?) is .None
+    assert experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdowns":[{"property":"a"},{"property":"b"},{"property":"c"},{"property":"d"}]}"#)?) is .None
+    let legacy = experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdown":"$browser","breakdown_type":"event"}"#)?) ?? fail std.Malformed { at: 0 }
+    assert legacy.len() == 1 && legacy[0].property == "$$browser"
+    assert (experiment_breakdown_specs(.Null) ?? fail std.Malformed { at: 0 }).is_empty()
+    assert (experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdowns":[]}"#)?) ?? fail std.Malformed { at: 0 }).is_empty()
+    let expr = experiment_breakdown_expr("$$browser")
+    assert expr.contains("JSONExtractRaw") && expr.contains("multiIf")
+    let row = std.json.Value.parse(r#"{"key":"control","number_of_samples":3,"sum":1,"sum_squares":1}"#)?
+    let arm = experiment_api_arm(row, 1, "mean")
+    assert arm.breakdown[0] == "$$$$_posthog_breakdown_null_$$$$"
+}
+
+// hogql_queries/test/test_cuped_config.py::test_get_cuped_config_priority (36-38),
+// uses_experiment_lookback_days (41-48), default lookback (51-54),
+// disabled for unsupported/threshold metrics (57-60, 73-76), lookback
+// resolution clamps and fallbacks (103-117).
+test "PostHog experiment CUPED config resolves enabled and clamped lookback" {
+    let plain = experiment_cuped_config(.Null, true)
+    assert !plain.enabled && plain.lookback_days == 14
+    let explicit = experiment_cuped_config(std.json.Value.parse(r#"{"cuped":{"enabled":true,"lookback_days":7}}"#)?, true)
+    assert explicit.enabled && explicit.lookback_days == 7
+    let defaulted = experiment_cuped_config(std.json.Value.parse(r#"{"cuped":{"enabled":true}}"#)?, true)
+    assert defaulted.enabled && defaulted.lookback_days == 14
+    let clamped_low = experiment_cuped_config(std.json.Value.parse(r#"{"cuped":{"enabled":true,"lookback_days":0}}"#)?, true)
+    assert clamped_low.lookback_days == 1
+    let clamped_high = experiment_cuped_config(std.json.Value.parse(r#"{"cuped":{"enabled":true,"lookback_days":1000}}"#)?, true)
+    assert clamped_high.lookback_days == 30
+    let invalid = experiment_cuped_config(std.json.Value.parse(r#"{"cuped":{"enabled":true,"lookback_days":"abc"}}"#)?, true)
+    assert invalid.lookback_days == 14
+    let unsupported = experiment_cuped_config(std.json.Value.parse(r#"{"cuped":{"enabled":true}}"#)?, false)
+    assert !unsupported.enabled
+    let off = experiment_cuped_config(std.json.Value.parse(r#"{"cuped":{"enabled":false,"lookback_days":7}}"#)?, true)
+    assert !off.enabled && off.lookback_days == 14
+}
+
+// base_query_utils.py winsorization_bound_expr (238-243).
+test "PostHog experiment conversion window and winsorization bounds" {
+    let metric = std.json.Value.parse(r#"{"conversion_window":1,"conversion_window_unit":"day"}"#)?
+    assert experiment_conversion_seconds(metric) == .Some(.Some(86400))
+    assert experiment_conversion_seconds(std.json.Value.parse(r#"{"conversion_window":1,"conversion_window_unit":"bogus"}"#)?) is .None
+    assert experiment_conversion_seconds(std.json.Value.parse("{}")?) == .Some(.None)
+    let upper = experiment_winsor_bound(std.json.Value.parse("0.99")?, "value", true) ?? fail std.Malformed { at: 0 }
+    assert upper == "quantileExact(0.99)(if(value != 0,value,null))"
+    assert (experiment_winsor_bound(.Null, "value", false) ?? fail std.Malformed { at: 0 }) == "min(value)"
+    assert experiment_winsor_bound(std.json.Value.parse("2")?, "value", false) is .None
+    let sql = experiment_quantile_levels_sql(0.75)
+    assert sql.contains("0.6651310699")
+}
+
+// test_experiment_utils.py::TestAggregateVariantsAcrossBreakdowns
+// mean aggregation (644-670), ratio denominator fields (700-741) and the
+// quantile overall columns (743-776).
+test "PostHog experiment breakdown arms aggregate additive and overall quantile fields" {
+    let rows: Vec<ExperimentApiArm> = [
+        experiment_test_arm("control", ["Chrome"], 100, 250.0, 750.0),
+        experiment_test_arm("test", ["Chrome"], 120, 300.0, 900.0),
+        experiment_test_arm("control", ["Safari"], 80, 200.0, 600.0),
+        experiment_test_arm("test", ["Safari"], 90, 220.0, 700.0),
+    ]
+    let aggregated = experiment_aggregate_api_arms(rows, false)
+    assert aggregated.len() == 2
+    assert aggregated[0].key == "control" && aggregated[0].number_of_samples == 180 && aggregated[0].sum == 450.0 && aggregated[0].sum_squares == 1350.0
+    assert aggregated[1].key == "test" && aggregated[1].number_of_samples == 210 && aggregated[1].sum == 520.0 && aggregated[1].sum_squares == 1600.0
+    let ratio_rows: Vec<ExperimentApiArm> = [
+        experiment_test_arm("control", ["Chrome"], 100, 50.0, 75.0),
+        experiment_test_arm("control", ["Safari"], 80, 40.0, 60.0),
+    ]
+    ratio_rows[0].has_denominator = true
+    ratio_rows[0].denominator_sum = 200.0
+    ratio_rows[0].denominator_sum_squares = 500.0
+    ratio_rows[0].numerator_denominator_sum_product = 120.0
+    ratio_rows[1].has_denominator = true
+    ratio_rows[1].denominator_sum = 150.0
+    ratio_rows[1].denominator_sum_squares = 400.0
+    ratio_rows[1].numerator_denominator_sum_product = 90.0
+    let ratio_agg = experiment_aggregate_api_arms(ratio_rows, false)
+    assert ratio_agg.len() == 1 && ratio_agg[0].denominator_sum == 350.0 && ratio_agg[0].denominator_sum_squares == 900.0
+    assert ratio_agg[0].numerator_denominator_sum_product == 210.0
+    let overall_grid: Vec<f64> = [10.0, 4.0, 20.0]
+    let q_rows: Vec<ExperimentApiArm> = [
+        experiment_test_arm("control", ["Firefox"], 1, 0.0, 0.0),
+        experiment_test_arm("control", ["Chrome"], 2, 3.0, 9.0),
+        experiment_test_arm("control", ["Safari"], 3, 2.0, 4.0),
+    ]
+    q_rows[0].has_denominator = true
+    q_rows[0].has_quantile = true
+    q_rows[1].has_denominator = true
+    q_rows[1].has_quantile = true
+    q_rows[1].denominator_sum = 5.0
+    q_rows[1].denominator_sum_squares = 13.0
+    q_rows[1].overall_sum = 4.0
+    q_rows[1].overall_sum_squares = 10.0
+    q_rows[1].overall_numerator_denominator_product = 11.0
+    q_rows[1].overall_quantile_grid = overall_grid.clone()
+    q_rows[2].has_denominator = true
+    q_rows[2].has_quantile = true
+    q_rows[2].denominator_sum = 3.0
+    q_rows[2].denominator_sum_squares = 5.0
+    q_rows[2].overall_sum = 1.0
+    q_rows[2].overall_sum_squares = 1.0
+    q_rows[2].overall_numerator_denominator_product = 2.0
+    q_rows[2].overall_quantile_grid = overall_grid.clone()
+    let q_agg = experiment_aggregate_api_arms(q_rows, true)
+    assert q_agg.len() == 1
+    assert q_agg[0].number_of_samples == 6 && q_agg[0].sum == 5.0 && q_agg[0].sum_squares == 11.0
+    assert q_agg[0].denominator_sum == 8.0 && q_agg[0].denominator_sum_squares == 18.0
+    assert q_agg[0].numerator_denominator_sum_product == 13.0 && q_agg[0].quantile_grid == overall_grid
+}
+
+// test_experiment_utils.py _quantile_variant (64-77),
+// test_read_variant_quantile_maps_grid_positions_to_bounds (1225-1245) and
+// test_quantile_metric_validation (1031-1090).
+test "PostHog experiment quantile stat reads grid positions and validation" {
+    let distinct = experiment_test_quantile_arm("test", 99.0, 0.0, 0.0)
+    distinct.quantile_grid = experiment_test_grid(99.0, 0.0, 0.0, true, false)
+    let stat = experiment_quantile_stat(distinct, 0.9) ?? fail std.Malformed { at: 0 }
+    assert stat.quantile == 99.0 && stat.n_star == 800.0 && stat.quantile_lower == 31.0 && stat.quantile_upper == 32.0
+    distinct.quantile_grid = experiment_test_grid(99.0, 0.0, 0.0, true, true)
+    let stepped = experiment_quantile_stat(distinct, 0.9) ?? fail std.Malformed { at: 0 }
+    assert stepped.n_star == 400.0 && stepped.quantile_lower == 21.0 && stepped.quantile_upper == 22.0
+    distinct.quantile_grid = experiment_test_grid(99.0, 0.0, 0.0, true, false)
+    distinct.denominator_sum = 50.0
+    let smallest = experiment_quantile_stat(distinct, 0.9) ?? fail std.Malformed { at: 0 }
+    assert smallest.n_star == 100.0 && smallest.quantile_lower == 1.0 && smallest.quantile_upper == 2.0
+    let valid = experiment_test_quantile_arm("test", 5.0, 4.0, 6.0)
+    let valid_stat = experiment_quantile_stat(valid, 0.9) ?? fail std.Malformed { at: 0 }
+    assert experiment_api_validation(valid, "quantile", true, false, .Some(valid_stat.clone())).is_empty()
+    let zero_base = experiment_test_quantile_arm("control", 0.0, -1.0, 1.0)
+    let zero_stat = experiment_quantile_stat(zero_base, 0.9) ?? fail std.Malformed { at: 0 }
+    assert experiment_api_validation(zero_base, "quantile", true, false, .Some(zero_stat.clone())) == ["baseline-mean-is-zero"]
+    assert experiment_api_validation(zero_base, "quantile", true, true, .Some(zero_stat)).is_empty()
+    let no_denominator = experiment_zero_api_arm("test", [])
+    no_denominator.number_of_samples = 100
+    assert experiment_api_validation(no_denominator, "ratio", false, false, .None) == ["not-enough-metric-data"]
+}
+
+// Response shapes: experiment_query_runner.py _calculate (728-741) keeps
+// the aggregated baseline/variant_results and adds breakdown_results;
+// utils.py _variant_result copies denominator and covariate fields.
+test "PostHog experiment breakdown ratio and CUPED response shapes" {
+    let rows: Vec<ExperimentApiArm> = [
+        experiment_test_arm("control", ["Chrome"], 100, 250.0, 750.0),
+        experiment_test_arm("test", ["Chrome"], 120, 300.0, 900.0),
+        experiment_test_arm("control", ["Safari"], 80, 200.0, 600.0),
+    ]
+    let response = experiment_api_response(rows, ["control", "test"], .Null, "mean", false, 0.0, false) ?? fail std.Malformed { at: 0 }
+    assert response.status == 200
+    assert response.body.contains("\"kind\":\"ExperimentQuery\"")
+    assert response.body.contains("\"breakdown_results\":[")
+    assert response.body.contains("\"breakdown_value\":[\"Chrome\"]")
+    assert response.body.contains("\"breakdown_value\":[\"Safari\"]")
+    assert response.body.contains("\"number_of_samples\":180")
+    let ratio_rows: Vec<ExperimentApiArm> = [
+        experiment_test_arm("control", [], 100, 500.0, 3000.0),
+        experiment_test_arm("test", [], 100, 550.0, 3200.0),
+    ]
+    ratio_rows[0].has_denominator = true
+    ratio_rows[0].denominator_sum = 200.0
+    ratio_rows[0].denominator_sum_squares = 250.0
+    ratio_rows[0].numerator_denominator_sum_product = 500.0
+    ratio_rows[1].has_denominator = true
+    ratio_rows[1].denominator_sum = 210.0
+    ratio_rows[1].denominator_sum_squares = 260.0
+    ratio_rows[1].numerator_denominator_sum_product = 550.0
+    let ratio_response = experiment_api_response(ratio_rows, ["control", "test"], .Null, "ratio", false, 0.0, false) ?? fail std.Malformed { at: 0 }
+    assert ratio_response.body.contains("\"denominator_sum\":200.0")
+    assert ratio_response.body.contains("\"numerator_denominator_sum_product\":500.0")
+    assert ratio_response.body.contains("\"chance_to_win\":")
+    let cuped_rows: Vec<ExperimentApiArm> = [
+        experiment_test_arm("control", [], 2801, 280.0, 560.0),
+        experiment_test_arm("test", [], 2800, 205.0, 510.0),
+    ]
+    cuped_rows[0].has_covariate = true
+    cuped_rows[0].covariate_sum = 195.0
+    cuped_rows[0].covariate_sum_squares = 390.0
+    cuped_rows[0].covariate_sum_product = -18.0
+    cuped_rows[1].has_covariate = true
+    cuped_rows[1].covariate_sum = 110.0
+    cuped_rows[1].covariate_sum_squares = 380.0
+    cuped_rows[1].covariate_sum_product = -8.0
+    let config = std.json.Value.parse(r#"{"method":"frequentist"}"#)?
+    let cuped_response = experiment_api_response(cuped_rows, ["control", "test"], config, "cuped", false, 0.0, false) ?? fail std.Malformed { at: 0 }
+    assert cuped_response.body.contains("\"covariate_sum\":195.0")
+    assert cuped_response.body.contains("\"p_value\":")
+    assert !cuped_response.body.contains("\"p_value\":null")
+    let excluded_config = std.json.Value.parse(r#"{"baseline_variant_key":"control"}"#)?
+    let excluded = experiment_api_response([experiment_test_arm("test", [], 100, 10.0, 20.0)], ["test"], excluded_config, "mean", false, 0.0, false) ?? fail std.Malformed { at: 0 }
+    assert excluded.status == 400 && excluded.body.contains("\"code\":\"no_data\"")
 }
