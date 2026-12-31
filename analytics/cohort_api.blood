@@ -43,7 +43,9 @@ priv fn cohort_api(server: Server, req: Request) -> Option<PgResponse> needs { s
     let id = if parts.len()>5 { parts[5].clone() } else { "" }
     if parts.len()>7 || (parts.len()>5 && (std.text.parse_u64(id) ?? return missing)>9223372036854775807) { return missing }
     let action = if parts.len()==7 { parts[6].clone() } else { "" }
-    let body = std.json.Value.parse(req.body) ?? .Null
+    if req.body.contains("\u{0}") { return bad }
+    let form = cohort_form(req) ?? return bad
+    let body = form.body
     if req.body.contains("\\u0000") { return bad }
     if req.method=="GET" {
         let events = cohort_events(server)?
@@ -113,7 +115,7 @@ priv fn cohort_api(server: Server, req: Request) -> Option<PgResponse> needs { s
         let ids = trend_field(body,if add { "person_ids" } else { "_create_static_person_ids" })
         if remove { ids=std.json.Value.parse("[${trend_field(body,"person_id").encode()}]") ?? return bad }
         if add || remove || !ids.is_null() {
-            if !ids.is_array() || ids.len()>10000 || (add && ids.len()==0) { return bad }
+            if !ids.is_array() || ids.len()>1000 || (add && ids.len()==0) { return bad }
             for i in 0..ids.len() {
                 let _ = std.Uuid.parse((ids.at(i) ?? return bad).as_str() ?? return bad) ?? return bad
             }
@@ -133,7 +135,25 @@ priv fn cohort_api(server: Server, req: Request) -> Option<PgResponse> needs { s
             }
             return pg_response(200,r#"{"success":true}"#)
         }
+        let fixed = trend_field(body,"is_static").as_bool() ?? false
+        if !create {
+            let state = pg_query(server.pg,"SELECT is_static FROM dashhog.posthog_cohort WHERE team_id=$$1 AND id=$$2",[team.clone(),id.clone()])?
+            if state.is_empty() { return missing }
+            fixed=state=="t"
+        }
+        let upload = CohortImport {}
+        if fixed && !(trend_field(body,"deleted").as_bool() ?? false) && form.csv is .Some(file) {
+            let error = ""
+            upload=cohort_csv(file,mut error) ?? return pg_response(400,"{\"csv\":[${std.json.encode(error)}]}")
+        }
         let filters = trend_field(body,"filters")
+        if fixed && filters.is_object() {
+            let props = trend_field(filters,"properties")
+            let values = trend_field(props,"values")
+            if filters.len()==0 || (props.is_object() && (props.len()==0 || (values.is_array() && values.len()==0))) {
+                filters=.Null
+            }
+        }
         let groups = trend_field(body,"groups")
         if filters.is_null() && groups.is_array() && groups.len()>0 {
             let converted = pg_query(server.pg,"""
@@ -147,7 +167,6 @@ priv fn cohort_api(server: Server, req: Request) -> Option<PgResponse> needs { s
         }
         if body.get_view("is_static") is .Some(v) && v.as_bool() is .None { return bad }
         if body.get_view("name") is .Some(_) && field(body,"name").trim().is_empty() { return bad }
-        let fixed = trend_field(body,"is_static").as_bool() ?? false
         if !filters.is_null() && !cohort_valid(trend_field(filters,"properties"),0) { return bad }
         if !filters.is_null() {
             let valid = pg_query(server.pg,"""
@@ -157,8 +176,8 @@ priv fn cohort_api(server: Server, req: Request) -> Option<PgResponse> needs { s
             if valid!="t" { return bad }
         }
         if create {
-            if field(body,"name").trim().is_empty() || (fixed && !ids.is_array() && filters.is_null()) || (!fixed && filters.is_null()) { return bad }
-            let snapshot = fixed && !filters.is_null() && (ids.is_null() || ids.len()==0)
+            if field(body,"name").trim().is_empty() || (filters.is_null() && (!fixed || (ids.is_null() && upload.kind.is_empty()))) { return bad }
+            let snapshot = fixed && upload.kind.is_empty() && !filters.is_null() && (ids.is_null() || ids.len()==0)
             let history = if snapshot { cohort_events(server,filters.encode())? } else { "{}" }
             if ids.is_null() { ids=std.json.Value.parse("[]") ?? return bad }
             id=pg_query(server.pg,"""
@@ -166,8 +185,9 @@ priv fn cohort_api(server: Server, req: Request) -> Option<PgResponse> needs { s
                 SELECT $$1,$$2::jsonb->>'name',$$2::jsonb->>'description',coalesce(nullif($$3::jsonb,'null'),'{}'),$$4,
                 ARRAY(SELECT uuid FROM dashhog.posthog_person WHERE team_id=$$1 AND CASE WHEN $$6::boolean
                     THEN dashhog.cohort_match($$1,uuid,properties,$$3::jsonb->'properties',$$7,'{}')
-                    ELSE uuid IN (SELECT value::uuid FROM jsonb_array_elements_text($$5)) END) RETURNING id
-            """,[team.clone(),body.encode(),filters.encode(),"$fixed",ids.encode(),"$snapshot",history])?
+                    ELSE uuid IN (SELECT value::uuid FROM jsonb_array_elements_text($$5)) END
+                    UNION SELECT * FROM dashhog.cohort_import($$1,$$8,$$9)) RETURNING id
+            """,[team.clone(),body.encode(),filters.encode(),"$fixed",ids.encode(),"$snapshot",history,upload.kind,std.json.encode(upload.ids)])?
         } else {
             let data = if req.method=="DELETE" { r#"{"deleted":true}"# } else { body.encode() }
             if body.get_view("deleted") is .Some(v) && v.as_bool() is .None { return bad }
@@ -175,10 +195,14 @@ priv fn cohort_api(server: Server, req: Request) -> Option<PgResponse> needs { s
                 UPDATE dashhog.posthog_cohort SET name=coalesce($$3::jsonb->>'name',name),
                 description=CASE WHEN $$3::jsonb?'description' THEN $$3::jsonb->>'description' ELSE description END,
                 deleted=coalesce(($$3::jsonb->>'deleted')::boolean,deleted),
+                members=CASE WHEN is_static AND $$5<>'' THEN ARRAY(
+                    SELECT unnest(members) UNION SELECT * FROM dashhog.cohort_import($$1,$$5,$$6))
+                    ELSE members END,
                 filters=coalesce(nullif($$4::jsonb,'null'),filters),version=version+1
-                WHERE team_id=$$1 AND id=$$2 RETURNING id
-            """,[team.clone(),id.clone(),data,filters.encode()])?
-            if changed.is_empty() { return missing }
+                WHERE team_id=$$1 AND id=$$2 AND (NOT is_static OR $$4::jsonb='null' OR filters=$$4::jsonb)
+                    AND ($$5='' OR NOT deleted) RETURNING id
+            """,[team.clone(),id.clone(),data,filters.encode(),upload.kind,std.json.encode(upload.ids)])?
+            if changed.is_empty() { return bad }
             if req.method=="DELETE" { return pg_response(204,"") }
         }
     }

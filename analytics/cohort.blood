@@ -12,6 +12,18 @@ priv fn cohort_migrations() -> str {
         version bigint NOT NULL DEFAULT 1, members uuid[] NOT NULL DEFAULT '{}'
     );
     CREATE INDEX IF NOT EXISTS cohort_team ON dashhog.posthog_cohort(team_id,id);
+    CREATE OR REPLACE FUNCTION dashhog.cohort_import(tid bigint, kind text, items jsonb)
+    RETURNS SETOF uuid LANGUAGE sql STABLE SET search_path=dashhog AS $$import$$
+        WITH input AS (SELECT DISTINCT value FROM jsonb_array_elements_text(items))
+        SELECT p.uuid FROM input i JOIN posthog_persondistinctid d ON d.distinct_id=i.value AND d.team_id=tid
+            JOIN posthog_person p ON p.team_id=tid AND p.id=d.person_id WHERE kind='distinct'
+        UNION
+        SELECT p.uuid FROM input i JOIN posthog_person p ON p.team_id=tid AND p.properties->>'email'=i.value
+            WHERE kind='email'
+        UNION
+        SELECT p.uuid FROM input i JOIN posthog_person p ON p.team_id=tid AND p.uuid::text=lower(i.value)
+            WHERE kind='person'
+    $$import$$;
     CREATE OR REPLACE FUNCTION dashhog.cohort_refs_valid(tid bigint, f jsonb, seen bigint[])
     RETURNS boolean LANGUAGE plpgsql STABLE SET search_path=dashhog AS $$refs$$
     DECLARE child jsonb; c posthog_cohort;
