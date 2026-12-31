@@ -277,6 +277,7 @@ priv fn serve() needs { std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Net, st
     survey_migrate(pg)?
     annotation_migrate(pg)?
     tag_definition_migrate(pg)?
+    cookieless_migrate(pg)?
     let db = clickhouse_config()?
     let _ = sql(db, "CREATE TABLE IF NOT EXISTS events (team_id UUID, payload String) ENGINE = MergeTree ORDER BY team_id")?
     identity_migrate(db)?

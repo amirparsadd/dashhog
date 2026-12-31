@@ -45,7 +45,7 @@ priv fn run_insight(server: Server, body: str) -> str needs { std.sys.Clock, std
         return lifecycle(server, query, range)?
     }
     if kind == "RetentionQuery" {
-        let .Some(plan) = retention_plan(query, sql_team(server)?, today, server.tz) else { return "" }
+        let .Some(plan) = retention_plan_ws(query, sql_team(server)?, today, server.tz, server.week_start) else { return "" }
         let rows = sql(server.db, plan.statement)?
         return retention_response(plan, decode_counts(rows, (plan.last + 1 - plan.first).to_u64(), plan.lookahead)?)
     }
