@@ -47,6 +47,7 @@ The Compose file pulls a Linux AMD64 or ARM64 image from GitHub Packages. Releas
 | Configure credentials and check readiness | [Configuration](website/src/content/docs/configuration.md) |
 | Add or remove Redis or Kafka | [Redis](website/src/content/docs/scaling.md#redis) and [Kafka](website/src/content/docs/scaling.md#kafka) |
 | Plan capacity and rehearse a restore | [Scaling and recovery](website/src/content/docs/scaling.md) |
+| Compare install size and startup with PostHog | [Size and startup](website/src/content/docs/benchmark.md) |
 
 ## Contributing
 

@@ -31,6 +31,7 @@ export default defineConfig({
         { label: 'Operations', items: [
           { label: 'Configuration', slug: 'configuration' },
           { label: 'Scaling and recovery', slug: 'scaling' },
+          { label: 'Size and startup vs PostHog', slug: 'benchmark' },
         ] },
       ],
     }),

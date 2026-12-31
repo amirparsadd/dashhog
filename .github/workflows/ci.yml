@@ -58,6 +58,10 @@ jobs:
           npm ci --prefix verify --ignore-scripts
           node verify/run.cjs
           node verify/inventory.mjs
+      - name: Check generated Blood port is current
+        run: |
+          python3 tooling/port/port.py check
+          python3 -m unittest discover -s tooling/port -p 'test_*.py' -t tooling/port
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

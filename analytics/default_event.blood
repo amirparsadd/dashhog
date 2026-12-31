@@ -1,11 +1,5 @@
 namespace dashhog
 
-// posthog/utils.py at 91bf421c, verified by tooling/blood-anything.
-// Use Server.team_id's unsigned type for PostgreSQL's positive IDs.
-priv fn utils_default_event_info_cache_key(team_id: u64) -> str {
-    "default_event_info:${team_id}"
-}
-
 priv fn default_event_key(team: str, team_id: u64) -> str {
     let prefix = redis_prefix(team)
     if prefix.is_empty() || team_id == 0 { return "" }
