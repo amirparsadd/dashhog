@@ -21,6 +21,8 @@ priv fn property_definition_permitted(scopes: std.json.Value, req: Request) -> b
         return req.method=="GET" && key_grants(scopes,"property_definition:read") &&
             (!property_definition_includes(req.query,"example_values") || key_grants(scopes,"query:read"))
     }
+    // The pinned view inherits TaggedItemViewSetMixin without the PAT opt-in.
+    if parts[5]=="bulk_update_tags" { return false }
     if parts[5]=="usage_metrics" { return req.method=="POST" && key_grants(scopes,"property_definition:read") }
     if parts[5]=="seen_together" || req.method=="GET" {
         return req.method=="GET" && key_grants(scopes,"property_definition:read")
@@ -80,7 +82,12 @@ priv fn property_definition_api(server: Server, req: Request) -> Option<PgRespon
         let data = if method=="GET" || method=="DELETE" || req.body.is_empty() { "{}" } else { req.body.clone() }
         let body = std.json.Value.parse(data) ?? return pg_response(400,"{}")
         if data.contains("\\u0000") || !body.is_object() { return pg_response(400,"{}") }
-        if pk=="usage_metrics" {
+        if pk=="bulk_update_tags" {
+            if !server.key_hash.is_empty() { return pg_response(403,"{}") }
+            if method!="POST" { return pg_response(405,"{}") }
+            args.push(data)
+            statement = "SELECT dashhog.property_bulk_tags(project_id,$$3)$scope"
+        } else if pk=="usage_metrics" {
             if method!="POST" { return pg_response(405,"{}") }
             args.push(trend_field(body,"properties").encode())
             statement = "SELECT dashhog.property_metrics(id,$today,$$3)$scope"

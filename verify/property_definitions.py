@@ -1,9 +1,11 @@
 """HTTP adaptations of posthog/api/test/test_property_definition.py at verify/posthog.rev."""
 from http.client import HTTPConnection
+from http.cookies import SimpleCookie
 import json
 import os
 from pathlib import Path
 import runpy
+import secrets
 import sys
 import tempfile
 from urllib.parse import urlencode
@@ -63,6 +65,120 @@ priv fn property_definition_taxonomy() -> str {
 ''')
 
 
+def bulk_checks(send, base, plan, legacy, foreign, reader, writer, wildcard):
+    """Adapt TaggedItemViewSetMixin tests to UUID-backed property definitions."""
+    bulk = base + 'bulk_update_tags/'
+    missing = str(uuid4())
+    data = {'ids': [plan, legacy, foreign, missing, plan], 'action': 'add', 'tags': [' Shared ', 'SHARED']}
+    send('GET', bulk, status=405)
+    for auth in [reader, writer, wildcard]:
+        send('POST', bulk, data, 403, auth)
+    for patch in [{'ids': []}, {'ids': [None]}, {'ids': [1]}, {'ids': [plan, 'bad']}, {'ids': [plan] * 501},
+                  {'tags': ['t'] * 101}, {'tags': [None]}, {'tags': ['\t']}, {'tags': ['x' * 256]},
+                  {'tags': []}, {'action': 'remove', 'tags': []}, {'action': 'rename'}]:
+        send('POST', bulk, {**data, **patch}, 400)
+    limit = {'ids': [legacy] * 500, 'action': 'set', 'tags': [f't{i}' for i in range(21)]}
+    send('POST', bulk, limit, 400)
+    check(send('GET', base + legacy)['tags'] == [], 'Rejected bulk update changed tags')
+    limit['tags'] = [f'T{i % 20}' for i in range(100)]
+    result = send('POST', bulk, limit)['updated']
+    check(len(result) == 1 and len(result[0]['tags']) == 20, 'Count normalized names against operation limit')
+    send('POST', bulk, {'ids': [legacy], 'action': 'set', 'tags': []})
+    result = send('POST', bulk, data)
+    check({r['id']: r['tags'] for r in result['updated']} ==
+          {plan: ['billing', 'revenue', 'shared'], legacy: ['shared']}, 'Bulk add and project scope')
+    check(result['skipped'] == [{'id': pk, 'reason': 'Not found or no edit access'} for pk in [foreign, missing]],
+          'Foreign and missing properties should look identical')
+    remove = {'ids': [plan, legacy], 'action': 'remove', 'tags': ['\tSHARED\n']}
+    for _ in range(2):
+        result = send('POST', '/api/environments/1/property_definitions/bulk_update_tags', remove)
+        check({r['id']: r['tags'] for r in result['updated']} == {plan: ['billing', 'revenue'], legacy: []},
+              'Canonical remove and repeated no-op')
+    print('PASS  Bulk property tags, limits, canonical names, personal key denial and project scope')
+
+
+def catalog_checks(stack, send, capture, sibling, prop_id, foreign_id):
+    """Exercise the actual UUID resource tables and tag triggers through all three HTTP APIs."""
+    project = '/api/projects/1/'
+    other = f'/api/projects/{sibling}/'
+    catalog = project + 'tag_definitions/'
+    event_base = project + 'event_definitions/'
+    prop_base = project + 'property_definitions/'
+    prop = prop_base + prop_id + '/'
+    foreign_prop = other + 'property_definitions/' + foreign_id + '/'
+    event_id = send('GET', event_base + 'by_name/?name=other')['id']
+    foreign_event_id = send('GET', other + 'event_definitions/by_name/?name=other')['id']
+    event = event_base + event_id + '/'
+    foreign_event = other + 'event_definitions/' + foreign_event_id + '/'
+
+    def records(prefix):
+        return {r['name']: r for r in send('GET', prefix + 'tag_definitions/', session=True)['results']}
+
+    check(send('GET', foreign_prop)['tags'] == [], 'Foreign property changed in bulk')
+    check(send('GET', project + 'tags/') == ['billing', 'revenue'], 'Bulk orphan cleanup')
+    db = stack.databases['alpha']
+    child, token = stack.pg_query(db, """
+        INSERT INTO dashhog.posthog_team(uuid,project_id,organization_id,parent_team_id,name,api_token)
+        SELECT gen_random_uuid(),1,organization_id,1,'Child','phc_'||replace(gen_random_uuid()::text,'-','')
+        FROM dashhog.posthog_team WHERE id=1 RETURNING id,api_token
+    """).splitlines()[0].split('|')
+    capture({'event': 'child', 'distinct_id': 'example', 'properties': {'staging': True}}, token=token)
+    child_base = f'/api/environments/{child}/property_definitions/'
+    staged = send('GET', prop_base + '?properties=staging')['results'][0]
+    send('POST', child_base + 'bulk_update_tags/', {
+        'ids': [prop_id, staged['id']], 'action': 'add', 'tags': ['child']}, session=True)
+    check(records(project)['child']['usage_count'] == 2, 'Child environment did not use root catalog')
+    send('POST', prop_base + 'bulk_update_tags/', {
+        'ids': [prop_id, staged['id']], 'action': 'remove', 'tags': ['CHILD']}, session=True)
+    check('child' not in records(project) and send('GET', child_base + staged['id'])['tags'] == [],
+          'Shared environment orphan cleanup')
+    for path in [foreign_prop, foreign_event]:
+        send('PATCH', path, {'tags': ['source']})
+    private = records(other)['source']
+    check(private['usage_count'] == 2, 'Sibling typed assignments')
+    send('PATCH', prop, {'tags': [' Source ', 'merged']})
+    result = send('POST', event_base + 'bulk_update_tags/',
+                  {'ids': [event_id, foreign_event_id], 'action': 'set', 'tags': [' SOURCE ']})
+    check([item['id'] for item in result['skipped']] == [foreign_event_id], 'Foreign event edited in bulk')
+    # A tag present on both types counts twice, while a property carrying
+    # both merge endpoints contributes a single overlap.
+    before = records(project)
+    src, dest = before['source'], before['merged']
+    check(src['usage_count'] == 2 and dest['usage_count'] == 1 and src['id'] != private['id'], 'Catalog counts')
+    detail = catalog + src['id'] + '/'
+    send('POST', detail + 'merge/', {'target_id': private['id']}, 404, session=True)
+    send('PATCH', catalog + private['id'] + '/', {'name': 'forbidden'}, 404, session=True)
+    renamed = send('PATCH', detail, {'name': ' Renamed '}, session=True)
+    check(renamed == {**src, 'name': 'renamed'}, 'Rename changed identity or count')
+    check(send('GET', event)['tags'] == ['renamed'] and send('GET', prop)['tags'] == ['merged', 'renamed'],
+          'Rename did not propagate to both definition arrays')
+    query = '?' + urlencode({'tags': '["renamed"]'})
+    for path, pk in [(prop_base, prop_id), (event_base, event_id)]:
+        check([r['id'] for r in send('GET', path + query)['results']] == [pk], 'Rename list filter')
+    check(send('GET', detail + 'merge_preview/?target_id=' + dest['id'], session=True) ==
+          dict(source_count=2, target_count=1, overlap_count=1, result_count=2, tag=dest), 'Merge preview')
+
+    # A failure on the second table must roll back event and catalog writes too.
+    stack.pg_query(db, f"""ALTER TABLE dashhog.posthog_propertydefinition ADD CONSTRAINT tag_rollback
+        CHECK (id <> '{UUID(prop_id)}' OR 'renamed'=ANY(tags)) NOT VALID""")
+    send('POST', detail + 'merge/', {'target_id': dest['id']}, 503, session=True)
+    stack.pg_query(db, 'ALTER TABLE dashhog.posthog_propertydefinition DROP CONSTRAINT tag_rollback')
+    check(records(project)['renamed'] == renamed and send('GET', event)['tags'] == ['renamed'], 'Partial merge')
+    outcome = send('POST', detail + 'merge/', {'target_id': dest['id']}, session=True)
+    check(outcome == dict(moved_count=1, overlap_count=1, usage_count=2, tag={**dest, 'usage_count': 2}), 'Merge')
+    check(send('GET', event)['tags'] == send('GET', prop)['tags'] == ['merged'], 'Merge did not deduplicate')
+    check(records(other) == {'source': private} and send('GET', foreign_prop)['tags'] ==
+          send('GET', foreign_event)['tags'] == ['source'], 'Cross-project rename or merge')
+    send('GET', detail, status=404, session=True)
+    send('POST', prop_base + 'bulk_update_tags/', {'ids': [prop_id], 'action': 'set', 'tags': []}, session=True)
+    check(records(project)['merged']['usage_count'] == 1, 'Clearing property removed an event assignment')
+    send('POST', prop_base + 'bulk_update_tags/', {'ids': [prop_id], 'action': 'add', 'tags': ['MERGED']}, session=True)
+    send('DELETE', event, status=204)
+    check(records(project)['merged']['usage_count'] == 1 and send('GET', prop)['tags'] == ['merged'],
+          'Deleting event removed a property assignment')
+    print('PASS  Event and property catalog rename, merge, rollback, cleanup and sibling isolation')
+
+
 def run(stack, binary):
     stack.postgres(('alpha',))
     stack.clickhouse()
@@ -71,17 +187,31 @@ def run(stack, binary):
     if os.environ.get('KAFKA_SERVER_START'):
         stack.kafka()
     app = App(stack, binary, 'alpha')
+    password = secrets.token_hex(18)
+    app.service.env['DASHHOG_ADMIN_PASSWORD'] = password
+    app.service.env['PERSISTED_FEATURE_FLAGS'] = 'tag-management'
+    if app.worker:
+        app.worker.env['PERSISTED_FEATURE_FLAGS'] = 'tag-management'
     app.start()
     if app.worker:
         app.worker.start()
     base = '/api/projects/1/property_definitions/'
+    cookies = SimpleCookie()
 
-    def send(method, path, data=None, status=200, auth=None):
+    def send(method, path, data=None, status=200, auth=None, *, session=False):
         client = HTTPConnection('127.0.0.1', app.port, timeout=12)
         try:
-            client.request(method, path, json.dumps(data) if data is not None else None, {
-                'Authorization': 'Bearer ' + (auth or app.admin), 'Content-Type': 'application/json'})
+            headers = {'Content-Type': 'application/json'}
+            if session:
+                headers['Cookie'] = cookies.output(header='', sep=';').strip()
+                headers['X-CSRFToken'] = cookies['posthog_csrftoken'].value
+            elif path != '/api/login':
+                headers['Authorization'] = 'Bearer ' + (auth or app.admin)
+            client.request(method, path, json.dumps(data) if data is not None else None, headers)
             response = client.getresponse()
+            for name, value in response.getheaders():
+                if name.lower() == 'set-cookie':
+                    cookies.load(value)
             body = response.read()
             check(response.status == status, f'{method} {path}: {response.status}, expected {status}, {body[:200]}')
             return json.loads(body) if body else None
@@ -301,10 +431,22 @@ def run(stack, binary):
     check(send('GET', '/api/projects/@current/property_definitions/?properties=plan')['results'][0]['id'] ==
           other_plan['id'], 'Current project alias')
     check(send('GET', root + '?limit=1')['next'].startswith(root), 'Pagination lost environment')
+    bulk_checks(send, base, plan['id'], legacy['id'], other_plan['id'], reader, writer, key('*'))
+    integrated = stack.pg_query(stack.databases['alpha'], """
+        SELECT to_regclass('dashhog.posthog_tag') IS NOT NULL AND
+               to_regclass('dashhog.posthog_eventdefinition') IS NOT NULL
+    """) == 't'
+    if integrated:
+        send('POST', '/api/login', {'email': app.request(ME)['email'], 'password': password})
+        catalog_checks(stack, send, capture, sibling['id'], plan['id'], other_plan['id'])
+    elif '--tag-catalog' in sys.argv:
+        raise AssertionError('Expected the integrated event and tag migrations')
     send('DELETE', target, status=403, auth=reader)
     send('DELETE', target, status=204, auth=writer)
     send('GET', target, status=404)
     check(not names(properties='plan') and send('GET', root + other_plan['id'])['name'] == 'plan', 'Scoped deletion')
+    if integrated:
+        check('merged' not in send('GET', '/api/projects/1/tags/'), 'Deletion left an orphan tag')
     stack.ch.stop()
     check(send('GET', root + '?properties=plan&include=example_values')['results'][0]['example_values'] is None,
           'Example lookup outage should leave list available')

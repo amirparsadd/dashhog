@@ -30,6 +30,7 @@ priv fn property_definition_migrations() -> str {
     ${property_definition_taxonomy()}
     ${property_definition_capture_schema()}
     ${property_definition_usage_schema()}
+    ${property_definition_tag_schema()}
     ${property_definition_detail_schema()}
     ${property_definition_list_schema()}
     """

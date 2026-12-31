@@ -1,0 +1,72 @@
+namespace dashhog
+
+// posthog/api/tagged_item.py. Use its UUID request variant for property IDs.
+// The tag catalog owns assignment triggers, including cleanup of detached tags.
+priv fn property_definition_tag_schema() -> str {
+    """
+    CREATE OR REPLACE FUNCTION property_tag_names(labels jsonb) RETURNS text[]
+    LANGUAGE plpgsql IMMUTABLE AS $$names$$
+    DECLARE names text[];
+    BEGIN
+        IF jsonb_typeof(labels) IS DISTINCT FROM 'array' THEN RETURN NULL; END IF;
+        IF jsonb_array_length(labels)>100 OR EXISTS (
+            SELECT FROM jsonb_array_elements(labels) x WHERE jsonb_typeof(x)<>'string'
+        ) THEN RETURN NULL; END IF;
+        -- Same normalization as tagify. The definition schema is installed
+        -- before the optional catalog, and remove must compare canonical names.
+        names := ARRAY(SELECT DISTINCT lower(regexp_replace(x,'^[[:space:]]+|[[:space:]]+$$','','g'))
+            FROM jsonb_array_elements_text(labels) x ORDER BY 1);
+        IF EXISTS (SELECT FROM unnest(names) x WHERE length(x) NOT BETWEEN 1 AND 255) THEN RETURN NULL; END IF;
+        RETURN names;
+    END $$names$$;
+
+    CREATE OR REPLACE FUNCTION property_tag_lock(pid bigint) RETURNS void
+    LANGUAGE plpgsql SET search_path=dashhog AS $$lock$$
+    BEGIN
+        -- Match manage_tag's project -> advisory -> resource lock order.
+        PERFORM FROM posthog_team WHERE id=pid FOR NO KEY UPDATE;
+        PERFORM pg_advisory_xact_lock(5521735,pid::integer);
+    END $$lock$$;
+
+    CREATE OR REPLACE FUNCTION property_bulk_tags(pid bigint, patch jsonb) RETURNS jsonb
+    LANGUAGE plpgsql SET search_path=dashhog AS $$bulk$$
+    DECLARE
+        action text := patch->>'action';
+        names text[] := property_tag_names(patch->'tags');
+        ids uuid[]; result jsonb;
+        bad constant jsonb := '{"detail":"Invalid bulk tag changes.","status":400}';
+    BEGIN
+        IF jsonb_typeof(patch->'ids') IS DISTINCT FROM 'array' OR names IS NULL
+            OR coalesce(action,'') NOT IN ('add','remove','set')
+            OR (action<>'set' AND cardinality(names)=0) THEN RETURN bad; END IF;
+        IF jsonb_array_length(patch->'ids') NOT BETWEEN 1 AND 500 THEN RETURN bad; END IF;
+        IF jsonb_array_length(patch->'ids')*cardinality(names)>10000 THEN
+            RETURN '{"detail":"Too many changes in one request: ids × distinct tags must not exceed 10000.",
+                "attr":"tags","status":400}';
+        END IF;
+        BEGIN
+            ids := ARRAY(SELECT value::uuid FROM jsonb_array_elements_text(patch->'ids'));
+        EXCEPTION WHEN invalid_text_representation THEN RETURN bad;
+        END;
+        IF array_position(ids,NULL) IS NOT NULL THEN RETURN bad; END IF;
+
+        PERFORM property_tag_lock(pid);
+        WITH requested AS (
+            SELECT id,min(pos) AS pos FROM unnest(ids) WITH ORDINALITY AS input(id,pos) GROUP BY id
+        ), changed AS (
+            UPDATE posthog_propertydefinition d SET tags=CASE action
+                WHEN 'add' THEN ARRAY(SELECT DISTINCT unnest(d.tags||names) ORDER BY 1)
+                WHEN 'remove' THEN ARRAY(SELECT unnest(d.tags) EXCEPT SELECT unnest(names) ORDER BY 1)
+                ELSE names END
+            FROM requested r WHERE d.id=r.id AND coalesce(d.project_id,d.team_id)=pid
+            RETURNING d.id,d.tags
+        )
+        SELECT jsonb_build_object(
+            'updated',coalesce(jsonb_agg(c ORDER BY r.pos) FILTER (WHERE c.id IS NOT NULL),'[]'),
+            'skipped',coalesce(jsonb_agg(jsonb_build_object('id',r.id,'reason','Not found or no edit access')
+                ORDER BY r.pos) FILTER (WHERE c.id IS NULL),'[]'))
+        INTO result FROM requested r LEFT JOIN changed c ON c.id=r.id;
+        RETURN result;
+    END $$bulk$$;
+    """
+}
