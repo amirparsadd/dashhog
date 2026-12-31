@@ -8,7 +8,7 @@ Name one integration owner before work starts. Only that owner edits shared cont
 
 ## Startup and readiness
 
-Validate bootstrap tokens, then call `postgres_bootstrap(pg, token)` with `postgres_config()`. PostgreSQL owns workspace state. Append `person_migrations()` and then `cohort_migrations()` inside the bootstrap transaction. Run idempotent dashboard, group, experiment and survey migrations, in that order. Run `identity_migrate(db)` after creating ClickHouse events. Initialize Redis and Kafka from configuration. Worker mode enters `kafka_consume(server)`.
+Validate bootstrap tokens, then call `postgres_bootstrap(pg, token)` with `postgres_config()`. PostgreSQL owns workspace state. Append `person_migrations()` and then `cohort_migrations()` inside the bootstrap transaction. Run idempotent dashboard, group, experiment, survey and annotation migrations, in that order. Run `identity_migrate(db)` after creating ClickHouse events. Initialize Redis and Kafka from configuration. Worker mode enters `kafka_consume(server)`.
 
 Readiness requires PostgreSQL, the ClickHouse events schema and configured Kafka. Return 503 on failure. Redis is optional and fails open. Compose persists PostgreSQL and ClickHouse volumes. Supply the project and admin tokens and both database passwords. Helm external PostgreSQL uses `DASHHOG_POSTGRES_URL` instead of the bundled password. Keep Redis and Kafka private.
 
@@ -16,7 +16,7 @@ Readiness requires PostgreSQL, the ClickHouse events schema and configured Kafka
 
 Authenticate management requests and verify membership and personal-key permissions before dispatch. Deny unknown scoped routes by default. Normalize project and environment paths to `/api/projects/1/` and `/api/environments/1/` for matching only. Use the actual `server.instance.team` UUID, numeric `server.team_id`, organization UUID and project token for storage and authorization.
 
-Handlers implement `PREFIX_api(server: Server, req: Request) -> Option<PgResponse>`. Return `.None` for unrelated paths and a status and body for handled requests. Database handlers use DNS, network, polling, clock and random capabilities and propagate `std.Malformed`. Map dependency failures to 503. Dispatch PostgreSQL, person, group, cohort, experiment, survey and dashboard handlers before generic query execution.
+Handlers implement `PREFIX_api(server: Server, req: Request) -> Option<PgResponse>`. Return `.None` for unrelated paths and a status and body for handled requests. Database handlers use DNS, network, polling, clock and random capabilities and propagate `std.Malformed`. Map dependency failures to 503. Dispatch PostgreSQL, person, group, cohort, experiment, survey, annotation and dashboard handlers before generic query execution.
 
 - Route ExperimentQuery through the experiment handler. Results require query:read. Archive, unarchive and ship_variant require feature_flag:write alongside experiment:write.
 - Resolve public survey GET requests using the query token through `pg_capture_scope` before `survey_sdk`. Survey management uses survey:read or survey:write.
@@ -39,5 +39,5 @@ Baseline reconciled with implementation at `4b35d473ba27580790365cbafda530c999f9
 | Tenancy | PostgreSQL replaces local workspace files and locks so restarts preserve scoped identity. | Base stack and project tests |
 | Kafka | Multiple partitions on a private broker with one dedicated worker supersede the single-partition assumption. Recheck ownership to prevent delivery across teams. | Scaled stack and partition test |
 | Cohorts | Register SQL in the bootstrap transaction because it depends on person migrations. | Cohort and flag tests |
-| Extensions | Annotation scopes are reserved. The baseline has no registered annotation handler or migration. | Check server registration and scope dispatch together |
+| 2026-12-31 · Annotations integration owner | Run `annotation_migrate` after survey startup so dashboard and insight relations exist. Dispatch `annotation_api` for project and environment collections and details under the existing `annotation:read` and `annotation:write` checks. | `python3 verify/annotations.py build/dashhog` |
 | Integration | One owner coordinates shared registration and signature changes to prevent competing edits across agent PRs. | Review the combined diff and run CI |

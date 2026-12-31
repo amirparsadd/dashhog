@@ -1,0 +1,38 @@
+namespace dashhog
+
+// products/annotations/backend/presentation/views/annotation.py
+priv fn annotation_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="annotations" { return .None }
+    let pk = if parts.len()==6 { parts[5].clone() } else { "" }
+    if parts.len()>5 && (std.text.parse_u64(pk) ?? 0)==0 { return pg_response(404,"{}") }
+    let method = req.method
+    if method!="GET" && !(pk.is_empty() && method=="POST") && !(!pk.is_empty() && (method=="PUT" || method=="PATCH")) {
+        return pg_response(405,"{}")
+    }
+    let query = req.query
+    let team = server.team_id
+    let family = parts[2]
+    let url = "/api/$family/$team/annotations/?"
+    let hidden = ""
+    for pair in query.split("&") {
+        if !pair.is_empty() && !pair.starts_with("offset=") && !pair.starts_with("limit=") { url.push("$pair&") }
+        if pair.starts_with("hidden_in_user_interface=") {
+            let value = std.text.ascii_lower_str(pg_filter(query,"hidden_in_user_interface"))
+            hidden.push(if value=="true" || value=="yes" || value=="1" { "yes" } else { "no" })
+        }
+    }
+    let limit = std.text.parse_u64(pg_filter(query,"limit")) ?? 1000
+    let offset = std.text.parse_u64(pg_filter(query,"offset")) ?? 0
+    if limit==0 || limit>2147483647 || offset>2147483647 { return pg_response(400,"{}") }
+    url.push("limit=$limit&offset=")
+    let answer = pg_query(server.pg, """
+        SELECT dashhog.annotations($$1,$$2,$$3,$$4,$$5,$$6,$$7,$$8,$$9,$$10,$$11,$$12,$$13,$$14)
+    """, ["$team",server.instance.team.clone(),server.instance.org.clone(),method.clone(),pk,req.body.clone(),
+        pg_filter(query,"scope"),pg_filter(query,"date_from"),pg_filter(query,"date_to"),hidden,
+        pg_filter(query,"search"),"$limit","$offset",url])?
+    let row = std.json.Value.parse(answer) ?? fail std.Malformed { at: 0 }
+    if row.get_view("detail") is .Some(_) { return pg_response(trend_field(row,"status").as_u64() ?? 400,answer) }
+    pg_response(if method=="POST" { 201 } else { 200 },answer)
+}
