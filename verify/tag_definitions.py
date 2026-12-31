@@ -172,8 +172,8 @@ def run(stack, binary):
     sql('UPDATE tag_management SET enabled=true WHERE environment_id=1')
     sql('UPDATE posthog_organizationmembership SET level=1 WHERE user_id=1')
     for method, url, payload in gated:
-        # The shared pg_scoped_team currently hides member-only workspaces.
-        send(method, url, payload, 404)
+        # Members (level 1) reach the handler; tag_access denies with 403.
+        send(method, url, payload, 403)
     sql('UPDATE posthog_organizationmembership SET level=8 WHERE user_id=1')
     check(send('GET', target)['name'] == 'customer', 'Denied write changed destination')
     sql("""INSERT INTO posthog_team(uuid,project_id,organization_id,parent_team_id,name,api_token)
