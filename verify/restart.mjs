@@ -284,6 +284,20 @@ try {
     assert.equal(logout.status, 302)
     assert.equal(new URL(logout.headers.get('location'), host).pathname, '/login')
     assert.equal((await fetch(host + '/_app_context', { headers: { Cookie: cookieHeader } })).status, 401)
+    // Without SMTP configured, reset/verification honestly report
+    // email_not_available (upstream behavior) and login stays token/password based.
+    const resetNoSmtp = await fetch(host + '/api/reset/', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'owner@dashhog.invalid' }),
+    })
+    assert.equal(resetNoSmtp.status, 400)
+    assert.equal((await resetNoSmtp.json()).code, 'email_not_available')
+    const verifyNoSmtp = await fetch(host + '/api/users/request_email_verification/', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uuid: identity[0] }),
+    })
+    assert.equal(verifyNoSmtp.status, 400)
+    assert.equal((await verifyNoSmtp.json()).code, 'email_not_available')
     // Invite a read-level (Member) user: can read and run queries, cannot
     // administer the project. Personal-key scopes are checked elsewhere.
     const ownerCtx = await (await fetch(host + '/_app_context', { headers })).json()
