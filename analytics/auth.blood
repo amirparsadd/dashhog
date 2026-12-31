@@ -355,7 +355,7 @@ priv fn auth_invite_accept(fd: std.os.Fd, server: Server, req: Request, invite_i
             INSERT INTO dashhog.posthog_organizationmembership(organization_id,user_id,level)
             VALUES($$1::uuid,$$2::bigint,$$3::smallint)
             ON CONFLICT (organization_id,user_id) DO UPDATE SET level=EXCLUDED.level
-        """, [org.clone(), session_user.clone(), field(invite, "level")])?
+        """, [org.clone(), session_user.clone(), numeric_field(invite, "level", "1")])?
         let _ = pg_query(server.pg, "DELETE FROM dashhog.posthog_organization_invite WHERE id=$$1::uuid", [invite_id.clone()])?
         let me = pg_query(server.pg, "SELECT jsonb_build_object('id',id,'uuid',uuid,'email',email,'first_name',first_name,'last_name',last_name,'is_email_verified',is_email_verified,'distinct_id',distinct_id)::text FROM dashhog.posthog_user WHERE id=$$1::bigint", [session_user.clone()])?
         return reply(fd, 201, signup_body_user(me, redirect))?
@@ -371,9 +371,9 @@ priv fn auth_invite_accept(fd: std.os.Fd, server: Server, req: Request, invite_i
     let created = pg_query(server.pg, """
         WITH usr AS (
             INSERT INTO dashhog.posthog_user(uuid,email,first_name,last_name,password,distinct_id,current_organization_id,current_team_id)
-            SELECT $$1::uuid, $$2, $$3, '', $$4, $$1,
+            SELECT $$1::uuid, $$2::varchar, $$3, '', $$4, $$1,
                 $$5::uuid, (SELECT id FROM dashhog.posthog_team WHERE organization_id=$$5::uuid ORDER BY id LIMIT 1)
-            WHERE NOT EXISTS (SELECT 1 FROM dashhog.posthog_user WHERE lower(email)=lower($$2))
+            WHERE NOT EXISTS (SELECT 1 FROM dashhog.posthog_user WHERE lower(email)=lower($$2::varchar))
             RETURNING id,uuid,email,first_name,last_name,is_email_verified,distinct_id
         ), mem AS (
             INSERT INTO dashhog.posthog_organizationmembership(organization_id,user_id,level)
@@ -382,7 +382,7 @@ priv fn auth_invite_accept(fd: std.os.Fd, server: Server, req: Request, invite_i
         SELECT jsonb_build_object('id',usr.id,'uuid',usr.uuid,'email',usr.email,'first_name',usr.first_name,
             'last_name',usr.last_name,'is_email_verified',usr.is_email_verified,'distinct_id',usr.distinct_id)::text
         FROM usr, mem
-    """, [user_uuid, field(invite, "target_email"), first_name.clone(), hash, org.clone(), field(invite, "level")])?
+    """, [user_uuid, field(invite, "target_email"), first_name.clone(), hash, org.clone(), numeric_field(invite, "level", "1")])?
     if created.is_empty() {
         return reply(fd, 400, "{\"detail\":\"/login?next=/signup/$invite_id\",\"code\":\"account_exists\"}")?
     }
@@ -438,7 +438,7 @@ priv fn auth_members(fd: std.os.Fd, server: Server, req: Request, org_arg: str, 
             FROM dashhog.posthog_user u
             WHERE m.user_id=u.id AND u.uuid=$$1::uuid AND m.organization_id=$$2::uuid
             RETURNING m.level::text
-        """, [target, org.clone(), valid_org_level(field(body, "level"))])?
+        """, [target, org.clone(), valid_org_level(numeric_field(body, "level", "1"))])?
         if data.is_empty() { return reply(fd, 404, "{}")? }
         return reply(fd, 200, "{\"level\":$data}")?
     }
@@ -494,11 +494,16 @@ priv fn auth_invites(fd: std.os.Fd, server: Server, req: Request, org_arg: str, 
     reply(fd, 404, "{}")?
 }
 
+priv fn numeric_field(value: std.json.Value, key: str, fallback: str) -> str {
+    let n = trend_field(value, key).as_u64() ?? return fallback.clone()
+    "$n"
+}
+
 priv fn pg_invite_create(pg: Postgres, org: str, actor: str, item: std.json.Value) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
     let email = field(item, "target_email")
     if !email.contains("@") { return "" }
     let caller = caller_level(pg, actor, org)?
-    let wanted = valid_org_level(field(item, "level"))
+    let wanted = valid_org_level(numeric_field(item, "level", "1"))
     if (caller == "8" && wanted == "15") || email.is_empty() { return "" }
     let is_member = pg_query(pg, """
         SELECT EXISTS(SELECT 1 FROM dashhog.posthog_user u
