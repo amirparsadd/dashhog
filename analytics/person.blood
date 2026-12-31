@@ -46,7 +46,7 @@ priv fn person_ingest(pg: Postgres, team: str, events: str) needs { std.sys.Dns,
         if !(trend_field(props,"$$process_person_profile").as_bool() ?? true) { continue }
         let did = field(ev,"distinct_id")
         let kind = field(ev,"event")
-        let source = if kind == "$$$$identify" { trend_field(props,"$$anon_distinct_id") }
+        let source = if kind == "$$$$identify" { trend_field(props,"$$$$anon_distinct_id") }
             else if kind == "$$$$create_alias" || kind == "$$$$merge_dangerously" { trend_field(props,"alias") }
             else { std.json.Value.Null }
         let other = if source.is_number() { source.encode() } else { source.as_str() ?? "" }
