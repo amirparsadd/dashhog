@@ -103,7 +103,7 @@ priv fn warning_rows(server: Server, since_sql: str, until_sql: str, search: str
     parsed
 }
 
-priv fn ingestion_warnings_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed, std.sys.IoError } {
+priv fn ingestion_warnings_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed, std.sys.IoError } {
     let path = req.path.clone()
     let path = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path }
     let parts = path.split("/")
@@ -122,7 +122,7 @@ priv fn ingestion_warnings_api(server: Server, req: Request) -> Option<PgRespons
     } else {
         since_sql = "now() - INTERVAL 30 DAY"
     }
-    let rows = warning_rows(server, since_sql.clone(), until_sql.clone(), pg_filter(req.query, "q"))?
+    let rows = warning_rows(server, since_sql, until_sql, pg_filter(req.query, "q"))?
 
     if !v2 {
         return pg_response(200, warning_v1_body(rows))
@@ -138,7 +138,7 @@ priv fn ingestion_warnings_api(server: Server, req: Request) -> Option<PgRespons
     if !order_by.is_empty() && order_by != "count" && order_by != "last_seen" { return pg_response(400, "{}") }
     if !severity_wanted.is_empty() && severity_wanted != "info" && severity_wanted != "warning" && severity_wanted != "error" { return pg_response(400, "{}") }
     let hourly = warning_hourly(since_sql, until_sql)
-    pg_response(200, warning_v2_body(rows, severity_wanted, category_wanted, type_wanted, order_by, limit, samples, hourly))
+    pg_response(200, warning_v2_body(rows, WarningFilters { severity: severity_wanted, category: category_wanted, kind: type_wanted, order_by }, limit, samples, hourly))
 }
 
 priv fn warning_bound(value: str, amount: str, unit: str) -> str {
@@ -198,7 +198,18 @@ priv fn warning_v1_body(rows: Vec<WarningRow>) -> str {
     "{\"results\":[${std.text.join(rendered, ",")}]}"
 }
 
-priv fn warning_v2_body(rows: Vec<WarningRow>, severity_wanted: str, category_wanted: str, type_wanted: str, order_by: str, limit: u64, samples: u64, hourly: bool) -> str {
+priv struct WarningFilters {
+    priv severity: str
+    priv category: str
+    priv kind: str
+    priv order_by: str
+}
+
+priv fn warning_v2_body(rows: Vec<WarningRow>, filters: WarningFilters, limit: u64, samples: u64, hourly: bool) -> str {
+    let severity_wanted = filters.severity.clone()
+    let category_wanted = filters.category.clone()
+    let type_wanted = filters.kind.clone()
+    let order_by = filters.order_by.clone()
     let keys: Vec<str> = []
     let rendered: Vec<str> = []
     for row in rows {
@@ -241,8 +252,11 @@ priv fn warning_v2_body(rows: Vec<WarningRow>, severity_wanted: str, category_wa
     }
     let trimmed: Vec<str> = []
     let taken: u64 = 0
-    for item in rendered {
-        if taken < limit { trimmed.push(move item); taken += 1 }
+    for i in 0..rendered.len() {
+        if taken < limit {
+            trimmed.push(rendered[i].clone())
+            taken += 1
+        }
     }
     "{\"results\":[${std.text.join(trimmed, ",")}]}"
 }
