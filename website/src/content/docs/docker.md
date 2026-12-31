@@ -18,6 +18,7 @@ Generate these credentials **once**. Save them in your secret manager before clo
 ```sh
 export DASHHOG_TOKEN="phc_$(openssl rand -hex 24)"
 export DASHHOG_ADMIN_TOKEN="$(openssl rand -hex 32)"
+export DASHHOG_ADMIN_PASSWORD="$(openssl rand -hex 16)"
 export DASHHOG_POSTGRES_PASSWORD="$(openssl rand -hex 32)"
 export DASHHOG_CLICKHOUSE_PASSWORD="$(openssl rand -hex 32)"
 ```
@@ -36,7 +37,7 @@ docker compose ps
 curl -fsS http://127.0.0.1:8000/_ready
 ```
 
-[Open the dashboard](http://127.0.0.1:8000/?deferred_app_context=0) and enter `admin` as the username and the value of `DASHHOG_ADMIN_TOKEN` as the password. Keep this HTTP endpoint on loopback. Browsers may remember these credentials until you close the browser.
+[Open the dashboard](http://127.0.0.1:8000/login) and log in with the owner email (`DASHHOG_OWNER_EMAIL`, default `owner@dashhog.invalid`) and the `DASHHOG_ADMIN_PASSWORD` you generated above. Administrators can also use the `DASHHOG_ADMIN_TOKEN` as an API bearer token. Keep this HTTP endpoint on loopback.
 
 ## 3. Check storage and capture
 

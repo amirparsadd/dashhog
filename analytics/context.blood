@@ -44,7 +44,7 @@ priv fn pg_context(server: Server, ingested: bool, pageview: bool) -> std.json.V
                 'completed_snippet_onboarding',t.completed_snippet_onboarding OR $$2::boolean,
                 'has_completed_onboarding_for',jsonb_build_object('product_analytics',$$2::boolean) || t.has_completed_onboarding_for
               ) AS team
-            ${pg_access()} AND dashhog.key_access($$5,t.id,o.id) AND t.uuid=$$1 AND t.api_token=$$4
+            ${pg_access(server.user_id)} AND dashhog.key_access($$5,t.id,o.id) AND t.uuid=$$1 AND t.api_token=$$4
         ), directory AS (
             SELECT o.id, to_jsonb(o) || jsonb_build_object(
                 'membership_level',m.level,'available_product_features','[]'::jsonb,
@@ -53,7 +53,7 @@ priv fn pg_context(server: Server, ingested: bool, pageview: bool) -> std.json.V
                     'project_id',t.project_id,'timezone',t.timezone) ORDER BY t.id),
                 'projects',jsonb_agg(to_jsonb(p) ORDER BY p.id)
             ) AS summary
-            ${pg_access()} AND dashhog.key_access($$5,t.id,o.id) GROUP BY o.id,m.level
+            ${pg_access(server.user_id)} AND dashhog.key_access($$5,t.id,o.id) GROUP BY o.id,m.level
         )
         SELECT jsonb_build_object('project',project,'team',team,'organization',d.summary,
             'user',actor || jsonb_build_object('team',team,'organization',d.summary,

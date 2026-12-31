@@ -47,7 +47,8 @@ async function start(database = primary) {
         cwd: workspace,
         stdio: 'inherit',
         env: { ...process.env, DASHHOG_PORT: String(port), DASHHOG_BIND: '127.0.0.1',
-            DASHHOG_TOKEN: token, DASHHOG_ADMIN_TOKEN: admin, DASHHOG_POSTGRES_URL: database },
+            DASHHOG_TOKEN: token, DASHHOG_ADMIN_TOKEN: admin, DASHHOG_ADMIN_PASSWORD: 'restart-test-password',
+            DASHHOG_POSTGRES_URL: database },
     })
     await once(child, 'spawn')
     for (let i = 0; i < 100; i++) {
@@ -239,6 +240,50 @@ try {
         assert.equal(app_context.current_project.id, 1)
         assert.equal(feature_flags, null)
     }
+    // PostHog-style email login: precheck, bad credentials, session cookie,
+    // CSRF-guarded writes, logout. Owner is seeded from the environment.
+    const loginPage = await fetch(host + '/login')
+    assert.equal(loginPage.status, 200)
+    const csrfPair = loginPage.headers.getSetCookie().find((c) => c.startsWith('posthog_csrftoken='))
+    assert.ok(csrfPair, 'login page must set the CSRF cookie')
+    const precheck = async (email) => (await fetch(host + '/api/login/precheck', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email }),
+    })).json()
+    assert.equal((await precheck('owner@dashhog.invalid')).account_exists, true)
+    assert.equal((await precheck('nobody@example.com')).account_exists, false)
+    const badLogin = await fetch(host + '/api/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'owner@dashhog.invalid', password: 'wrong-password' }),
+    })
+    assert.equal(badLogin.status, 400)
+    assert.equal((await badLogin.json()).code, 'invalid_credentials')
+    const login = await fetch(host + '/api/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'owner@dashhog.invalid', password: 'restart-test-password' }),
+    })
+    assert.equal(login.status, 200)
+    assert.deepEqual(await login.json(), { success: true })
+    const cookies = login.headers.getSetCookie()
+    const sessionPair = cookies.find((c) => c.startsWith('sessionid='))
+    const csrfPair2 = cookies.find((c) => c.startsWith('posthog_csrftoken='))
+    assert.ok(sessionPair && csrfPair2, 'login must set session and CSRF cookies')
+    const cookieHeader = cookies.map((c) => c.split(';')[0]).join('; ')
+    const csrfToken = csrfPair2.split(';')[0].split('=')[1]
+    const ctx = await fetch(host + '/_app_context', { headers: { Cookie: cookieHeader } })
+    assert.equal(ctx.status, 200)
+    assert.equal((await ctx.json()).app_context.current_user.email, 'owner@dashhog.invalid')
+    const noCsrf = await fetch(host + '/api/projects/1/query/', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookieHeader }, body: '{}',
+    })
+    assert.equal(noCsrf.status, 403)
+    const logout = await fetch(host + '/logout', {
+        method: 'POST', redirect: 'manual',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: cookieHeader },
+        body: new URLSearchParams({ csrfmiddlewaretoken: csrfToken }),
+    })
+    assert.equal(logout.status, 302)
+    assert.equal(new URL(logout.headers.get('location')).pathname, '/login')
+    assert.equal((await fetch(host + '/_app_context', { headers: { Cookie: cookieHeader } })).status, 401)
     assert.equal((await fetch(host + '/project/2/_app_context', { headers })).status, 404)
     const denied = await post('/batch/', { api_key: 'phc_other', batch: [pageviews.events[0]] })
     assert.equal(denied.status, 401)
