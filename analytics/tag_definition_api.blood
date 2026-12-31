@@ -2,7 +2,7 @@ namespace dashhog
 
 // posthog/api/{tagged_item,tag_definition}.py. Both viewsets are INTERNAL.
 // The shared router already authenticated the project and checked session CSRF.
-priv fn tag_definition_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+priv fn tag_definition_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
     let parts = path.split("/")
     if parts.len()<5 || parts[1]!="api" || parts[2]!="projects" || parts[3]!="1" { return .None }
@@ -30,9 +30,9 @@ priv fn tag_definition_api(server: Server, req: Request) -> Option<PgResponse> n
         if session.is_empty() { return pg_response(403,"{}") }
         let environment = req.headers.get("x-posthog-environment-id") ?? "$team"
         let mutation = op=="rename" || op=="delete" || op=="merge"
-        let access = pg_query(server.pg,"SELECT dashhog.tag_access($$1,$$2,$$3,$$4,$$5,$$6,$$7)",
+        let access = pg_query(server.pg,"SELECT dashhog.tag_access($$1,$$2,$$3,$$4,$$5,$$6,$$7,$$8)",
             ["$team",server.instance.team.clone(),server.instance.org.clone(),server.user_id.clone(),
-             session_digest(session),environment.clone(),"$mutation"])?
+             session_digest(session),environment.clone(),"$mutation",tag_management_persisted()])?
         if access=="404" { return .Some(missing) }
         if access=="429" { return pg_response(429,r#"{"type":"throttled","code":"throttled","detail":"Request was throttled.","attr":null}"#) }
         if access=="400" { return tag_invalid("A positive environment ID is required.","invalid","") }

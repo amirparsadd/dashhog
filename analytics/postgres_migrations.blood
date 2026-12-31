@@ -111,6 +111,7 @@ priv fn pg_migrations() -> str {
     ${pg_project_functions()}
     ${person_migrations()}
     ${cohort_migrations()}
+    ${property_definition_migrations()}
     ${event_definition_migrations()}
     COMMIT;
     """

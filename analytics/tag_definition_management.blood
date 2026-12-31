@@ -1,10 +1,10 @@
 namespace dashhog
 
 // posthog/api/tag_definition.py and posthog/tag_management.py
-priv fn tag_definition_management(persisted: bool) -> str {
+priv fn tag_definition_management() -> str {
     """
     CREATE OR REPLACE FUNCTION tag_access(tid bigint, tenant uuid, org uuid, actor bigint,
-        digest text, environment text, mutation boolean)
+        digest text, environment text, mutation boolean, persisted boolean)
     RETURNS integer LANGUAGE plpgsql SET search_path=dashhog AS $$access$$
     DECLARE
         tab_id bigint;
@@ -22,7 +22,7 @@ priv fn tag_definition_management(persisted: bool) -> str {
             JOIN posthog_team e ON e.project_id=t.id AND e.organization_id=t.organization_id
             LEFT JOIN tag_management g ON g.environment_id=e.id
             WHERE t.id=tid AND t.uuid=tenant AND t.organization_id=org AND e.id=tab_id
-              AND ($persisted OR g.enabled)) THEN RETURN 404; END IF;
+              AND (persisted OR g.enabled)) THEN RETURN 404; END IF;
         IF mutation THEN
             PERFORM pg_advisory_xact_lock(5521736,tid::integer);
             attempted:=clock_timestamp();

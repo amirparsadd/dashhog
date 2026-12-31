@@ -113,6 +113,7 @@ priv fn property_definition_track(server: Server, body: str) needs { std.sys.Dns
             }
         }
     }
-    let _ = try pg_query(server.pg,"SELECT dashhog.property_track($$1,$$2,$$3)",
+    let tracked = try pg_query(server.pg,"SELECT dashhog.property_track($$1,$$2,$$3)",
         [server.instance.team.clone(),query.encode(),std.json.encode(keys)])
+    if tracked is .Err(_) { return }
 }

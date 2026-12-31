@@ -57,7 +57,7 @@ priv fn property_definition_api(server: Server, req: Request) -> Option<PgRespon
             if key!="limit" && key!="offset" { url.push("$pair&") }
             let value = pg_filter(pair,key)
             if value.contains("\u{0}") { return pg_response(400,"{}") }
-            filters.push(key.clone(),.Str { value })
+            filters.push(key,.Str { value })
         }
         args.push(filters.finish().encode())
         args.push(url)
@@ -143,7 +143,7 @@ priv fn property_definition_examples(server: Server, page: std.json.Value) -> st
         let row = rows.at(i) ?? continue
         if field(row,"type")=="event" {
             let patch = std.json.object()
-            patch.push("example_values",mapping.get(field(row,"name")) ?? empty.clone())
+            patch.push("example_values",mapping.get(field(row,"name")) ?? empty)
             row = capture_overlay(row,patch.finish(),[])
         }
         results.push(row)

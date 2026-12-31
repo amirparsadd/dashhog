@@ -2,7 +2,7 @@ namespace dashhog
 
 // posthog/models/{tag,tagged_item}.py. The table name disambiguates equal
 // integer or UUID keys across object types. Install after the resource tables.
-priv fn tag_definition_migrations(persisted: bool = false) -> str {
+priv fn tag_definition_migrations() -> str {
     """
     CREATE TABLE IF NOT EXISTS posthog_tag (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -31,23 +31,29 @@ priv fn tag_definition_migrations(persisted: bool = false) -> str {
         SELECT lower(regexp_replace(label,'^[[:space:]]+|[[:space:]]+$$','','g'))
     $$normalize$$;
     ${tag_definition_assignments()}
-    ${tag_definition_management(persisted)}
+    ${tag_definition_management()}
     ${tag_bulk_sql()}
     """
 }
 
-priv fn tag_definition_migrate(pg: Postgres) needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
-    let persisted = false
-    for flag in (std.os.env("PERSISTED_FEATURE_FLAGS") ?? "").split(",") {
-        if flag.trim()=="tag-management" { persisted=true }
-    }
+priv fn tag_definition_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     let _ = pg_query(pg, """
         BEGIN;
         SET LOCAL search_path=dashhog;
         DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
-        ${tag_definition_migrations(persisted)}
+        ${tag_definition_migrations()}
         COMMIT;
     """, [])?
+}
+
+// Read at request time, never baked into SQL functions at migration time:
+// API and worker processes may legitimately run with different
+// PERSISTED_FEATURE_FLAGS, and the last migrator must not win.
+priv fn tag_management_persisted() -> str needs { std.sys.Env } {
+    for flag in (std.os.env("PERSISTED_FEATURE_FLAGS") ?? "").split(",") {
+        if flag.trim() == "tag-management" { return "true" }
+    }
+    "false"
 }
 
 // Keep existing resource serializers and tag management on one write path.

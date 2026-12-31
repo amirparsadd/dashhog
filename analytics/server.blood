@@ -132,7 +132,7 @@ priv fn mime_type(path: str) -> str {
     "application/octet-stream"
 }
 
-priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sys.Dns, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sys.Env, std.sys.Dns, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
     let path = req.path
     let web = server.web
     if req.method == "GET" && path == "/_ready" {
@@ -194,6 +194,10 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
         if event_definition is .Some(res) { return reply(fd, res.status, res.body)? }
         let survey = survey_api(server, req) ?? return reply(fd, 503, "{}")?
         if survey is .Some(res) { return reply(fd, res.status, res.body)? }
+        let property_definition = property_definition_api(server, req) ?? return reply(fd, 503, "{}")?
+        if property_definition is .Some(res) { return reply(fd, res.status, res.body)? }
+        let tags = tag_definition_api(server, req) ?? return reply(fd, 503, "{}")?
+        if tags is .Some(res) { return reply(fd, res.status, res.body)? }
         let dashboard = dashboard_api(server, req) ?? return reply(fd, 503, "{}")?
         if dashboard is .Some(res) { return reply(fd, res.status, res.body)? }
     }
@@ -236,10 +240,16 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
         }
         if endpoint.starts_with("/api/projects/1/query/") || endpoint == "/api/projects/1/query" || endpoint == "/api/environments/1/query" {
             let cache = if req.query.is_empty() { redis_lookup(server.redis, server.instance.team, req.body) } else { RedisLookup {} }
-            if !cache.value.is_empty() { return reply(fd, 200, cache.value)? }
+            if !cache.value.is_empty() {
+                let _ = event_definition_track(server, req.body)
+                let _ = property_definition_track(server, req.body)
+                return reply(fd, 200, cache.value)?
+            }
             let result = run_insight(server, req.body) ?? return reply(fd, 503, "{}")?
             if result.is_empty() { return reply(fd, 400, "{\"detail\":\"Unsupported query\"}")? }
             redis_store(server.redis, cache, result)
+            let _ = event_definition_track(server, req.body)
+            let _ = property_definition_track(server, req.body)
             return reply(fd, 200, result)?
         }
     }
@@ -262,6 +272,7 @@ priv fn serve() needs { std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Net, st
     experiment_migrate(pg)?
     survey_migrate(pg)?
     annotation_migrate(pg)?
+    tag_definition_migrate(pg)?
     let db = clickhouse_config()?
     let _ = sql(db, "CREATE TABLE IF NOT EXISTS events (team_id UUID, payload String) ENGINE = MergeTree ORDER BY team_id")?
     identity_migrate(db)?
@@ -286,7 +297,7 @@ priv fn serve() needs { std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Net, st
     }
 }
 
-priv fn route(fd: std.os.Fd, base: Server, req: Request) needs { std.sys.Dns, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+priv fn route(fd: std.os.Fd, base: Server, req: Request) needs { std.sys.Env, std.sys.Dns, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
     let path = req.path
     let endpoint = if path.ends_with("/") { path[0..path.len()-1] } else { path }
     let sdk = req.method == "POST" && (endpoint == "/batch" || endpoint == "/capture" || endpoint == "/e" || endpoint == "/i/v0/e" || endpoint == "/engage" || endpoint == "/flags" || endpoint == "/decide" || endpoint == "/i/v1/analytics/events" || endpoint == "/i/v1/ai/events")
