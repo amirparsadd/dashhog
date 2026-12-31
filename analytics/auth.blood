@@ -611,11 +611,13 @@ priv fn pg_mint_verification_code(pg: Postgres, user: std.json.Value, port: str)
     if !smtp_configured() { return false }
     let code = verification_code()?
     let uuid = field(user, "uuid")
+    let uid_text = field(user, "id")
+    let uid = if uid_text.is_empty() { "${trend_field(user, "id").as_u64() ?? fail std.Malformed { at: 0 }}" } else { uid_text }
     let _ = pg_query(pg, """
         INSERT INTO dashhog.email_verification_code(user_id,code_hash,expires_at,attempts)
         VALUES($$1::bigint,$$2,now() + interval '30 minutes',0)
         ON CONFLICT (user_id) DO UPDATE SET code_hash=EXCLUDED.code_hash, expires_at=EXCLUDED.expires_at, attempts=0
-    """, [field(user, "id"), code_digest(code, uuid)])?
+    """, [uid, code_digest(code, uuid)])?
     let site = std.os.env("DASHHOG_SITE_URL") ?? "http://127.0.0.1:$port"
     let sent: Option<bool> = try send_email(field(user, "email"), "Your DashHog verification code", "Your verification code is $code. It expires in 30 minutes.\n\nContinue at $site/verify_email/$uuid")
     sent == .Some(true)
