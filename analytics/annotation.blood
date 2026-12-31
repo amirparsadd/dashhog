@@ -1,0 +1,144 @@
+namespace dashhog
+
+// products/annotations/backend/models/annotation.py and logic/annotations.py.
+// Parent metadata follows the live relation. Only the scoped parent hides a row.
+priv fn annotation_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+    BEGIN;
+    SET LOCAL search_path = dashhog;
+    DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+    CREATE TABLE IF NOT EXISTS posthog_annotation (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+        organization_id uuid NOT NULL REFERENCES posthog_organization ON DELETE CASCADE,
+        created_by_id bigint REFERENCES posthog_user ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+        dashboard_id bigint REFERENCES posthog_dashboard ON DELETE SET NULL,
+        dashboard_item bigint REFERENCES posthog_insight ON DELETE SET NULL,
+        content varchar(8192), emoji varchar(16), date_marker timestamptz,
+        scope text NOT NULL DEFAULT 'dashboard_item' CHECK(scope IN ('dashboard_item','dashboard','project','organization')),
+        creation_type text NOT NULL DEFAULT 'USR' CHECK(creation_type IN ('USR','GIT')),
+        deleted boolean NOT NULL DEFAULT false, hidden_in_user_interface boolean
+    );
+    CREATE INDEX IF NOT EXISTS annotation_team ON posthog_annotation(team_id,date_marker DESC,id DESC);
+    CREATE INDEX IF NOT EXISTS annotation_org ON posthog_annotation(organization_id,date_marker DESC,id DESC) WHERE scope='organization';
+    CREATE OR REPLACE FUNCTION annotation_utc(ts timestamptz) RETURNS text LANGUAGE sql STABLE STRICT AS $$utc$$
+      SELECT to_char(ts AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS') ||
+        CASE WHEN extract(microseconds FROM ts)::bigint % 1000000=0 THEN '' ELSE to_char(ts,'.US') END || 'Z'
+    $$utc$$;
+    CREATE OR REPLACE VIEW annotation_details AS
+      SELECT a.*, (to_jsonb(a)-ARRAY['team_id','organization_id','created_by_id']) ||
+        jsonb_build_object('date_marker',annotation_utc(a.date_marker),'created_at',annotation_utc(a.created_at),
+          'updated_at',annotation_utc(a.updated_at),'dashboard_name',d.name,'insight_short_id',i.short_id,
+          'insight_name',i.name,'insight_derived_name',i.derived_name,
+          'created_by',CASE WHEN u.id IS NOT NULL THEN jsonb_build_object(
+            'id',u.id,'uuid',u.uuid,'distinct_id',u.distinct_id,'first_name',u.first_name,'last_name',u.last_name,
+            'email',u.email,'is_email_verified',u.is_email_verified,'hedgehog_config',null,
+            'type','human','role_at_organization',null) END) doc
+      FROM posthog_annotation a LEFT JOIN posthog_user u ON u.id=a.created_by_id
+      LEFT JOIN posthog_dashboard d ON d.id=a.dashboard_id
+      LEFT JOIN posthog_insight i ON i.id=a.dashboard_item
+      WHERE (a.scope<>'dashboard' OR d.deleted IS NOT TRUE)
+        AND (a.scope<>'dashboard_item' OR i.deleted IS NOT TRUE);
+    ${annotation_sql()}
+    COMMIT;
+    """, [])?
+}
+
+priv fn annotation_sql() -> str {
+    """
+    CREATE OR REPLACE FUNCTION dashhog.annotations(t bigint, tenant uuid, org uuid, verb text, pk text,
+        payload text, kind text, since_text text, until_text text, hidden text, search_text text,
+        size int, skip_rows int, url text) RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog SET timezone='UTC' AS $$fn$$
+    DECLARE
+        prior posthog_annotation;
+        a posthog_annotation;
+        changes jsonb;
+        result jsonb;
+        lower_date timestamptz;
+        upper_date timestamptz;
+        removed boolean;
+        bad constant jsonb := '{"detail":"Invalid annotation."}';
+        missing constant jsonb := '{"detail":"Not found.","status":404}';
+    BEGIN
+        IF NOT EXISTS(SELECT FROM posthog_team WHERE id=t AND uuid=tenant AND organization_id=org) THEN RETURN missing; END IF;
+        IF verb<>'POST' THEN
+            IF kind='insight' THEN kind:='dashboard_item'; END IF;
+            IF kind NOT IN ('','project','organization','dashboard','dashboard_item','recording')
+              THEN RETURN jsonb_build_object('detail','Invalid scope: '||kind); END IF;
+            BEGIN
+                IF since_text<>'' AND since_text !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}([Tt ][0-9].*)?$$' THEN RAISE invalid_datetime_format; END IF;
+                lower_date:=nullif(since_text,'')::timestamptz;
+            EXCEPTION WHEN data_exception THEN RETURN '{"detail":"Invalid date range: date_from must be a valid ISO 8601 date"}'; END;
+            BEGIN
+                IF until_text<>'' AND until_text !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}([Tt ][0-9].*)?$$' THEN RAISE invalid_datetime_format; END IF;
+                upper_date:=nullif(until_text,'')::timestamptz;
+            EXCEPTION WHEN data_exception THEN RETURN '{"detail":"Invalid date range: date_to must be a valid ISO 8601 date"}'; END;
+            IF lower_date>upper_date THEN RETURN '{"detail":"Invalid date range: date_from must be before date_to"}'; END IF;
+            IF pk<>'' AND verb<>'GET' THEN
+                SELECT * INTO prior FROM posthog_annotation WHERE id=pk::bigint
+                  AND (team_id=t OR (scope='organization' AND organization_id=org)) FOR UPDATE;
+                IF NOT FOUND THEN RETURN missing; END IF;
+            END IF;
+            WITH visible AS (
+                SELECT v.doc,v.date_marker,v.id FROM annotation_details v
+                WHERE (v.team_id=t OR (v.scope='organization' AND v.organization_id=org))
+                  AND (NOT v.deleted OR verb='PATCH') AND (pk='' OR v.id=nullif(pk,'')::bigint)
+                  AND (kind='' OR v.scope=kind)
+                  AND (lower_date IS NULL OR v.date_marker>=lower_date)
+                  AND (upper_date IS NULL OR v.date_marker<=upper_date)
+                  AND (hidden='' OR coalesce(v.hidden_in_user_interface,false)=(hidden='yes'))
+                  AND NOT EXISTS(SELECT FROM regexp_split_to_table(lower(search_text),'[[:space:],]+') term
+                      WHERE term<>'' AND strpos(lower(coalesce(v.content,'')),term)=0)
+            ), page AS (
+                SELECT * FROM visible ORDER BY date_marker DESC,id DESC LIMIT size OFFSET skip_rows
+            )
+            SELECT CASE WHEN pk<>'' THEN (SELECT doc FROM visible) ELSE jsonb_build_object(
+                'count',count(*),'next',CASE WHEN count(*)>skip_rows+size::bigint THEN url||(skip_rows+size::bigint) END,
+                'previous',CASE WHEN skip_rows>0 THEN url||greatest(0,skip_rows-size) END,
+                'results',coalesce((SELECT jsonb_agg(doc ORDER BY date_marker DESC,id DESC) FROM page),'[]')) END
+              INTO result FROM visible;
+            IF result IS NULL THEN RETURN missing; END IF;
+            IF verb='GET' THEN RETURN result; END IF;
+        ELSE
+            prior.scope:='dashboard_item'; prior.creation_type:='USR'; prior.deleted:=false;
+        END IF;
+        changes:=payload::jsonb;
+        IF changes->>'scope'='recording' THEN RETURN '{"detail":"Recording scope is deprecated"}'; END IF;
+        IF jsonb_typeof(changes)<>'object' OR jsonb_typeof(changes->'content') IN ('object','array','boolean')
+          OR jsonb_typeof(changes->'emoji') IN ('object','array','boolean')
+          OR (changes ? 'date_marker' AND changes->>'date_marker' !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}([Tt ][0-9].*)?$$')
+          THEN RETURN bad; END IF;
+        IF changes->>'dashboard_item'='' THEN changes:=changes||'{"dashboard_item":null}'::jsonb; END IF;
+        SELECT * INTO a FROM jsonb_populate_record(prior,changes-ARRAY['id','team_id','organization_id','created_by_id','created_at','updated_at']);
+        a.content:=btrim(a.content); a.emoji:=nullif(btrim(a.emoji),'');
+        IF a.dashboard_id IS NOT NULL THEN
+            SELECT deleted INTO removed FROM posthog_dashboard WHERE id=a.dashboard_id AND (team_id=t OR NOT changes ? 'dashboard_id') FOR SHARE;
+            IF NOT FOUND OR (removed AND (a.scope='dashboard' OR prior.dashboard_id IS DISTINCT FROM a.dashboard_id))
+              THEN RETURN '{"detail":"Dashboard not found.","attr":"dashboard_id"}'; END IF;
+        ELSIF a.scope='dashboard' AND (prior.scope<>'dashboard' OR prior.dashboard_id IS NOT NULL) THEN
+            RETURN '{"detail":"Dashboard required.","attr":"dashboard_id"}';
+        END IF;
+        IF a.dashboard_item IS NOT NULL THEN
+            SELECT deleted INTO removed FROM posthog_insight WHERE id=a.dashboard_item AND (team_id=t OR NOT changes ? 'dashboard_item') FOR SHARE;
+            IF NOT FOUND OR (removed AND (a.scope='dashboard_item' OR prior.dashboard_item IS DISTINCT FROM a.dashboard_item))
+              THEN RETURN '{"detail":"Insight not found.","code":"does_not_exist","attr":"dashboard_item"}'; END IF;
+        ELSIF a.scope='dashboard_item' AND ((verb='POST' AND changes ? 'scope') OR prior.scope<>'dashboard_item' OR prior.dashboard_item IS NOT NULL) THEN
+            RETURN '{"detail":"Insight required.","attr":"dashboard_item"}';
+        END IF;
+        IF verb='POST' THEN
+            INSERT INTO posthog_annotation(team_id,organization_id,created_by_id,content,emoji,date_marker,scope,
+                creation_type,dashboard_id,dashboard_item,deleted,hidden_in_user_interface)
+            VALUES(t,org,1,a.content,a.emoji,a.date_marker,a.scope,a.creation_type,a.dashboard_id,a.dashboard_item,a.deleted,a.hidden_in_user_interface)
+            RETURNING id INTO a.id;
+        ELSE
+            UPDATE posthog_annotation SET team_id=t,content=a.content,emoji=a.emoji,date_marker=a.date_marker,
+              scope=a.scope,creation_type=a.creation_type,dashboard_id=a.dashboard_id,dashboard_item=a.dashboard_item,
+              deleted=a.deleted,hidden_in_user_interface=a.hidden_in_user_interface,updated_at=clock_timestamp() WHERE id=prior.id;
+        END IF;
+        SELECT doc INTO result FROM annotation_details WHERE id=a.id;
+        RETURN result;
+    EXCEPTION WHEN data_exception OR integrity_constraint_violation THEN RETURN bad;
+    END $$fn$$;
+    """
+}

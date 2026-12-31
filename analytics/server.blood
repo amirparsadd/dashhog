@@ -159,6 +159,8 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
         if cohort is .Some(res) { return reply(fd, res.status, res.body)? }
         let experiment = experiment_api(server, req) ?? return reply(fd, 503, "{}")?
         if experiment is .Some(res) { return reply(fd, res.status, res.body)? }
+        let annotation = annotation_api(server, req) ?? return reply(fd, 503, "{}")?
+        if annotation is .Some(res) { return reply(fd, res.status, res.body)? }
         let survey = survey_api(server, req) ?? return reply(fd, 503, "{}")?
         if survey is .Some(res) { return reply(fd, res.status, res.body)? }
         let dashboard = dashboard_api(server, req) ?? return reply(fd, 503, "{}")?
@@ -227,6 +229,7 @@ priv fn serve() needs { std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Net, st
     group_migrate(pg)?
     experiment_migrate(pg)?
     survey_migrate(pg)?
+    annotation_migrate(pg)?
     let db = clickhouse_config()?
     let _ = sql(db, "CREATE TABLE IF NOT EXISTS events (team_id UUID, payload String) ENGINE = MergeTree ORDER BY team_id")?
     identity_migrate(db)?

@@ -32,3 +32,4 @@ for profile in base redis kafka scaled; do
     python3 verify/stack.py --binary build/dashhog --profile "$profile"
     echo "::endgroup::"
 done
+python3 verify/annotations.py build/dashhog
