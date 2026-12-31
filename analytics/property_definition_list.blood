@@ -1,0 +1,124 @@
+namespace dashhog
+
+// QueryContext and _filter_virtual_property have intentionally different
+// numerical, core and verified filters. Only stored rows consume a page slot.
+priv fn property_definition_list_schema() -> str {
+    """
+    CREATE OR REPLACE FUNCTION property_terms_match(prop text, label text, words text[])
+    RETURNS boolean LANGUAGE sql IMMUTABLE AS $$terms$$
+        SELECT NOT EXISTS (SELECT FROM unnest(words) w WHERE strpos(lower(prop),w)=0)
+            OR (label IS NOT NULL AND NOT EXISTS (SELECT FROM unnest(words) w WHERE strpos(lower(label),w)=0))
+    $$terms$$;
+
+    CREATE OR REPLACE FUNCTION property_list(pid bigint, tid bigint, today date, q jsonb, url text, with_usage boolean)
+    RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=dashhog AS $$list$$
+    DECLARE
+        category text := coalesce(q->>'type','event');
+        kind_id integer := array_position(ARRAY['event','person','group','session'],category);
+        group_idx int;
+        ordering text := q->>'ordering';
+        words text[] := regexp_split_to_array(lower(trim(q->>'search')),'[[:space:]]+');
+        names text[] := string_to_array(trim(q->>'properties'),',');
+        field text; items jsonb; tags_filter text[]; excluded_names text[]; events text[];
+        numeric_only boolean; flags boolean; core boolean; by_event boolean; join_events boolean;
+        off bigint;
+        lim bigint;
+        total bigint; records jsonb; virtuals jsonb; counted bigint;
+        bad jsonb := '{"detail":"Invalid property definition filter.","status":400}';
+    BEGIN
+        group_idx := coalesce((q->>'group_type_index')::int,-1);
+        off := CASE WHEN q->>'offset' ~ '^[0-9]{1,18}$$' THEN (q->>'offset')::bigint ELSE 0 END;
+        lim := CASE WHEN q->>'limit' ~ '^[0-9]{1,18}$$' THEN least((q->>'limit')::bigint,1000) ELSE 100 END;
+        IF lim=0 THEN lim := 100; END IF;
+        IF kind_id IS NULL OR ordering NOT IN ('query_usage','-query_usage') OR trim(q->>'properties')='' THEN RETURN bad; END IF;
+        IF (category='group')<>(q ? 'group_type_index') OR (category='group' AND group_idx NOT BETWEEN 0 AND 4)
+            THEN RETURN '{"detail":"Invalid group_type_index for property type.","status":400}'; END IF;
+        FOREACH field IN ARRAY ARRAY['is_numerical','is_feature_flag','filter_by_event_names','exclude_core_properties',
+                'exclude_hidden','exclude_restricted','verified'] LOOP
+            IF NOT q ? field THEN CONTINUE; END IF;
+            IF field IN ('is_numerical','is_feature_flag','filter_by_event_names','verified') AND lower(q->>field) IN ('null','')
+                THEN q := q-field;
+            ELSIF lower(q->>field) NOT IN ('t','f','true','false','y','n','yes','no','on','off','1','0') THEN RETURN bad;
+            END IF;
+        END LOOP;
+        numeric_only := (q->>'is_numerical')::boolean;
+        flags := (q->>'is_feature_flag')::boolean;
+        core := coalesce((q->>'exclude_core_properties')::boolean,false);
+        by_event := coalesce((q->>'filter_by_event_names')::boolean,false);
+        FOREACH field IN ARRAY ARRAY['event_names','excluded_properties','tags'] LOOP
+            items := coalesce((q->>field)::jsonb,'[]');
+            IF jsonb_typeof(items)<>'array' OR EXISTS (
+                SELECT FROM jsonb_array_elements(items) i WHERE jsonb_typeof(i) IN ('array','object','null'))
+                THEN RETURN bad; END IF;
+            IF field='event_names' THEN events := ARRAY(SELECT jsonb_array_elements_text(items));
+            ELSIF field='excluded_properties' THEN excluded_names := ARRAY(SELECT jsonb_array_elements_text(items));
+            ELSE
+                tags_filter := ARRAY(SELECT jsonb_array_elements_text(items));
+                IF cardinality(tags_filter)>100 OR EXISTS(SELECT FROM unnest(tags_filter) t WHERE length(t)>255)
+                    THEN RETURN bad; END IF;
+            END IF;
+        END LOOP;
+        IF category<>'event' AND cardinality(events)>0 THEN RETURN bad; END IF;
+        join_events := category='event' AND flags IS NOT TRUE AND (by_event OR cardinality(events)>0);
+
+        WITH matches AS (
+            SELECT d.id,d.name,
+                CASE WHEN join_events AND cardinality(events)>0 THEN hit.found IS TRUE END AS seen,
+                CASE WHEN ordering IS NOT NULL THEN coalesce((
+                    SELECT sum(u.views) FROM property_query_usage u
+                    WHERE (u.team_id,u.kind,u.idx,u.name)=(tid,category,group_idx,d.name)
+                        AND u.day BETWEEN today-29 AND today),0) END AS uses
+            FROM posthog_propertydefinition d
+            LEFT JOIN property_taxonomy t ON t.kind=category AND t.name=d.name
+            LEFT JOIN LATERAL (
+                SELECT true AS found FROM posthog_eventproperty ep
+                WHERE join_events AND coalesce(ep.project_id,ep.team_id)=pid AND ep.property=d.name
+                  AND (cardinality(events)=0 OR ep.event=ANY(events)) LIMIT 1
+            ) hit ON true
+            WHERE coalesce(d.project_id,d.team_id)=pid AND d.type=kind_id AND coalesce(d.group_type_index,-1)=group_idx
+                AND (NOT join_events OR NOT by_event OR hit.found)
+                AND (category<>'event' OR CASE WHEN core THEN NOT starts_with(d.name,'$$') AND t.name IS NULL
+                    ELSE NOT coalesce(t.hidden,false) END)
+                AND (names IS NULL OR d.name=ANY(names)) AND NOT d.name=ANY(excluded_names)
+                AND (numeric_only IS NOT TRUE OR (d.is_numerical AND d.name NOT IN ('distinct_id','timestamp')))
+                AND (flags IS NULL OR flags=starts_with(d.name,'$$feature/'))
+                AND (cardinality(tags_filter)=0 OR d.tags && tags_filter)
+                AND (words IS NULL OR property_terms_match(d.name,t.label,words))
+        ), page AS (
+            SELECT * FROM matches ORDER BY
+                CASE WHEN ordering='-query_usage' THEN -uses ELSE uses END,
+                CASE WHEN ordering IS NULL THEN seen END DESC,
+                CASE WHEN ordering IS NULL AND trim(q->>'search')<>'' THEN length(name) END,
+                name,id LIMIT lim OFFSET off
+        ), numbered AS (
+            SELECT *,row_number() OVER () AS pos FROM page
+        )
+        SELECT (SELECT count(*) FROM matches),(SELECT count(*) FROM matches WHERE uses>0),
+            coalesce(jsonb_agg(property_record(d,p.seen,CASE WHEN with_usage OR ordering IS NOT NULL
+                THEN property_usage(tid,category,group_idx,d.name,today,false) END) ORDER BY p.pos),'[]')
+        INTO total,counted,records FROM numbered p JOIN posthog_propertydefinition d ON d.id=p.id;
+        IF counted>250000 THEN
+            RETURN '{"detail":"There are too many definitions to sort by queries. Search or filter the list, then sort again.",
+                "code":"too_many_definitions_to_order_by_usage","status":400}';
+        END IF;
+
+        SELECT coalesce(jsonb_agg(jsonb_build_object('id','$$builtin_'||name,'name',name,'description',description,
+            'property_type',value_type,'is_numerical',value_type='Numeric','tags','[]'::jsonb,
+            'is_seen_on_filtered_events',true,'verified',false,'hidden',false,'virtual',true) ORDER BY position),'[]')
+        INTO virtuals FROM property_taxonomy WHERE kind=category AND position IS NOT NULL
+            AND cardinality(tags_filter)=0 AND NOT q ? 'verified' AND flags IS NOT TRUE
+            AND (names IS NULL OR name=ANY(names)) AND NOT name=ANY(excluded_names)
+            AND (numeric_only IS NULL OR numeric_only=(value_type='Numeric'))
+            AND (words IS NULL OR property_terms_match(name,label,words));
+        IF off>=total-jsonb_array_length(records) THEN records := records || virtuals; END IF;
+        RETURN jsonb_build_object('results',records,'count',total+jsonb_array_length(virtuals),
+            'next',CASE WHEN off<total-lim THEN url||'limit='||lim||'&offset='||(off+lim) END,
+            'previous',CASE WHEN off>0 THEN url||'limit='||lim||'&offset='||greatest(0,off-lim) END);
+    EXCEPTION
+        WHEN data_exception THEN RETURN bad;
+        WHEN query_canceled THEN
+            RETURN '{"detail":"Loading properties took too long. Try a narrower search, or try again in a moment.",
+                "code":"property_definitions_timeout","status":503}';
+    END $$list$$;
+    """
+}

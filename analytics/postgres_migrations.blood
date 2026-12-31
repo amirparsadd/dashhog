@@ -17,7 +17,7 @@ priv fn pg_migrations() -> str {
     );
     DO $$upgrade$$
     BEGIN
-      IF EXISTS (SELECT 1 FROM schema_migrations WHERE version > 4) THEN
+      IF EXISTS (SELECT 1 FROM schema_migrations WHERE version > 5) THEN
           RAISE EXCEPTION 'database newer than server';
       END IF;
       IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 1) THEN
@@ -93,6 +93,16 @@ priv fn pg_migrations() -> str {
         );
         INSERT INTO schema_migrations(version) VALUES (4);
       END IF;
+      IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 5) THEN
+        CREATE TABLE posthog_organization_invite (
+            id uuid PRIMARY KEY, organization_id uuid NOT NULL REFERENCES posthog_organization,
+            target_email varchar(254) NOT NULL, first_name varchar(150) NOT NULL DEFAULT '',
+            level smallint NOT NULL DEFAULT 1 CHECK (level IN (1,8,15)), message text NOT NULL DEFAULT '',
+            private_project_access jsonb NOT NULL DEFAULT '[]', created_by_id bigint REFERENCES posthog_user,
+            created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
+        );
+        INSERT INTO schema_migrations(version) VALUES (5);
+      END IF;
     END $$upgrade$$;
     ${pg_key_schema()}
     INSERT INTO schema_migrations(version) VALUES (3) ON CONFLICT DO NOTHING;
@@ -101,6 +111,8 @@ priv fn pg_migrations() -> str {
     ${pg_project_functions()}
     ${person_migrations()}
     ${cohort_migrations()}
+    ${property_definition_migrations()}
+    ${event_definition_migrations()}
     COMMIT;
     """
 }

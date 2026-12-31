@@ -175,23 +175,349 @@ priv fn auth_logout(fd: std.os.Fd, server: Server, req: Request) needs { std.sys
         "posthog_csrftoken=; Max-Age=0; Path=/; SameSite=Lax")?
 }
 
-// GET /login — public shell (@ensure_csrf_cookie upstream): serve the
-// deferred page and mint the CSRF cookie the frontend echoes on writes.
-priv fn auth_login_page(fd: std.os.Fd, server: Server, req: Request) needs { std.sys.Net, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+// GET /login — public shell (@ensure_csrf_cookie upstream). Like upstream's
+// home view, this serves the INLINE shell with the caller's context (real
+// user when a session exists, anonymous otherwise) so the frontend mounts
+// the login scene directly. Serving the deferred standalone page here makes
+// the frontend fetch /_app_context, get 401, and redirect to /login again
+// in a loop.
+priv fn auth_login_page(fd: std.os.Fd, server: Server, req: Request) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let existing = cookie_value(req.headers.get("cookie") ?? "", "posthog_csrftoken")
     let csrf = if existing.is_empty() { csrf_cookie(session_key()?) } else { "" }
-    if std.sys.Fs.exists("${server.web}/standalone.html")? {
-        return reply_cookies(fd, 200, std.sys.Fs.read_text("${server.web}/standalone.html")?, CookiePair { session: "", csrf }, "text/html; charset=utf-8")?
-    }
     if std.sys.Fs.exists("${server.web}/index.html")? {
         let html = std.sys.Fs.read_text("${server.web}/index.html")?
-        let anonymous = "{\"anonymous\":true,\"run_mode\":\"HOBBY\",\"current_user\":null,\"current_team\":null,\"current_project\":null,\"preflight\":{},\"persisted_feature_flags\":[],\"default_event_name\":\"$$pageview\",\"has_pageview\":false,\"has_screen\":false,\"has_person_email\":false,\"homepage\":null,\"posthog_ai_access\":false,\"switched_team\":null,\"project_access_denied\":null}"
-        return reply_cookies(fd, 200, html.replace("\"__DASHHOG_APP_CONTEXT__\"", anonymous), CookiePair { session: "", csrf }, "text/html; charset=utf-8")?
+        let presented = cookie_value(req.headers.get("cookie") ?? "", "sessionid")
+        let session_user = pg_session_user(server.pg, presented)?
+        let context = if session_user.is_empty() {
+            "{\"anonymous\":true,\"run_mode\":\"HOBBY\",\"current_user\":null,\"current_team\":null,\"current_project\":null,\"preflight\":{},\"persisted_feature_flags\":[],\"default_event_name\":\"$$pageview\",\"has_pageview\":false,\"has_screen\":false,\"has_person_email\":false,\"homepage\":null,\"posthog_ai_access\":false,\"switched_team\":null,\"project_access_denied\":null}"
+        } else {
+            let session_server = server.clone()
+            session_server.user_id = session_user.clone()
+            app_context(session_server, "", "/login")?
+        }
+        let escaped = context.replace("<", "\\u003C").replace(">", "\\u003E").replace("&", "\\u0026")
+        return reply_cookies(fd, 200, html.replace("\"__DASHHOG_APP_CONTEXT__\"", escaped), CookiePair { session: "", csrf }, "text/html; charset=utf-8")?
     }
-    // Bundle-less native runs still get a working login form; packaged
-    // installs always take the SPA branches above.
+    // No standalone fallback: the deferred page fetches /_app_context and
+    // 401s into a redirect loop on auth routes. Bundle-less native runs get
+    // the working form below; packaged installs take the inline SPA above.
     let form = "<!doctype html><title>Log in to DashHog</title><h1>Log in to DashHog</h1><form id=\"f\"><label>Email <input name=\"email\" type=\"email\" required></label> <label>Password <input name=\"password\" type=\"password\" required></label> <button>Log in</button></form><p id=\"e\" hidden>Invalid email or password.</p><script>document.getElementById('f').onsubmit=async function(ev){ev.preventDefault();const d=new FormData(ev.target);const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:d.get('email'),password:d.get('password')})});if(r.ok){location.href='/'}else{document.getElementById('e').hidden=false}};</script>"
     reply_cookies(fd, 200, form, CookiePair { session: "", csrf }, "text/html; charset=utf-8")?
+}
+
+priv fn new_uuid() -> str needs { std.sys.Random } fails { std.Malformed } {
+    (std.Uuid.v4() ?? fail std.Malformed { at: 0 }).text()
+}
+
+priv fn valid_org_level(level: str) -> str {
+    if level == "8" || level == "15" { return level.clone() }
+    "1"
+}
+
+// posthog/api/signup.py bootstrap(): a normal signup always creates a new
+// organization, project, team (with its own capture token) and owner member.
+priv struct SignupForm {
+    priv email: str
+    priv first_name: str
+    priv last_name: str
+    priv password: str
+    priv org_name: str
+}
+
+priv fn pg_signup_user(pg: Postgres, form: SignupForm) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    let existing = pg_query(pg, "SELECT EXISTS(SELECT 1 FROM dashhog.posthog_user WHERE lower(email)=lower($$1))", [form.email.clone()])?
+    if existing == "t" { return "" }
+    let org_uuid = new_uuid()?
+    let user_uuid = new_uuid()?
+    let team_uuid = new_uuid()?
+    let slug_short = org_uuid.replace("-", "")[0..8].clone()
+    let slug = "dashhog-$slug_short"
+    let name = if form.org_name.is_empty() { "${form.first_name}'s Organization" } else { form.org_name.clone() }
+    let token_hex = team_uuid.replace("-", "")
+    let token = "phc_$token_hex"
+    let hash = django_password_hash(form.password)?
+    pg_query(pg, """
+        WITH org AS (
+            INSERT INTO dashhog.posthog_organization(id,name,slug,created_at)
+            VALUES($$1::uuid,$$2,$$3,now()) RETURNING id
+        ), proj AS (
+            INSERT INTO dashhog.posthog_project(id,organization_id,name,created_at)
+            SELECT coalesce((SELECT max(id) FROM dashhog.posthog_project),0)+1, org.id, $$4, now() FROM org
+            RETURNING id, organization_id
+        ), tm AS (
+            INSERT INTO dashhog.posthog_team(uuid,project_id,organization_id,api_token,name,created_at)
+            SELECT $$5::uuid, proj.id, proj.organization_id, $$6, $$4, now() FROM proj
+            RETURNING id, organization_id
+        ), usr AS (
+            INSERT INTO dashhog.posthog_user(uuid,email,first_name,last_name,password,distinct_id,current_organization_id,current_team_id)
+            SELECT $$7::uuid, $$8, $$9, $$10, $$11, $$7, tm.organization_id, tm.id FROM tm
+            RETURNING id,uuid,email,first_name,last_name,is_email_verified,distinct_id
+        ), mem AS (
+            INSERT INTO dashhog.posthog_organizationmembership(organization_id,user_id,level)
+            SELECT tm.organization_id, usr.id, 15 FROM usr, tm RETURNING user_id
+        )
+        SELECT jsonb_build_object('id',usr.id,'uuid',usr.uuid,'email',usr.email,'first_name',usr.first_name,
+            'last_name',usr.last_name,'is_email_verified',usr.is_email_verified,'distinct_id',usr.distinct_id,
+            'type','human','hedgehog_config',null,'role_at_organization',null)::text
+        FROM usr, mem
+    """, [org_uuid, name.clone(), slug, name.clone(), team_uuid, token, user_uuid, form.email.clone(), form.first_name.clone(), form.last_name.clone(), hash])?
+}
+
+priv fn signup_body_user(raw: str, redirect: str) -> str {
+    let user = std.json.Value.parse(raw) ?? return "{\"redirect_url\":\"/\"}"
+    let uid = trend_field(user, "id").as_u64() ?? 0
+    "{\"id\":$uid,\"uuid\":\"${field(user, "uuid")}\",\"distinct_id\":\"${field(user, "distinct_id")}\",\"type\":\"human\",\"first_name\":\"${field(user, "first_name")}\",\"last_name\":\"${field(user, "last_name")}\",\"email\":\"${field(user, "email")}\",\"is_email_verified\":false,\"hedgehog_config\":null,\"role_at_organization\":null,\"redirect_url\":\"$redirect\",\"inbox_provider\":null}"
+}
+
+priv fn auth_signup_precheck(fd: std.os.Fd, server: Server, req: Request) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let body = std.json.Value.parse(req.body) ?? return reply(fd, 400, "{}")?
+    let email = field(body, "email")
+    if email.is_empty() || !email.contains("@") { return reply(fd, 400, "{}")? }
+    let exists = pg_query(server.pg, "SELECT EXISTS(SELECT 1 FROM dashhog.posthog_user WHERE lower(email)=lower($$1))", [email])?
+    if exists == "t" {
+        return reply(fd, 409, "{\"email_exists\":true,\"code\":\"account_exists\",\"detail\":\"There is already an account with this email address.\",\"pending_invite\":null}")?
+    }
+    reply(fd, 200, "{\"email_exists\":false,\"pending_invite\":null}")?
+}
+
+priv fn auth_signup(fd: std.os.Fd, server: Server, req: Request) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let body = std.json.Value.parse(req.body) ?? return reply(fd, 400, "{}")?
+    let email = field(body, "email").trim()
+    let password = field(body, "password")
+    if !email.contains("@") {
+        return reply(fd, 400, "{\"detail\":\"Enter a valid email address.\",\"code\":\"invalid\",\"attr\":\"email\"}")?
+    }
+    if password.len() < 8 {
+        return reply(fd, 400, "{\"detail\":\"This password is too short. It must contain at least 8 characters.\",\"code\":\"password_too_short\",\"attr\":\"password\"}")?
+    }
+    let first_name = field(body, "first_name")
+    let first_name = if first_name.is_empty() { email.split("@")[0].clone() } else { first_name }
+    let next_url = field(body, "next_url")
+    let redirect = if next_url.starts_with("/") && !next_url.starts_with("//") { next_url } else { "/" }
+    let raw = pg_signup_user(server.pg, SignupForm { email: email.clone(), first_name: first_name.clone(), last_name: field(body, "last_name"), password: password.clone(), org_name: field(body, "organization_name") })?
+    if raw.is_empty() {
+        return reply(fd, 400, "{\"detail\":\"There is already an account with this email address.\",\"code\":\"unique\",\"attr\":\"email\"}")?
+    }
+    let user = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+    let key = pg_create_session(server.pg, "${trend_field(user, "id").as_u64() ?? fail std.Malformed { at: 0 }}")?
+    let csrf = session_key()?
+    reply_cookies(fd, 201, signup_body_user(raw, redirect), CookiePair { session: session_cookie(key), csrf: csrf_cookie(csrf) })?
+}
+
+priv fn pg_invite(pg: Postgres, invite_id: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    pg_query(pg, """
+        SELECT jsonb_build_object('id',i.id,'organization_id',i.organization_id,'target_email',i.target_email,
+            'first_name',i.first_name,'level',i.level,'expired',(i.created_at < now() - interval '3 days'),
+            'organization_name',o.name)::text
+        FROM dashhog.posthog_organization_invite i
+        JOIN dashhog.posthog_organization o ON o.id=i.organization_id
+        WHERE i.id=$$1::uuid
+    """, [invite_id.clone()])?
+}
+
+priv fn auth_invite_prevalidate(fd: std.os.Fd, server: Server, req: Request, invite_id: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let raw = pg_invite(server.pg, invite_id)?
+    if raw.is_empty() {
+        return reply(fd, 400, "{\"detail\":\"This invite link is invalid.\",\"code\":\"invalid_recipient\"}")?
+    }
+    let invite = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+    if (invite.get("expired") ?? .Null).as_bool() == .Some(true) {
+        return reply(fd, 400, "{\"detail\":\"This invite has expired.\",\"code\":\"expired\"}")?
+    }
+    let exists = pg_query(server.pg, """
+        SELECT EXISTS(SELECT 1 FROM dashhog.posthog_user u
+        JOIN dashhog.posthog_organizationmembership m ON m.user_id=u.id AND m.organization_id=$$2::uuid
+        WHERE lower(u.email)=lower($$1))
+    """, [field(invite, "target_email"), field(invite, "organization_id")])?
+    if exists == "t" {
+        return reply(fd, 400, "{\"detail\":\"/login?next=/signup/$invite_id\",\"code\":\"user_already_member\"}")?
+    }
+    reply(fd, 200, "{\"id\":\"${field(invite, "id")}\",\"target_email\":\"${field(invite, "target_email")}\",\"first_name\":\"${field(invite, "first_name")}\",\"organization_name\":\"${field(invite, "organization_name")}\"}")?
+}
+
+priv fn auth_invite_accept(fd: std.os.Fd, server: Server, req: Request, invite_id: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let raw = pg_invite(server.pg, invite_id)?
+    if raw.is_empty() {
+        return reply(fd, 400, "{\"detail\":\"This invite link is invalid.\",\"code\":\"invalid_recipient\"}")?
+    }
+    let invite = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+    if (invite.get("expired") ?? .Null).as_bool() == .Some(true) {
+        return reply(fd, 400, "{\"detail\":\"This invite has expired.\",\"code\":\"expired\"}")?
+    }
+    let body = std.json.Value.parse(req.body) ?? .Null
+    let next_url = field(body, "next_url")
+    let redirect = if next_url.starts_with("/") && !next_url.starts_with("//") { next_url } else { "/" }
+    let presented = cookie_value(req.headers.get("cookie") ?? "", "sessionid")
+    let session_user = pg_session_user(server.pg, presented)?
+    let org = field(invite, "organization_id")
+    if !session_user.is_empty() {
+        let _ = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_organizationmembership(organization_id,user_id,level)
+            VALUES($$1::uuid,$$2::bigint,$$3::smallint)
+            ON CONFLICT (organization_id,user_id) DO UPDATE SET level=EXCLUDED.level
+        """, [org.clone(), session_user.clone(), numeric_field(invite, "level", "1")])?
+        let _ = pg_query(server.pg, "DELETE FROM dashhog.posthog_organization_invite WHERE id=$$1::uuid", [invite_id.clone()])?
+        let me = pg_query(server.pg, "SELECT jsonb_build_object('id',id,'uuid',uuid,'email',email,'first_name',first_name,'last_name',last_name,'is_email_verified',is_email_verified,'distinct_id',distinct_id)::text FROM dashhog.posthog_user WHERE id=$$1::bigint", [session_user.clone()])?
+        return reply(fd, 201, signup_body_user(me, redirect))?
+    }
+    let password = field(body, "password")
+    let first_name = field(body, "first_name")
+    let first_name = if first_name.is_empty() { field(invite, "first_name") } else { first_name }
+    if password.len() < 8 || first_name.is_empty() {
+        return reply(fd, 400, "{\"detail\":\"This password is too short. It must contain at least 8 characters.\",\"code\":\"password_too_short\",\"attr\":\"password\"}")?
+    }
+    let user_uuid = new_uuid()?
+    let hash = django_password_hash(password)?
+    let created = pg_query(server.pg, """
+        WITH usr AS (
+            INSERT INTO dashhog.posthog_user(uuid,email,first_name,last_name,password,distinct_id,current_organization_id,current_team_id)
+            SELECT $$1::uuid, $$2::varchar, $$3, '', $$4, $$1,
+                $$5::uuid, (SELECT id FROM dashhog.posthog_team WHERE organization_id=$$5::uuid ORDER BY id LIMIT 1)
+            WHERE NOT EXISTS (SELECT 1 FROM dashhog.posthog_user WHERE lower(email)=lower($$2::varchar))
+            RETURNING id,uuid,email,first_name,last_name,is_email_verified,distinct_id
+        ), mem AS (
+            INSERT INTO dashhog.posthog_organizationmembership(organization_id,user_id,level)
+            SELECT $$5::uuid, usr.id, $$6::smallint FROM usr RETURNING user_id
+        )
+        SELECT jsonb_build_object('id',usr.id,'uuid',usr.uuid,'email',usr.email,'first_name',usr.first_name,
+            'last_name',usr.last_name,'is_email_verified',usr.is_email_verified,'distinct_id',usr.distinct_id)::text
+        FROM usr, mem
+    """, [user_uuid, field(invite, "target_email"), first_name.clone(), hash, org.clone(), numeric_field(invite, "level", "1")])?
+    if created.is_empty() {
+        return reply(fd, 400, "{\"detail\":\"/login?next=/signup/$invite_id\",\"code\":\"account_exists\"}")?
+    }
+    let _ = pg_query(server.pg, """
+        DELETE FROM dashhog.posthog_organization_invite
+        WHERE organization_id=$$1::uuid AND lower(target_email)=lower($$2)
+    """, [org.clone(), field(invite, "target_email")])?
+    let user = std.json.Value.parse(created) ?? fail std.Malformed { at: 0 }
+    let key = pg_create_session(server.pg, "${trend_field(user, "id").as_u64() ?? fail std.Malformed { at: 0 }}")?
+    let csrf = session_key()?
+    reply_cookies(fd, 201, signup_body_user(created, redirect), CookiePair { session: session_cookie(key), csrf: csrf_cookie(csrf) })?
+}
+
+priv fn caller_level(pg: Postgres, user_id: str, org: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    pg_query(pg, """
+        SELECT coalesce((SELECT level::text FROM dashhog.posthog_organizationmembership
+        WHERE user_id=$$1::bigint AND organization_id=$$2::uuid),'0')
+    """, [user_id.clone(), org.clone()])?
+}
+
+priv fn resolve_org(pg: Postgres, user_id: str, org: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    if org != "@current" { return org.clone() }
+    pg_query(pg, "SELECT coalesce(current_organization_id::text,'') FROM dashhog.posthog_user WHERE id=$$1::bigint", [user_id.clone()])?
+}
+
+priv fn auth_members(fd: std.os.Fd, server: Server, req: Request, org_arg: str, tail: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let org = resolve_org(server.pg, server.user_id, org_arg)?
+    if org.is_empty() { return reply(fd, 404, "{}")? }
+    let level = caller_level(server.pg, server.user_id, org)?
+    if level == "0" { return reply(fd, 404, "{}")? }
+    let admin = level == "8" || level == "15"
+    if tail.is_empty() && req.method == "GET" {
+        let data = pg_query(server.pg, """
+            SELECT jsonb_build_object('count',count(*),'next',null,'previous',null,'results',coalesce(jsonb_agg(doc ORDER BY doc->'user'->>'email'),'[]'::jsonb))::text
+            FROM (SELECT jsonb_build_object(
+                'id',m.id,'level',m.level,'joined_at',m.joined_at,
+                'user',jsonb_build_object('id',u.id,'uuid',u.uuid,'email',u.email,'first_name',u.first_name,
+                    'last_name',u.last_name,'is_email_verified',u.is_email_verified,'distinct_id',u.distinct_id,'type','human')
+            ) AS doc
+            FROM dashhog.posthog_organizationmembership m
+            JOIN dashhog.posthog_user u ON u.id=m.user_id
+            WHERE m.organization_id=$$1::uuid) members
+        """, [org.clone()])?
+        if data.is_empty() { return reply(fd, 200, "{\"count\":0,\"next\":null,\"previous\":null,\"results\":[]}")? }
+        return reply(fd, 200, data)?
+    }
+    if !admin && !(req.method == "DELETE" && tail == "@me") { return reply(fd, 403, "{}")? }
+    if !tail.is_empty() && req.method == "PATCH" {
+        let body = std.json.Value.parse(req.body) ?? return reply(fd, 400, "{}")?
+        let target = tail.clone()
+        let data = pg_query(server.pg, """
+            UPDATE dashhog.posthog_organizationmembership m SET level=$$3::smallint
+            FROM dashhog.posthog_user u
+            WHERE m.user_id=u.id AND u.uuid=$$1::uuid AND m.organization_id=$$2::uuid
+            RETURNING m.level::text
+        """, [target, org.clone(), valid_org_level(numeric_field(body, "level", "1"))])?
+        if data.is_empty() { return reply(fd, 404, "{}")? }
+        return reply(fd, 200, "{\"level\":$data}")?
+    }
+    if !tail.is_empty() && req.method == "DELETE" {
+        let target = tail.clone()
+        let data = pg_query(server.pg, """
+            DELETE FROM dashhog.posthog_organizationmembership m
+            USING dashhog.posthog_user u
+            WHERE m.user_id=u.id AND u.uuid=$$1::uuid AND m.organization_id=$$2::uuid
+            RETURNING m.id::text
+        """, [target, org.clone()])?
+        if data.is_empty() { return reply(fd, 404, "{}")? }
+        return reply(fd, 204, "")?
+    }
+    reply(fd, 404, "{}")?
+}
+
+priv fn auth_invites(fd: std.os.Fd, server: Server, req: Request, org_arg: str, tail: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let org = resolve_org(server.pg, server.user_id, org_arg)?
+    if org.is_empty() { return reply(fd, 404, "{}")? }
+    let level = caller_level(server.pg, server.user_id, org)?
+    if !(level == "8" || level == "15") { return reply(fd, 403, "{}")? }
+    if tail.is_empty() && req.method == "GET" {
+        let data = pg_query(server.pg, """
+            SELECT coalesce((SELECT jsonb_agg(jsonb_build_object('id',i.id,'target_email',i.target_email,'first_name',i.first_name,'level',i.level,'is_expired',(i.created_at < now() - interval '3 days'),'emailing_attempt_made',false,'email_suppressed',false,'message',i.message,'private_project_access',i.private_project_access,'created_by',i.created_by_id,'created_at',i.created_at,'updated_at',i.updated_at) ORDER BY i.created_at)::text,'[]')
+            FROM dashhog.posthog_organization_invite i WHERE i.organization_id=$$1::uuid
+        """, [org.clone()])?
+        return reply(fd, 200, "{\"results\":$data}")?
+    }
+    if tail == "bulk" && req.method == "POST" {
+        let body = std.json.Value.parse(req.body) ?? return reply(fd, 400, "{}")?
+        if !body.is_array() || body.len() > 20 { return reply(fd, 400, "{}")? }
+        let created = "[]"
+        for i in 0..body.len() {
+            let item = body.at(i) ?? .Null
+            let made = pg_invite_create(server.pg, org, server.user_id, item)?
+            if made.is_empty() { return reply(fd, 400, "{\"detail\":\"An invited user is already a member.\",\"code\":\"existing_member\"}")? }
+            let sep = if i == 0 { "" } else { "," }
+            created = "${created[0..created.len() - 1]}$sep$made]"
+        }
+        return reply(fd, 201, created)?
+    }
+    if tail.is_empty() && req.method == "POST" {
+        let body = std.json.Value.parse(req.body) ?? return reply(fd, 400, "{}")?
+        let made = pg_invite_create(server.pg, org, server.user_id, body)?
+        if made.is_empty() { return reply(fd, 400, "{\"detail\":\"An invited user is already a member.\",\"code\":\"existing_member\"}")? }
+        return reply(fd, 201, made)?
+    }
+    if !tail.is_empty() && req.method == "DELETE" {
+        let _ = pg_query(server.pg, "DELETE FROM dashhog.posthog_organization_invite WHERE id=$$1::uuid AND organization_id=$$2::uuid", [tail.clone(), org])?
+        return reply(fd, 204, "")?
+    }
+    reply(fd, 404, "{}")?
+}
+
+priv fn numeric_field(value: std.json.Value, key: str, fallback: str) -> str {
+    let n = trend_field(value, key).as_u64() ?? return fallback.clone()
+    "$n"
+}
+
+priv fn pg_invite_create(pg: Postgres, org: str, actor: str, item: std.json.Value) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    let email = field(item, "target_email")
+    if !email.contains("@") { return "" }
+    let caller = caller_level(pg, actor, org)?
+    let wanted = valid_org_level(numeric_field(item, "level", "1"))
+    if (caller == "8" && wanted == "15") || email.is_empty() { return "" }
+    let is_member = pg_query(pg, """
+        SELECT EXISTS(SELECT 1 FROM dashhog.posthog_user u
+        JOIN dashhog.posthog_organizationmembership m ON m.user_id=u.id AND m.organization_id=$$1::uuid
+        WHERE lower(u.email)=lower($$2))
+    """, [org.clone(), email.clone()])?
+    if is_member == "t" { return "" }
+    let invite_id = new_uuid()?
+    pg_query(pg, """
+        INSERT INTO dashhog.posthog_organization_invite(id,organization_id,target_email,first_name,level,message,created_by_id)
+        VALUES($$1::uuid,$$2::uuid,$$3,$$4,$$5::smallint,$$6,$$7::bigint)
+        RETURNING jsonb_build_object('id',id,'target_email',target_email,'first_name',first_name,'level',level,
+            'expired',false,'message',message,'created_by',created_by_id,'created_at',created_at,'updated_at',updated_at)::text
+    """, [invite_id, org.clone(), email, field(item, "first_name"), wanted, field(item, "message"), actor.clone()])?
 }
 
 test "Django PBKDF2 password format verifies and rejects" {

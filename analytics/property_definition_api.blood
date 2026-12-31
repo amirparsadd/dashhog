@@ -1,0 +1,159 @@
+namespace dashhog
+
+// Use the very same include parser for authorization and fetching captured
+// values. PostHog accepts repeated parameters and comma-separated lists.
+priv fn property_definition_includes(query: str, field_name: str) -> bool {
+    for pair in query.split("&") {
+        if pair.starts_with("include=") {
+            for item in pg_filter(pair,"include").split(",") {
+                if item.trim()==field_name { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn property_definition_permitted(scopes: std.json.Value, req: Request) -> bool {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts.len()>6 || parts[4]!="property_definitions" { return false }
+    if parts.len()==5 {
+        return req.method=="GET" && key_grants(scopes,"property_definition:read") &&
+            (!property_definition_includes(req.query,"example_values") || key_grants(scopes,"query:read"))
+    }
+    // The pinned view inherits TaggedItemViewSetMixin without the PAT opt-in.
+    if parts[5]=="bulk_update_tags" { return false }
+    if parts[5]=="usage_metrics" { return req.method=="POST" && key_grants(scopes,"property_definition:read") }
+    if parts[5]=="seen_together" || req.method=="GET" {
+        return req.method=="GET" && key_grants(scopes,"property_definition:read")
+    }
+    (req.method=="PUT" || req.method=="PATCH" || req.method=="DELETE") && key_grants(scopes,"property_definition:write")
+}
+
+priv fn property_definition_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") ||
+        parts[3]!="1" || parts[4]!="property_definitions" { return .None }
+    let missing = PgResponse { status: 404, body: r#"{"detail":"Property definition not found."}"# }
+    if parts.len()>6 || (parts.len()==6 && parts[5].is_empty()) { return .Some(missing) }
+    let pk = if parts.len()==6 { parts[5].clone() } else { "" }
+    let method = req.method
+    let query = req.query
+    let team = server.team_id
+    let usage = property_definition_includes(query,"query_usage")
+    let scope = " FROM dashhog.posthog_team WHERE uuid=$$1 AND id=$$2"
+    let args: Vec<str> = [server.instance.team.clone(),"$team"]
+    let today = "(now() AT TIME ZONE timezone)::date"
+    let statement = ""
+    if pk.is_empty() {
+        if method!="GET" { return pg_response(405,"{}") }
+        let family = parts[2]
+        let url = "/api/$family/$team/property_definitions/?"
+        let filters = std.json.object()
+        for pair in query.split("&") {
+            if pair.is_empty() { continue }
+            let key = pair.split("=")[0].clone()
+            if key!="limit" && key!="offset" { url.push("$pair&") }
+            let value = pg_filter(pair,key)
+            if value.contains("\u{0}") { return pg_response(400,"{}") }
+            filters.push(key,.Str { value })
+        }
+        args.push(filters.finish().encode())
+        args.push(url)
+        args.push("$usage")
+        statement = "SELECT dashhog.property_list(project_id,id,$today,$$3,$$4,$$5)$scope"
+    } else if pk=="seen_together" {
+        if method!="GET" { return pg_response(405,"{}") }
+        let prop = pg_filter(query,"property_name")
+        let events: Vec<str> = []
+        for pair in query.split("&") {
+            if pair.starts_with("event_names=") {
+                let name = pg_filter(pair,"event_names")
+                if name.trim().is_empty() || name.contains("\u{0}") { return pg_response(400,"{}") }
+                events.push(name)
+            }
+        }
+        if events.is_empty() || prop.trim().is_empty() || prop.contains("\u{0}") { return pg_response(400,"{}") }
+        args.push(std.json.encode(events))
+        args.push(prop)
+        return pg_response(200,pg_query(server.pg,"SELECT dashhog.property_seen(project_id,$$3,$$4)$scope",args)?)
+    } else {
+        let data = if method=="GET" || method=="DELETE" || req.body.is_empty() { "{}" } else { req.body.clone() }
+        let body = std.json.Value.parse(data) ?? return pg_response(400,"{}")
+        if data.contains("\\u0000") || !body.is_object() { return pg_response(400,"{}") }
+        if pk=="bulk_update_tags" {
+            if !server.key_hash.is_empty() { return pg_response(403,"{}") }
+            if method!="POST" { return pg_response(405,"{}") }
+            args.push(data)
+            statement = "SELECT dashhog.property_bulk_tags(project_id,$$3)$scope"
+        } else if pk=="usage_metrics" {
+            if method!="POST" { return pg_response(405,"{}") }
+            args.push(trend_field(body,"properties").encode())
+            statement = "SELECT dashhog.property_metrics(id,$today,$$3)$scope"
+        } else {
+            if method!="GET" && method!="PATCH" && method!="PUT" && method!="DELETE" { return pg_response(405,"{}") }
+            let id = std.Uuid.parse(pk) ?? return .Some(missing)
+            args.push(id.text())
+            args.push(method.clone())
+            args.push(data)
+            args.push("$usage")
+            statement = "SELECT dashhog.property_detail(project_id,id,$today,$$3,$$4,$$5,$$6)$scope"
+        }
+    }
+    let answer = pg_query(server.pg,statement,args)?
+    let result = std.json.Value.parse(answer) ?? fail std.Malformed { at: 0 }
+    if result.get_view("detail") is .Some(_) { return pg_response(trend_field(result,"status").as_u64() ?? 400,answer) }
+    if method=="DELETE" { return pg_response(204,"") }
+    if pk.is_empty() && property_definition_includes(query,"example_values") {
+        return pg_response(200,property_definition_examples(server,result) ?? answer.clone())
+    }
+    pg_response(200,answer)
+}
+
+// posthog/taxonomy/property_examples.py. Bound candidates per key, obtain all
+// keys in one scoped ClickHouse read and leave examples null on a read outage.
+priv fn property_definition_examples(server: Server, page: std.json.Value) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let rows = trend_field(page,"results")
+    let keys: Vec<str> = []
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? continue
+        if field(row,"type")=="event" { keys.push(sql_text(field(row,"name"))) }
+    }
+    if keys.is_empty() { return page.encode() }
+    let team = sql_team(server)?
+    let raw = sql(server.db,"""
+        SELECT pair.1 AS name,arraySlice(arrayDistinct(groupArraySorted(30)(
+            if(startsWith(pair.2,'"'),JSONExtractString(pair.2),pair.2))),1,3) AS examples
+        FROM events ARRAY JOIN JSONExtractKeysAndValuesRaw(payload,'properties') AS pair
+        WHERE team_id='$team' AND pair.1 IN (${std.text.join(keys,",")})
+            AND parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC')>=now()-INTERVAL 7 DAY
+        GROUP BY name SETTINGS max_execution_time=5 FORMAT JSONEachRow
+    """) ?? fail std.Malformed { at: 0 }
+    let found = std.json.object()
+    for line in raw.lines() {
+        if line.is_empty() { continue }
+        let item = std.json.Value.parse(line) ?? fail std.Malformed { at: 0 }
+        found.push(field(item,"name"),trend_field(item,"examples"))
+    }
+    let mapping = found.finish()
+    let results: Vec<std.json.Value> = []
+    let empty = std.json.Value.parse("[]") ?? fail std.Malformed { at: 0 }
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? continue
+        if field(row,"type")=="event" {
+            let patch = std.json.object()
+            patch.push("example_values",mapping.get(field(row,"name")) ?? empty)
+            row = capture_overlay(row,patch.finish(),[])
+        }
+        results.push(row)
+    }
+    let patch = std.json.object()
+    patch.push("results",std.json.Value.parse(std.json.encode(results)) ?? fail std.Malformed { at: 0 })
+    capture_overlay(page,patch.finish(),[]).encode()
+}
+
+test "property examples require query read even on repeated includes" {
+    assert property_definition_includes("include=query_usage&include=unknown%2C+example_values","example_values")
+    assert !property_definition_includes("include=example_values_excluded","example_values")
+}

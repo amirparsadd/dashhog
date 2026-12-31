@@ -1,0 +1,204 @@
+namespace dashhog
+
+// posthog/api/{schema_property_group,event_schema}.py. Both serializers
+// resolve related IDs in the selected team, even when the SDK spans a project.
+priv fn event_definition_schema_sql() -> str {
+    """
+    CREATE INDEX IF NOT EXISTS schema_link_created ON dashhog.posthog_eventschema(created_at DESC,id);
+    CREATE OR REPLACE VIEW dashhog.schema_groups AS
+    SELECT g.id,g.team_id,g.name,g.created_at,
+        (to_jsonb(g)-ARRAY['team_id','project_id','created_by_id']) ||
+        jsonb_build_object('properties',coalesce((
+            SELECT jsonb_agg(to_jsonb(p)-'property_group_id' ORDER BY p.name)
+            FROM dashhog.posthog_schemapropertygroupproperty p WHERE p.property_group_id=g.id
+        ),'[]'),'events',coalesce((
+            SELECT jsonb_agg(jsonb_build_object('id',e.id,'name',e.name) ORDER BY lower(e.name),e.id)
+            FROM dashhog.posthog_eventschema s JOIN dashhog.posthog_eventdefinition e ON e.id=s.event_definition_id
+            WHERE s.property_group_id=g.id AND e.team_id=g.team_id
+        ),'[]'),'created_by',CASE WHEN u.id IS NOT NULL THEN jsonb_build_object(
+            'id',u.id,'uuid',u.uuid,'distinct_id',u.distinct_id,'first_name',u.first_name,'last_name',u.last_name,
+            'email',u.email,'is_email_verified',u.is_email_verified,'hedgehog_config',null,
+            'type','human','role_at_organization',null) END) AS doc
+    FROM dashhog.posthog_schemapropertygroup g LEFT JOIN dashhog.posthog_user u ON u.id=g.created_by_id;
+
+    CREATE OR REPLACE VIEW dashhog.schema_links AS
+    SELECT s.id,g.team_id,s.event_definition_id,s.created_at,
+        jsonb_build_object('id',s.id,'event_definition',e.id,'property_group',g.doc,
+            'created_at',s.created_at,'updated_at',s.updated_at) AS doc
+    FROM dashhog.posthog_eventschema s JOIN dashhog.schema_groups g ON g.id=s.property_group_id
+    JOIN dashhog.posthog_eventdefinition e ON e.id=s.event_definition_id AND e.team_id=g.team_id;
+
+    CREATE OR REPLACE FUNCTION dashhog.schema_group_save(t bigint,project bigint,actor bigint,pk uuid,verb text,body jsonb)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog AS $$save$$
+    DECLARE
+        g posthog_schemapropertygroup;
+        prop jsonb;
+        label text;
+        result jsonb;
+    BEGIN
+        IF pk IS NOT NULL THEN
+            SELECT * INTO g FROM posthog_schemapropertygroup WHERE team_id=t AND id=pk FOR UPDATE;
+            IF NOT FOUND THEN RETURN '{"detail":"Not found."}'; END IF;
+            IF verb='DELETE' THEN
+                DELETE FROM posthog_schemapropertygroup WHERE id=pk AND team_id=t;
+                RETURN '{}';
+            END IF;
+        END IF;
+        IF body ? 'name' OR verb<>'PATCH' THEN
+            label:=trim(body->>'name');
+            IF jsonb_typeof(body->'name') IS DISTINCT FROM 'string' OR length(label) NOT BETWEEN 1 AND 400
+                THEN RETURN event_invalid('name'); END IF;
+            g.name:=label;
+        END IF;
+        IF body ? 'description' THEN
+            IF jsonb_typeof(body->'description')<>'string' THEN RETURN event_invalid('description'); END IF;
+            g.description:=trim(body->>'description');
+        END IF;
+        IF body ? 'properties' AND jsonb_typeof(body->'properties')<>'array' THEN RETURN event_invalid('properties'); END IF;
+        FOR prop IN SELECT value FROM jsonb_array_elements(body->'properties') LOOP
+            label:=regexp_replace(prop->>'name','^[[:space:]]+|[[:space:]]+$$','','g');
+            IF jsonb_typeof(prop->'name') IS DISTINCT FROM 'string' OR label=''
+                THEN RETURN event_invalid('properties','Property name is required'); END IF;
+            IF length(label)>200 THEN RETURN event_invalid('properties','Property name must be 200 characters or less'); END IF;
+            IF coalesce(prop->>'property_type','') NOT IN ('String','Numeric','Boolean','DateTime','Array','Object')
+                OR (prop ? 'description' AND jsonb_typeof(prop->'description')<>'string')
+                OR (prop ? 'is_required' AND jsonb_typeof(prop->'is_required')<>'boolean')
+                OR (prop ? 'is_optional_in_types' AND jsonb_typeof(prop->'is_optional_in_types')<>'boolean')
+                THEN RETURN event_invalid('properties'); END IF;
+        END LOOP;
+        IF pk IS NULL THEN
+            INSERT INTO posthog_schemapropertygroup(team_id,project_id,name,description,created_by_id)
+            VALUES(t,project,g.name,coalesce(g.description,''),actor) RETURNING id INTO pk;
+        ELSE
+            UPDATE posthog_schemapropertygroup SET name=g.name,description=g.description,updated_at=now()
+            WHERE team_id=t AND id=pk;
+        END IF;
+        IF body ? 'properties' THEN
+            -- Nested IDs are read-only. Replacements and deletion roll back together.
+            DELETE FROM posthog_schemapropertygroupproperty WHERE property_group_id=pk;
+            INSERT INTO posthog_schemapropertygroupproperty(property_group_id,name,property_type,description,is_required,is_optional_in_types)
+            SELECT pk,regexp_replace(x->>'name','^[[:space:]]+|[[:space:]]+$$','','g'),x->>'property_type',
+                coalesce(trim(x->>'description'),''),coalesce((x->>'is_required')::boolean,false),
+                coalesce((x->>'is_optional_in_types')::boolean,false)
+            FROM jsonb_array_elements(body->'properties') x;
+        END IF;
+        SELECT doc INTO result FROM schema_groups WHERE team_id=t AND id=pk;
+        RETURN result;
+    EXCEPTION WHEN unique_violation THEN
+        IF EXISTS(SELECT FROM posthog_schemapropertygroup WHERE team_id=t AND name=g.name AND id IS DISTINCT FROM pk)
+            THEN RETURN event_invalid('name','A property group with this name already exists for this team'); END IF;
+        RETURN event_invalid('properties','A property with this name already exists in this group');
+    END $$save$$;
+    ${event_definition_links_sql()}
+    """
+}
+
+priv fn event_definition_links_sql() -> str {
+    """
+    CREATE OR REPLACE FUNCTION dashhog.schema_link_save(t bigint,pk uuid,verb text,body jsonb)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog AS $$link$$
+    DECLARE
+        s posthog_eventschema;
+        result jsonb;
+    BEGIN
+        IF pk IS NOT NULL THEN
+            SELECT l.* INTO s FROM posthog_eventschema l
+            JOIN posthog_eventdefinition e ON e.id=l.event_definition_id AND e.team_id=t
+            JOIN posthog_schemapropertygroup g ON g.id=l.property_group_id AND g.team_id=t
+            WHERE l.id=pk FOR UPDATE OF l;
+            IF NOT FOUND THEN RETURN '{"detail":"Not found."}'; END IF;
+            IF verb='DELETE' THEN DELETE FROM posthog_eventschema WHERE id=pk; RETURN '{}'; END IF;
+        END IF;
+        IF body ? 'event_definition' OR verb<>'PATCH' THEN s.event_definition_id:=(body->>'event_definition')::uuid; END IF;
+        IF body ? 'property_group_id' OR verb<>'PATCH' THEN s.property_group_id:=(body->>'property_group_id')::uuid; END IF;
+        PERFORM FROM posthog_eventdefinition WHERE team_id=t AND id=s.event_definition_id FOR KEY SHARE;
+        IF NOT FOUND THEN RETURN event_invalid('event_definition','Event definition does not exist.'); END IF;
+        PERFORM FROM posthog_schemapropertygroup WHERE team_id=t AND id=s.property_group_id FOR KEY SHARE;
+        IF NOT FOUND THEN RETURN event_invalid('property_group_id','Property group does not exist.'); END IF;
+        IF body ? 'event_definition' AND body ? 'property_group_id' AND EXISTS(
+            SELECT FROM posthog_eventschema l WHERE l.event_definition_id=s.event_definition_id AND l.property_group_id=s.property_group_id
+        ) THEN RETURN event_invalid('non_field_errors','Event and property group must be unique.'); END IF;
+        IF pk IS NULL THEN
+            INSERT INTO posthog_eventschema(event_definition_id,property_group_id)
+            VALUES(s.event_definition_id,s.property_group_id) RETURNING id INTO pk;
+        ELSE
+            UPDATE posthog_eventschema SET event_definition_id=s.event_definition_id,property_group_id=s.property_group_id,
+                updated_at=now() WHERE id=pk;
+        END IF;
+        SELECT doc INTO result FROM schema_links WHERE team_id=t AND id=pk;
+        RETURN result;
+    EXCEPTION WHEN unique_violation THEN RETURN event_invalid('non_field_errors','Event and property group must be unique.');
+    END $$link$$;
+    CREATE OR REPLACE FUNCTION dashhog.schema_api(tenant uuid,actor bigint,groups boolean,verb text,key text,raw text,
+        filter_id text,lim text,offval text,url text)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog AS $$schema$$
+    DECLARE
+        t bigint;
+        project bigint;
+        pk uuid;
+        body jsonb;
+        event_filter uuid;
+        page_size int;
+        pos bigint;
+        total bigint;
+        result jsonb;
+    BEGIN
+        SELECT id,project_id INTO STRICT t,project FROM posthog_team WHERE uuid=tenant;
+        BEGIN
+            pk:=nullif(key,'')::uuid;
+        EXCEPTION WHEN invalid_text_representation THEN RETURN '{"detail":"Not found."}';
+        END;
+        IF verb<>'GET' THEN
+            body:=CASE WHEN verb='DELETE' THEN '{}'::jsonb ELSE raw::jsonb END;
+            IF jsonb_typeof(body)<>'object' THEN RETURN event_invalid('body'); END IF;
+            IF groups THEN RETURN schema_group_save(t,project,actor,pk,verb,body); END IF;
+            RETURN schema_link_save(t,pk,verb,body);
+        END IF;
+        IF pk IS NOT NULL THEN
+            SELECT doc INTO result FROM schema_groups WHERE team_id=t AND id=pk;
+            RETURN coalesce(result,'{"detail":"Not found."}');
+        END IF;
+        page_size:=least(coalesce(nullif(lim,'')::numeric,100),1000);
+        pos:=least(coalesce(nullif(offval,'')::numeric,0),9223372036854775807);
+        IF page_size<1 OR pos<0 THEN RETURN event_invalid('limit'); END IF;
+        IF groups THEN
+            SELECT count(*) INTO total FROM posthog_schemapropertygroup WHERE team_id=t;
+            SELECT jsonb_agg(doc) INTO result FROM
+                (SELECT doc FROM schema_groups WHERE team_id=t ORDER BY name,id LIMIT page_size OFFSET pos) page;
+        ELSE
+            event_filter:=nullif(filter_id,'')::uuid;
+            SELECT count(*) INTO total FROM schema_links WHERE team_id=t
+                AND (event_filter IS NULL OR event_definition_id=event_filter);
+            SELECT jsonb_agg(doc) INTO result FROM
+                (SELECT doc FROM schema_links WHERE team_id=t AND (event_filter IS NULL OR event_definition_id=event_filter)
+                 ORDER BY created_at DESC,id LIMIT page_size OFFSET pos) page;
+        END IF;
+        url:=url||'limit='||page_size||'&offset=';
+        RETURN jsonb_build_object('count',total,'results',coalesce(result,'[]'),
+            'next',CASE WHEN pos<total-page_size THEN url||(pos+page_size) END,
+            'previous',CASE WHEN pos>0 THEN url||greatest(0,pos-page_size) END);
+    EXCEPTION WHEN data_exception THEN RETURN event_invalid('body');
+    END $$schema$$;
+    """
+}
+
+priv fn event_definition_schema_api(server: Server, req: Request, parts: Vec<str>) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    if parts.len()>6 { return pg_response(404,"{}") }
+    let groups = parts[4]=="schema_property_groups"
+    let key = if parts.len()==6 { parts[5].clone() } else { "" }
+    let verb = req.method
+    let allowed = if key.is_empty() { verb=="GET" || verb=="POST" }
+        else { (groups && verb=="GET") || verb=="DELETE" || verb=="PATCH" || verb=="PUT" }
+    if !allowed { return pg_response(405,"{}") }
+    let url = "/api/${parts[2]}/${server.team_id}/${parts[4]}/?"
+    for pair in req.query.split("&") {
+        if !pair.is_empty() && !pair.starts_with("offset=") && !pair.starts_with("limit=") { url.push("$pair&") }
+    }
+    let answer = pg_query(server.pg,"SELECT dashhog.schema_api($$1,$$2,$$3,$$4,$$5,$$6,$$7,$$8,$$9,$$10)",
+        [server.instance.team.clone(),server.user_id.clone(),"$groups",verb.clone(),key,req.body.clone(),
+         pg_filter(req.query,"event_definition"),pg_filter(req.query,"limit"),pg_filter(req.query,"offset"),url])?
+    let row = std.json.Value.parse(answer) ?? fail std.Malformed { at: 0 }
+    if row.get_view("detail") is .Some(_) { return pg_response(if row.get_view("type") is .Some(_) { 400 } else { 404 },answer) }
+    if verb=="DELETE" { return pg_response(204,"") }
+    pg_response(if verb=="POST" { 201 } else { 200 },answer)
+}

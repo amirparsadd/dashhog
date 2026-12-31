@@ -1,0 +1,119 @@
+namespace dashhog
+
+// posthog/hogql_queries/utils/event_usage.py and posthog/taxonomy/query_usage.py.
+// Usage is team-specific even when the taxonomy is shared at the project level.
+priv fn property_definition_usage_schema() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS property_query_usage (
+        team_id bigint REFERENCES posthog_team ON DELETE CASCADE,
+        kind text, idx int, name varchar(400), day date, views bigint NOT NULL,
+        PRIMARY KEY(team_id,kind,idx,name,day)
+    );
+    CREATE UNLOGGED TABLE IF NOT EXISTS property_metrics_cache (
+        team_id bigint REFERENCES posthog_team ON DELETE CASCADE,
+        kind text, idx int, name varchar(400), expires timestamptz NOT NULL, views bigint NOT NULL,
+        PRIMARY KEY(team_id,kind,idx,name)
+    );
+    CREATE INDEX IF NOT EXISTS property_cache_expiry ON property_metrics_cache(team_id,expires);
+
+    CREATE OR REPLACE FUNCTION property_track(scope uuid, body jsonb, hog_keys jsonb) RETURNS void
+    LANGUAGE plpgsql SET search_path=dashhog AS $$track$$
+    DECLARE tid bigint; today date;
+    BEGIN
+        SELECT id,(now() AT TIME ZONE timezone)::date INTO STRICT tid,today FROM posthog_team WHERE uuid=scope;
+        WITH objects AS (
+            SELECT obj FROM jsonb_path_query(body,'strict $$.** ? (@.type() == "object")') obj
+        ), refs AS (
+            SELECT coalesce(obj->>'type','event') AS kind,obj->>'key' AS name,obj->>'group_type_index' AS idx
+                FROM objects WHERE obj ? 'key' AND (obj ? 'value' OR obj ? 'operator' OR obj ? 'type')
+            UNION ALL
+            SELECT 'event',substr(col,12),NULL FROM objects CROSS JOIN LATERAL
+                jsonb_array_elements_text(CASE WHEN jsonb_typeof(obj->'select')='array' THEN obj->'select' ELSE '[]' END) col
+                WHERE starts_with(col,'properties.')
+            UNION ALL
+            SELECT 'event',k,NULL FROM jsonb_array_elements_text(hog_keys) k
+            UNION ALL
+            SELECT 'event',obj->>'math_property',NULL FROM objects WHERE obj ? 'math_property'
+            UNION ALL
+            SELECT coalesce(obj->>'breakdown_type','event'),obj->>'breakdown',obj->>'breakdown_group_type_index'
+                FROM objects WHERE jsonb_typeof(obj->'breakdown')='string'
+        )
+        INSERT INTO property_query_usage(team_id,kind,idx,name,day,views)
+        SELECT DISTINCT tid,kind,CASE WHEN kind='group' THEN idx::int ELSE -1 END,name,today,1 FROM refs
+        WHERE length(name) BETWEEN 1 AND 400 AND (kind IN ('event','person','session') OR (kind='group' AND idx ~ '^[0-4]$$'))
+        ORDER BY 2,3,4 LIMIT 50
+        ON CONFLICT (team_id,kind,idx,name,day) DO UPDATE SET views=property_query_usage.views+1;
+    END $$track$$;
+
+    CREATE OR REPLACE FUNCTION property_usage(tid bigint, category text, group_idx int, prop text, today date, detail boolean)
+    RETURNS jsonb LANGUAGE sql STABLE SET search_path=dashhog AS $$usage$$
+        SELECT jsonb_build_object('total',sum(coalesce(u.views,0)),
+            'daily',jsonb_agg(jsonb_build_object('date',today-n,'count',coalesce(u.views,0)) ORDER BY n DESC),
+            'previous_total',CASE WHEN detail AND EXISTS(
+                SELECT FROM property_query_usage WHERE team_id=tid AND day BETWEEN today-66 AND today-60)
+                THEN (SELECT coalesce(sum(views),0) FROM property_query_usage
+                    WHERE (team_id,kind,idx,name)=(tid,category,group_idx,prop) AND day BETWEEN today-59 AND today-30) END)
+        FROM generate_series(0,29) n LEFT JOIN property_query_usage u
+            ON (u.team_id,u.kind,u.idx,u.name,u.day)=(tid,category,group_idx,prop,today-n)
+    $$usage$$;
+
+    CREATE OR REPLACE FUNCTION property_metrics(tid bigint, today date, entries jsonb) RETURNS jsonb
+    LANGUAGE plpgsql SET search_path=dashhog AS $$metrics$$
+    DECLARE bad jsonb := '{"detail":"Provide 1 to 100 valid properties.","status":400}';
+    BEGIN
+        IF jsonb_typeof(entries) IS DISTINCT FROM 'array' OR jsonb_array_length(entries) NOT BETWEEN 1 AND 100
+            THEN RETURN bad; END IF;
+        IF EXISTS (SELECT FROM jsonb_array_elements(entries) e WHERE
+            jsonb_typeof(e->'name') IS DISTINCT FROM 'string' OR length(e->>'name') NOT BETWEEN 1 AND 400
+            OR (e ? 'type' AND coalesce(e->>'type','') NOT IN ('event','person','group','session'))
+            OR CASE WHEN e->>'type'='group' THEN coalesce(e->>'group_type_index','') !~ '^[0-4]$$'
+                    ELSE e->>'group_type_index' IS NOT NULL END)
+            THEN RETURN bad; END IF;
+        -- Bound cleanup work per call. Older snapshots expire independently
+        -- of writes so a second request sees the same counts for 24 hours.
+        DELETE FROM property_metrics_cache WHERE team_id=tid AND ctid IN
+            (SELECT ctid FROM property_metrics_cache WHERE team_id=tid AND expires<=now() ORDER BY expires LIMIT 200 FOR UPDATE SKIP LOCKED);
+        WITH keys AS (
+            SELECT DISTINCT coalesce(e->>'type','event') AS category,e->>'name' AS prop,
+                coalesce((e->>'group_type_index')::int,-1) AS group_idx FROM jsonb_array_elements(entries) e
+        )
+        INSERT INTO property_metrics_cache(team_id,kind,idx,name,expires,views)
+        SELECT tid,category,group_idx,prop,now()+interval '24 hours',
+            (SELECT coalesce(sum(views),0) FROM property_query_usage
+             WHERE (team_id,kind,idx,name)=(tid,category,group_idx,prop) AND day BETWEEN today-29 AND today)
+        FROM keys WHERE NOT EXISTS (SELECT FROM property_metrics_cache
+            WHERE (team_id,kind,idx,name)=(tid,category,group_idx,prop) AND expires>now())
+        ORDER BY category,group_idx,prop
+        ON CONFLICT (team_id,kind,idx,name) DO UPDATE SET views=excluded.views,expires=excluded.expires
+            WHERE property_metrics_cache.expires<=now();
+        RETURN (WITH requested AS (
+            SELECT pos,coalesce(e->>'type','event') AS category,e->>'name' AS prop,(e->>'group_type_index')::int AS group_idx
+            FROM jsonb_array_elements(entries) WITH ORDINALITY AS data(e,pos)
+        )
+        SELECT jsonb_build_object('results',jsonb_agg(jsonb_build_object(
+            'name',prop,'type',category,'group_type_index',group_idx,
+            'query_usage_30_day',views
+        ) ORDER BY pos)) FROM requested JOIN property_metrics_cache
+            ON (team_id,kind,idx,name)=(tid,category,coalesce(group_idx,-1),prop));
+    END $$metrics$$;
+    """
+}
+
+// As with upstream analytics logging, a metrics outage must not fail the user's query.
+priv fn property_definition_track(server: Server, body: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !body.contains("properties") && !body.contains("math_property") && !body.contains("breakdown") && !body.contains("fixedProperties") { return }
+    let query = insight_source(body)
+    let keys: Vec<str> = []
+    if field(query,"kind")=="HogQLQuery" {
+        let tokens = hog_lex(field(query,"query")) ?? return
+        for i in 0..tokens.len() {
+            if i+2<tokens.len() && tokens[i]=="properties" && tokens[i+1]=="." {
+                let key = hog_name(tokens[i+2]) ?? continue
+                keys.push(key)
+            }
+        }
+    }
+    let tracked = try pg_query(server.pg,"SELECT dashhog.property_track($$1,$$2,$$3)",
+        [server.instance.team.clone(),query.encode(),std.json.encode(keys)])
+    if tracked is .Err(_) { return }
+}

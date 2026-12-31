@@ -1,0 +1,74 @@
+namespace dashhog
+
+// PropertyDefinitionSerializer and PropertyDefinitionViewSet in
+// posthog/taxonomy/property_definition_api.py.
+priv fn property_definition_detail_schema() -> str {
+    """
+    CREATE OR REPLACE FUNCTION property_record(d posthog_propertydefinition, seen boolean, usage jsonb)
+    RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$record$$
+        SELECT (to_jsonb(d)-'team_id'-'project_id') || jsonb_build_object(
+            'type',(ARRAY['event','person','group','session'])[d.type],
+            'is_seen_on_filtered_events',seen,'query_usage',usage,'example_values',null)
+    $$record$$;
+
+    CREATE OR REPLACE FUNCTION property_detail(pid bigint, tid bigint, today date, target uuid, verb text,
+        changes jsonb, with_usage boolean) RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog AS $$detail$$
+    DECLARE
+        d posthog_propertydefinition; category text; usage jsonb;
+        bad jsonb := '{"detail":"Invalid property definition.","status":400}';
+        missing jsonb := '{"detail":"Property definition not found.","status":404}';
+    BEGIN
+        IF verb='GET' THEN
+            SELECT * INTO d FROM posthog_propertydefinition WHERE coalesce(project_id,team_id)=pid AND id=target;
+            IF NOT FOUND THEN RETURN missing; END IF;
+            IF with_usage THEN
+                category := (ARRAY['event','person','group','session'])[d.type];
+                usage := property_usage(tid,category,coalesce(d.group_type_index,-1),d.name,today,true);
+            END IF;
+            RETURN property_record(d,NULL,usage);
+        END IF;
+        IF verb='DELETE' OR changes ? 'tags' THEN PERFORM property_tag_lock(pid); END IF;
+        SELECT * INTO d FROM posthog_propertydefinition WHERE coalesce(project_id,team_id)=pid AND id=target FOR UPDATE;
+        IF NOT FOUND THEN RETURN missing; END IF;
+        IF verb='DELETE' THEN
+            DELETE FROM posthog_propertydefinition WHERE id=d.id AND coalesce(project_id,team_id)=pid;
+            RETURN '{}';
+        END IF;
+        IF jsonb_typeof(changes)<>'object' OR (verb='PUT' AND NOT changes ? 'name') THEN RETURN bad; END IF;
+        IF changes ? 'name' THEN
+            IF jsonb_typeof(changes->'name')<>'string' OR length(trim(changes->>'name')) NOT BETWEEN 1 AND 400 THEN RETURN bad; END IF;
+            d.name := trim(changes->>'name');
+        END IF;
+        IF changes ? 'is_numerical' THEN
+            IF jsonb_typeof(changes->'is_numerical')='null' THEN RETURN bad; END IF;
+            d.is_numerical := (changes->>'is_numerical')::boolean;
+        END IF;
+        IF changes ? 'property_type' AND changes->>'property_type' IS DISTINCT FROM d.property_type THEN
+            d.property_type := changes->>'property_type';
+            IF d.property_type NOT IN ('String','Numeric','Boolean','DateTime','Duration') THEN RETURN bad; END IF;
+            IF NOT changes ? 'is_numerical' THEN d.is_numerical := coalesce(d.property_type='Numeric',false); END IF;
+        END IF;
+        IF changes ? 'tags' THEN
+            d.tags := property_tag_names(changes->'tags');
+            IF d.tags IS NULL THEN RETURN bad; END IF;
+            UPDATE posthog_propertydefinition SET name=d.name,property_type=d.property_type,
+                is_numerical=d.is_numerical,tags=d.tags WHERE id=d.id AND coalesce(project_id,team_id)=pid
+                RETURNING * INTO d;
+        ELSE
+            -- Avoid firing the catalog's UPDATE OF tags triggers on metadata-only writes.
+            UPDATE posthog_propertydefinition SET name=d.name,property_type=d.property_type,
+                is_numerical=d.is_numerical WHERE id=d.id AND coalesce(project_id,team_id)=pid;
+        END IF;
+        RETURN property_record(d,NULL,NULL);
+    EXCEPTION WHEN data_exception OR unique_violation THEN RETURN bad;
+    END $$detail$$;
+
+    CREATE OR REPLACE FUNCTION property_seen(pid bigint, events jsonb, prop text) RETURNS jsonb
+    LANGUAGE sql STABLE SET search_path=dashhog AS $$seen$$
+        SELECT jsonb_object_agg(names.name,ep.event IS NOT NULL)
+        FROM (SELECT DISTINCT trim(e) AS name FROM jsonb_array_elements_text(events) e) names
+        LEFT JOIN posthog_eventproperty ep ON coalesce(ep.project_id,ep.team_id)=pid
+            AND ep.property=trim(prop) AND ep.event=names.name
+    $$seen$$;
+    """
+}

@@ -1,0 +1,156 @@
+namespace dashhog
+
+// Capture and Kafka share this upsert. Collapse repeated names before ON CONFLICT
+// and lock in name order. Retries never overwrite user metadata.
+priv fn event_definition_ingest(pg: Postgres, team: str, events: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    if events.is_empty() { return }
+    let _ = pg_query(pg, """
+        WITH batch AS (
+            SELECT line::jsonb AS ev FROM regexp_split_to_table($$2,chr(10)) line WHERE line<>''
+        )
+        INSERT INTO dashhog.posthog_eventdefinition AS d(team_id,project_id,name,created_at,last_seen_at)
+        SELECT t.id,t.project_id,ev->>'event',min((ev->>'timestamp')::timestamptz),max((ev->>'timestamp')::timestamptz)
+        FROM batch CROSS JOIN dashhog.posthog_team t
+        WHERE t.uuid=$$1 AND length(ev->>'event') BETWEEN 1 AND 400
+        GROUP BY t.id,t.project_id,ev->>'event' ORDER BY ev->>'event'
+        ON CONFLICT((coalesce(project_id,team_id)),name) DO UPDATE SET
+            created_at=coalesce(d.created_at,excluded.created_at),
+            last_seen_at=greatest(d.last_seen_at,excluded.last_seen_at)
+        WHERE d.created_at IS NULL OR d.last_seen_at IS NULL OR d.last_seen_at<excluded.last_seen_at
+    """, [team.clone(),person_json(events)])?
+}
+
+priv fn event_definition_migrations() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS dashhog.posthog_eventdefinition (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        team_id bigint NOT NULL REFERENCES dashhog.posthog_team ON DELETE CASCADE,
+        project_id bigint REFERENCES dashhog.posthog_project ON DELETE CASCADE,
+        name text NOT NULL, created_at timestamptz, last_seen_at timestamptz,
+        tags text[] NOT NULL DEFAULT '{}', primary_property text
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS event_definition_proj_uniq
+        ON dashhog.posthog_eventdefinition(coalesce(project_id,team_id),name);
+    CREATE OR REPLACE FUNCTION dashhog.event_doc(d dashhog.posthog_eventdefinition)
+    RETURNS jsonb LANGUAGE sql STABLE AS $$doc$$
+        SELECT (to_jsonb(d)-'team_id'-'project_id') ||
+            jsonb_build_object('query_usage',NULL,'is_action',false,'post_to_slack',false,'enforcement_mode','allow')
+    $$doc$$;
+    CREATE OR REPLACE FUNCTION dashhog.event_invalid(attr text, msg text DEFAULT 'Invalid input.')
+    RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$invalid$$
+        SELECT jsonb_build_object('type','validation_error','code','invalid_input','attr',attr,'detail',msg)
+    $$invalid$$;
+    ${event_definition_schema_tables()}
+    ${event_definition_schema_sql()}
+    ${event_definition_usage_sql()}
+    ${event_definition_list_sql()}
+    ${event_definition_write_sql()}
+    """
+}
+
+priv fn event_definition_write_sql() -> str {
+    """
+    CREATE OR REPLACE FUNCTION dashhog.event_definitions(t bigint, tenant uuid, verb text, pk text, raw text,
+        url text, names jsonb, orders jsonb, exact_name text, kind text, term text, tag_filter text,
+        excluded text, stale text, lim text, offval text, fuzzy text, include_usage boolean, metrics boolean, only_stale text)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog AS $$api$$
+    DECLARE
+        project bigint;
+        zone text;
+        d posthog_eventdefinition;
+        body jsonb;
+        field text;
+        new_tags text[];
+        ids uuid[];
+        result jsonb;
+        missing constant jsonb := '{"detail":"Not found."}';
+    BEGIN
+        SELECT project_id,timezone INTO STRICT project,zone FROM posthog_team WHERE id=t AND uuid=tenant;
+        IF pk='primary_properties' THEN
+            SELECT jsonb_object_agg(name,primary_property) INTO result FROM posthog_eventdefinition
+            WHERE coalesce(project_id,team_id)=project AND primary_property IS NOT NULL AND
+                (names-''='[]' OR (names-'') ? name);
+            RETURN jsonb_build_object('primary_properties',coalesce(result,'{}'));
+        ELSIF pk='by_name' THEN
+            IF exact_name='' THEN RETURN jsonb_build_object('detail','Query parameter ''name'' is required'); END IF;
+            SELECT event_doc(e) INTO result FROM posthog_eventdefinition e WHERE coalesce(project_id,team_id)=project AND name=exact_name;
+            RETURN coalesce(result,jsonb_build_object('detail',format('Event definition with name ''%s'' not found',exact_name)));
+        ELSIF pk='' AND verb='GET' THEN
+            RETURN event_definition_list(project,url,names,orders,kind,term,tag_filter,excluded,stale,lim,offval,fuzzy,t,zone,include_usage,only_stale);
+        ELSIF pk NOT IN ('','bulk_update_tags') THEN
+            BEGIN
+                SELECT * INTO d FROM posthog_eventdefinition WHERE coalesce(project_id,team_id)=project AND id=pk::uuid FOR UPDATE;
+                IF NOT FOUND THEN RETURN missing; END IF;
+            EXCEPTION WHEN invalid_text_representation THEN RETURN missing;
+            END;
+            IF metrics THEN
+                RETURN jsonb_build_object('query_usage_30_day',(SELECT count(*) FROM event_query_usage
+                    WHERE team_id=t AND name=d.name AND viewed_at>=(((now() AT TIME ZONE zone)-interval '30 days') AT TIME ZONE zone)));
+            END IF;
+            IF verb='GET' THEN
+                IF include_usage THEN RETURN event_doc(d)||jsonb_build_object('query_usage',event_usage(t,d.name,zone,true)); END IF;
+                RETURN event_doc(d);
+            END IF;
+            IF verb='DELETE' THEN
+                DELETE FROM posthog_eventdefinition WHERE coalesce(project_id,team_id)=project AND id=d.id;
+                RETURN '{}';
+            END IF;
+        END IF;
+        body:=raw::jsonb;
+        IF jsonb_typeof(body)<>'object' THEN RETURN event_invalid('body'); END IF;
+        IF body ? 'tags' OR pk='bulk_update_tags' THEN
+            IF jsonb_typeof(body->'tags') IS DISTINCT FROM 'array' OR jsonb_array_length(body->'tags')>100
+                OR EXISTS(SELECT FROM jsonb_array_elements(body->'tags') x
+                    WHERE jsonb_typeof(x)<>'string' OR length(trim(x#>>'{}')) NOT BETWEEN 1 AND 255)
+                THEN RETURN event_invalid('tags'); END IF;
+            new_tags:=ARRAY(SELECT DISTINCT trim(value) FROM jsonb_array_elements_text(body->'tags') ORDER BY 1);
+            d.tags:=new_tags;
+        END IF;
+        IF pk='bulk_update_tags' THEN
+            IF coalesce(body->>'action','') NOT IN ('add','remove','set')
+                OR (new_tags='{}' AND body->>'action'<>'set') THEN RETURN event_invalid('action'); END IF;
+            IF jsonb_typeof(body->'ids') IS DISTINCT FROM 'array' OR jsonb_array_length(body->'ids') NOT BETWEEN 1 AND 500
+                THEN RETURN event_invalid('ids'); END IF;
+            ids:=ARRAY(SELECT DISTINCT value::uuid FROM jsonb_array_elements_text(body->'ids'));
+            IF array_position(ids,NULL) IS NOT NULL THEN RETURN event_invalid('ids'); END IF;
+            WITH changed AS (
+                UPDATE posthog_eventdefinition e SET tags=CASE body->>'action'
+                    WHEN 'set' THEN new_tags
+                    WHEN 'add' THEN ARRAY(SELECT DISTINCT unnest(e.tags||new_tags) ORDER BY 1)
+                    ELSE ARRAY(SELECT unnest(e.tags) EXCEPT SELECT unnest(new_tags) ORDER BY 1) END
+                WHERE coalesce(project_id,team_id)=project AND id=ANY(ids) RETURNING id,tags
+            )
+            SELECT jsonb_build_object('updated',coalesce((SELECT jsonb_agg(c) FROM changed c),'[]'),
+                'skipped',coalesce((SELECT jsonb_agg(jsonb_build_object('id',i,'reason','Not found'))
+                    FROM unnest(ids) i WHERE NOT EXISTS(SELECT FROM changed WHERE id=i)),'[]')) INTO result;
+            RETURN result;
+        END IF;
+        FOREACH field IN ARRAY ARRAY['description','verified','hidden'] LOOP
+            IF body ? field THEN RETURN event_invalid(field,'This field is not supported by this deployment.'); END IF;
+        END LOOP;
+        IF body ? 'enforcement_mode' AND body->>'enforcement_mode' IS DISTINCT FROM 'allow'
+            THEN RETURN event_invalid('enforcement_mode'); END IF;
+        IF body ? 'name' OR verb<>'PATCH' THEN
+            d.name:=trim(body->>'name');
+            IF jsonb_typeof(body->'name') IS DISTINCT FROM 'string' OR length(d.name) NOT BETWEEN 1 AND 400
+                THEN RETURN event_invalid('name'); END IF;
+        END IF;
+        IF body ? 'primary_property' THEN
+            d.primary_property:=trim(body->>'primary_property');
+            IF jsonb_typeof(body->'primary_property') NOT IN ('string','null') OR length(d.primary_property) NOT BETWEEN 1 AND 400
+                THEN RETURN event_invalid('primary_property'); END IF;
+        END IF;
+        IF verb='POST' THEN
+            INSERT INTO posthog_eventdefinition(team_id,project_id,name,tags,primary_property)
+            VALUES(t,project,d.name,coalesce(d.tags,'{}'),d.primary_property) RETURNING * INTO d;
+        ELSE
+            UPDATE posthog_eventdefinition SET name=d.name,tags=d.tags,primary_property=d.primary_property
+            WHERE coalesce(project_id,team_id)=project AND id=d.id RETURNING * INTO d;
+        END IF;
+        RETURN event_doc(d);
+    EXCEPTION WHEN unique_violation THEN RETURN event_invalid('name',format('Event definition with name ''%s'' already exists',d.name));
+        WHEN data_exception THEN RETURN event_invalid('body');
+    END
+    $$api$$;
+    """
+}
