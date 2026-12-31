@@ -46,8 +46,9 @@ priv fn run_insight(server: Server, body: str) -> str needs { std.sys.Clock, std
         return event_page(plan, sql(server.db, plan.statement)?,server.team_id)
     }
     let .Some(plan) = daily_plan(query, today) else { return "" }
-    let counts = grouped_counts(server, plan)?
-    daily_response(plan, counts)
+    let grouped = grouped_counts(server, plan)?
+    let plan = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names: grouped.names }
+    daily_response(plan, grouped.counts)
 }
 
 @derive(std.Json)

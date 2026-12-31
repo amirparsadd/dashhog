@@ -204,7 +204,12 @@ priv fn daily_sql(plan: DailyPlan, team: str, index: u64, action_clause: str) ->
     "SELECT $index, $bucket AS bucket, uniqExact($actor) FROM events_with_people WHERE $predicate GROUP BY bucket"
 }
 
-priv fn grouped_counts(server: Server, plan: DailyPlan) -> Vec<u64> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+priv struct GroupedCounts {
+    priv counts: Vec<u64>
+    priv names: Vec<str>
+}
+
+priv fn grouped_counts(server: Server, plan: DailyPlan) -> GroupedCounts needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
     let team = sql_team(server)?
     let names: Vec<str> = []
     let clauses: Vec<str> = []
@@ -234,7 +239,7 @@ priv fn grouped_counts(server: Server, plan: DailyPlan) -> Vec<u64> needs { std.
     for index in 0..resolved.series.len() { parts.push(daily_sql(resolved, team, index, clauses[index].clone())) }
     let statement = std.text.join(parts, " UNION ALL ")
     let rows = sql(server.db, "$statement FORMAT TabSeparatedRaw")?
-    decode_counts(rows, resolved.series.len(), day_slots(resolved))?
+    GroupedCounts { counts: decode_counts(rows, resolved.series.len(), day_slots(resolved))?, names: resolved.names.clone() }
 }
 
 priv fn decode_counts(rows: str, size: u64, n: u64) -> Vec<u64> fails { std.Malformed } {
