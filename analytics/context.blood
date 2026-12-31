@@ -38,7 +38,7 @@ priv fn pg_context(server: Server, ingested: bool, pageview: bool) -> std.json.V
               to_jsonb(p) AS project,
               to_jsonb(o) || jsonb_build_object('membership_level',m.level,'available_product_features','[]'::jsonb) AS org,
               (to_jsonb(t)-'organization_id') || jsonb_build_object(
-                'organization',o.id,'effective_membership_level',m.level,'user_access_level','admin',
+                'organization',o.id,'effective_membership_level',m.level,'user_access_level',(CASE WHEN m.level>=8 THEN 'admin' ELSE 'member' END),
                 'group_types','[]'::jsonb,'has_pageview',$$3::boolean,
                 'ingested_event',t.ingested_event OR $$2::boolean,
                 'completed_snippet_onboarding',t.completed_snippet_onboarding OR $$2::boolean,

@@ -33,3 +33,4 @@ for profile in base redis kafka scaled; do
     echo "::endgroup::"
 done
 python3 verify/annotations.py build/dashhog
+python3 verify/event_definitions.py build/dashhog

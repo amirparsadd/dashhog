@@ -107,7 +107,8 @@ priv struct CookiePair {
 priv fn reply_cookies(fd: std.os.Fd, status: u64, content: str, cookies: CookiePair, mime: str = "application/json") needs { std.sys.Net } fails { std.sys.IoError } {
     let session_header = if cookies.session.is_empty() { "" } else { "Set-Cookie: ${cookies.session}\r\n" }
     let csrf_header = if cookies.csrf.is_empty() { "" } else { "Set-Cookie: ${cookies.csrf}\r\n" }
-    std.sys.Net.send(fd, "HTTP/1.1 $status OK\r\nContent-Type: $mime\r\nContent-Length: ${content.len()}\r\n${session_header}${csrf_header}Connection: close\r\nCache-Control: private, no-store\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\n\r\n")?
+    let reason = if status == 201 { "Created" } else { "OK" }
+    std.sys.Net.send(fd, "HTTP/1.1 $status $reason\r\nContent-Type: $mime\r\nContent-Length: ${content.len()}\r\n${session_header}${csrf_header}Connection: close\r\nCache-Control: private, no-store\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\n\r\n")?
     std.sys.Net.send(fd, content)?
 }
 
@@ -141,6 +142,13 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
         return reply(fd, 200, "{\"status\":\"ready\"}")?
     }
     let endpoint = if path.ends_with("/") { path[0..path.len() - 1] } else { path }
+    let endpoint_owned = endpoint.clone()
+    let org_parts = endpoint_owned.split("/")
+    if org_parts.len() >= 5 && org_parts[1] == "api" && org_parts[2] == "organizations" && !org_parts[3].is_empty() {
+        let tail = if org_parts.len() > 5 { org_parts[5].clone() } else { "" }
+        if org_parts[4] == "members" { return auth_members(fd, server, req, org_parts[3].clone(), tail)? }
+        if org_parts[4] == "invites" { return auth_invites(fd, server, req, org_parts[3].clone(), tail)? }
+    }
     let ingestion = req.method == "POST" && (endpoint == "/batch" || endpoint == "/capture" || endpoint == "/e" || endpoint == "/i/v0/e" || endpoint == "/engage" || endpoint == "/i/v1/analytics/events" || endpoint == "/i/v1/ai/events")
     if req.method == "POST" && (endpoint == "/flags" || endpoint == "/decide") {
         let request = std.json.Value.parse(req.body) ?? return reply(fd, 400, "{}")?
@@ -182,6 +190,8 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
         if experiment is .Some(res) { return reply(fd, res.status, res.body)? }
         let annotation = annotation_api(server, req) ?? return reply(fd, 503, "{}")?
         if annotation is .Some(res) { return reply(fd, res.status, res.body)? }
+        let event_definition = event_definition_api(server, req) ?? return reply(fd, 503, "{}")?
+        if event_definition is .Some(res) { return reply(fd, res.status, res.body)? }
         let survey = survey_api(server, req) ?? return reply(fd, 503, "{}")?
         if survey is .Some(res) { return reply(fd, res.status, res.body)? }
         let dashboard = dashboard_api(server, req) ?? return reply(fd, 503, "{}")?
@@ -317,6 +327,15 @@ priv fn route(fd: std.os.Fd, base: Server, req: Request) needs { std.sys.Dns, st
     }
     if req.method == "POST" && endpoint == "/api/login" { return auth_login(fd, base, req)? }
     if req.method == "POST" && endpoint == "/api/login/precheck" { return auth_precheck(fd, base, req)? }
+    if req.method == "POST" && endpoint == "/api/signup/precheck" { return auth_signup_precheck(fd, base, req)? }
+    if req.method == "POST" && endpoint == "/api/signup" { return auth_signup(fd, base, req)? }
+    let signup_endpoint = endpoint.clone()
+    let signup_parts = signup_endpoint.split("/")
+    if signup_parts.len() == 4 && signup_parts[1] == "api" && signup_parts[2] == "signup" && !signup_parts[3].is_empty() && signup_parts[3] != "precheck" {
+        if req.method == "GET" { return auth_invite_prevalidate(fd, base, req, signup_parts[3].clone())? }
+        if req.method == "POST" { return auth_invite_accept(fd, base, req, signup_parts[3].clone())? }
+    }
+    if req.method == "GET" && (endpoint == "/signup" || endpoint.starts_with("/signup/") || endpoint == "/reset" || endpoint.starts_with("/reset/") || endpoint.starts_with("/verify_email")) { return auth_login_page(fd, base, req)? }
     if endpoint == "/logout" {
         if req.method != "POST" { return reply(fd, 405, "{}")? }
         return auth_logout(fd, base, req)?
@@ -394,5 +413,19 @@ priv fn route(fd: std.os.Fd, base: Server, req: Request) needs { std.sys.Dns, st
         normalized.path = "${prefix}1$suffix"
     }
     if !server.key_hash.is_empty() && !key_permitted(scopes,normalized) { return reply(fd,403,"{}")? }
+    // posthog/permissions.py splits member access from admin-only writes per
+    // view: level 1 (Member) may read and run queries and edit project
+    // resources; organization administration and project create/delete need
+    // Admin (8) or Owner (15). Members/invites manage their own level checks
+    // in auth_members/auth_invites. Personal API keys are gated by scopes
+    // above (and key_access requires owner membership); token admins resolve
+    // to the bootstrap owner (15). Missing level fails closed to Member.
+    let level = trend_field(scope,"level").as_u64() ?? 1
+    let p = normalized.path.clone()
+    let org_admin_write = req.method != "GET" && p.starts_with("/api/organizations/")
+        && !p.contains("/members") && !p.contains("/invites")
+    let project_admin_write = ((p == "/api/projects" || p == "/api/environments") && req.method == "POST")
+        || ((p == "/api/projects/1" || p == "/api/environments/1") && req.method != "GET")
+    if server.key_hash.is_empty() && level < 8 && (org_admin_write || project_admin_write) { return reply(fd,403,"{}")? }
     scoped_route(fd,server,normalized)?
 }

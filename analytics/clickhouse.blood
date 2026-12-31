@@ -89,6 +89,7 @@ priv fn persist_events(server: Server, uuid: str, events: str, partition: u64, n
         statement.push("{\"team_id\":$team,\"payload\":$payload$checkpoint}\n")
     }
     person_ingest(server.pg, uuid, enriched)?
+    event_definition_ingest(server.pg, uuid, enriched)?
     identity_flush(server,uuid)?
     let _ = sql(server.db, statement)?
     redis_invalidate(server.redis, uuid)
