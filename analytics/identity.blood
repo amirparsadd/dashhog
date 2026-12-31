@@ -37,15 +37,12 @@ priv fn identity_schema() -> str {
                   ON CONFLICT(team_id,distinct_id) DO UPDATE SET version=DEFAULT;
             END IF;
         ELSE
-            -- Only linked IDs require overrides. A previously singleton target
-            -- needs a mapping too when its first alias arrives.
-            IF TG_OP='UPDATE' OR EXISTS (SELECT 1 FROM posthog_persondistinctid
-                WHERE team_id=NEW.team_id AND person_id=NEW.person_id AND distinct_id<>NEW.distinct_id) THEN
-                INSERT INTO identity_outbox(team_id,distinct_id)
-                SELECT team_id,distinct_id FROM posthog_persondistinctid
-                   WHERE team_id=NEW.team_id AND person_id=NEW.person_id
-                ON CONFLICT(team_id,distinct_id) DO UPDATE SET version=DEFAULT;
-            END IF;
+            -- Every distinct_id gets an override row (upstream writes them for
+            -- singletons too), so events_with_people resolves p:<uuid> for all.
+            INSERT INTO identity_outbox(team_id,distinct_id)
+            SELECT team_id,distinct_id FROM posthog_persondistinctid
+               WHERE team_id=NEW.team_id AND person_id=NEW.person_id
+            ON CONFLICT(team_id,distinct_id) DO UPDATE SET version=DEFAULT;
         END IF;
         RETURN NULL;
     END $$idfn$$;
@@ -55,9 +52,7 @@ priv fn identity_schema() -> str {
         CREATE TRIGGER queue_identity_change AFTER INSERT OR UPDATE OF person_id OR DELETE
           ON dashhog.posthog_persondistinctid FOR EACH ROW EXECUTE FUNCTION dashhog.queue_identity();
         INSERT INTO dashhog.identity_outbox(team_id,distinct_id)
-          SELECT team_id,distinct_id FROM dashhog.posthog_persondistinctid
-          WHERE (team_id,person_id) IN (SELECT team_id,person_id FROM dashhog.posthog_persondistinctid
-          GROUP BY team_id,person_id HAVING count(*)>1) ON CONFLICT DO NOTHING;
+          SELECT team_id,distinct_id FROM dashhog.posthog_persondistinctid ON CONFLICT DO NOTHING;
       END IF;
     END $$seed$$;
     """
