@@ -45,7 +45,7 @@ priv fn capture_v1(req: Request, token: str, ai: bool, mut events: str, mut resp
         let properties = raw.get("properties") ?? std.json.Value.parse("{}") ?? .Null
         let options = raw.get("options") ?? std.json.Value.parse("{}") ?? .Null
         let reason = if key != token { "" }
-            else if event == "$$performance_event" { "dropped_performance_event" }
+            else if event == "$$$$performance_event" { "dropped_performance_event" }
             else if event.is_empty() { "missing_event_name" }
             else if event.len() > 200 { "event_name_too_long" }
             else if distinct_id.is_empty() { "missing_distinct_id" }

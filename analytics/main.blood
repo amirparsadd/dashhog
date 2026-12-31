@@ -37,7 +37,7 @@ priv struct Output {
 
 // Index 0 is the earliest day of the inclusive seven-day window.
 priv fn day_index(event: Event, today: i64) -> Option<u64> fails { std.Malformed } {
-    if event.event != "$$pageview" { return .None }
+    if event.event != "$$$$pageview" { return .None }
     let timestamp = std.time.parse_rfc3339(event.timestamp)?
     let day = std.time.days_from_civil(std.time.utc(timestamp).date)
     let index = day - today + 6
@@ -115,7 +115,7 @@ test "empty projects have zero totals and finite percentages" {
 
 test "UTC offset moves a pageview over the window boundary" {
     let event = Event {
-        event: "$$pageview"
+        event: "$$$$pageview"
         distinct_id: "visitor"
         timestamp: "2026-01-02T00:01:00+01:00"
         properties: std.json.decode<std.json.Value>("{}")?

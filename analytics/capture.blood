@@ -89,8 +89,8 @@ priv fn capture(body: str, token: str, engage: bool, mut events: str) -> u64 nee
     for i in 0..count {
         let raw = if payload.is_array() { payload.at(i) ?? .Null } else { payload }
         let event = field(raw, "event")
-        if event == "$$performance_event" { continue }
-        if event.is_empty() && engage { event = "$$identify" }
+        if event == "$$$$performance_event" { continue }
+        if event.is_empty() && engage { event = "$$$$identify" }
         if event.is_empty() { return 400 }
         let properties = raw.get("properties") ?? std.json.Value.parse("{}") ?? .Null
         if !properties.is_object() || !valid_person_fields(raw) { return 400 }

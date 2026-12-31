@@ -15,7 +15,7 @@ priv fn default_event_hit(redis: Redis, key: str) -> bool needs { std.sys.Dns, s
 }
 
 priv fn default_event_rows() -> str {
-    "{\"event\":\"$$pageview\"}\n{\"event\":\"$$screen\"}\n"
+    "{\"event\":\"$$$$pageview\"}\n{\"event\":\"$$$$screen\"}\n"
 }
 
 priv fn default_event_complete(rows: str) -> bool {
@@ -52,9 +52,9 @@ test "default event cache isolates team UUIDs and numeric IDs" {
 test "default event cache requires both surfaces and preserves bootstrap precedence" {
     assert !default_event_complete("")
     assert !default_event_complete("{\"event\":\"signup\"}")
-    assert !default_event_complete("{\"event\":\"$$screen\"}")
-    assert !default_event_complete("{\"event\":\"$$pageview\"}")
+    assert !default_event_complete("{\"event\":\"$$$$screen\"}")
+    assert !default_event_complete("{\"event\":\"$$$$pageview\"}")
     let rows = default_event_rows()
     assert default_event_complete(rows)
-    assert default_event_info(rows).default_name == .Some("$$pageview")
+    assert default_event_info(rows).default_name == .Some("$$$$pageview")
 }

@@ -41,7 +41,7 @@ priv fn group_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Po
                 IF json_typeof(props->'$$groups')='object' THEN
                     names := ARRAY(SELECT json_object_keys(props->'$$groups'));
                 END IF;
-                IF ev->>'event'='$$groupidentify' AND props->>'$$group_type' IS NOT NULL THEN
+                IF ev->>'event'='$$$$groupidentify' AND props->>'$$group_type' IS NOT NULL THEN
                     names := array_append(names,props->>'$$group_type');
                 END IF;
                 FOREACH kind IN ARRAY names LOOP
@@ -53,7 +53,7 @@ priv fn group_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Po
                         VALUES(pid,kind,idx,seen);
                     mapping := mapping || jsonb_build_object(kind,idx);
                 END LOOP;
-                IF ev->>'event' <> '$$groupidentify' THEN CONTINUE; END IF;
+                IF ev->>'event' <> '$$$$groupidentify' THEN CONTINUE; END IF;
                 idx := (mapping->>(props->>'$$group_type'))::int;
                 gkey := props->>'$$group_key';
                 IF idx IS NULL OR gkey IS NULL OR length(gkey) NOT BETWEEN 1 AND 400 THEN CONTINUE; END IF;
@@ -88,7 +88,7 @@ priv fn enrich_groups(props: std.json.Value, mapping: std.json.Value) -> std.jso
 }
 
 priv fn group_ingest(pg: Postgres, team: str, events: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
-    if !events.contains("\"$$groups\"") && !events.contains("\"$$groupidentify\"") { return events.clone() }
+    if !events.contains("\"$$groups\"") && !events.contains("\"$$$$groupidentify\"") { return events.clone() }
     let raw = pg_query(pg,"SELECT dashhog.ingest_groups($$1,$$2)",[team.clone(),person_json(events)])?
     let mapping = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
     let enriched = ""

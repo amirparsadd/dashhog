@@ -53,7 +53,7 @@ priv fn event_definition_usage_sql() -> str {
             UNION
             SELECT value FROM jsonb_array_elements_text(hog_names)
             UNION
-            SELECT coalesce(body->'retentionFilter'->entity->>'id','$$pageview')
+            SELECT coalesce(body->'retentionFilter'->entity->>'id','$$$$pageview')
             FROM unnest(ARRAY['targetEntity','returningEntity']) entity WHERE body->>'kind'='RetentionQuery'
         )
         INSERT INTO event_query_usage(team_id,name)

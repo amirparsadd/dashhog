@@ -81,7 +81,7 @@ priv fn experiment_results(server: Server, doc: std.json.Value, requested: std.j
         (ev=${sql_text(event)} ${sql_properties(trend_field(source,"properties"))}) AS goal,
         parseDateTime64BestEffortOrNull(JSONExtractString(payload,'timestamp'),6) AS ts,
         JSONExtractString(payload,'properties','$$feature_flag_response') AS variant,
-        ev='$$feature_flag_called' AND JSONExtractString(payload,'properties','$$feature_flag')=$key AND variant!='' AS exposed
+        ev='$$$$feature_flag_called' AND JSONExtractString(payload,'properties','$$feature_flag')=$key AND variant!='' AS exposed
         FROM events_with_people WHERE team_id='$team' AND actor!='' AND ts>=parseDateTime64BestEffort($start,6)
           AND ts<=coalesce(parseDateTime64BestEffortOrNull($end,6),now64(6))),
       actors AS (SELECT actor, anyIf(variant,exposed) AS arm,minIf(ts,exposed) AS first_seen,

@@ -181,7 +181,7 @@ priv fn sql_action_steps(steps: std.json.Value) -> str {
         if !action_steps_valid(std.json.Value.parse("[${step.encode()}]") ?? .Null) { return " AND 0" }
         let clause = "1"
         let event = trend_text(step, "event")
-        if !event.is_empty() && event != "$$autocapture" {
+        if !event.is_empty() && event != "$$$$autocapture" {
             let wanted = sql_text(event)
             clause.push(" AND JSONExtractString(payload,'event') = $wanted")
         }

@@ -32,7 +32,7 @@ priv fn retention_day(raw: str, today: i64) -> Option<i64> {
 }
 
 priv fn retention_predicate(entity: std.json.Value) -> str {
-    let name = if entity.is_null() { "$$pageview" } else { trend_text(entity, "id") }
+    let name = if entity.is_null() { "$$$$pageview" } else { trend_text(entity, "id") }
     let clause = sql_event(name, trend_field(entity, "properties"))
     "1$clause"
 }
