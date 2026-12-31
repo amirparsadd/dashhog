@@ -46,21 +46,150 @@ priv fn person_required(attr: str) -> Option<PgResponse> {
     pg_response(400,"{\"attr\":\"$attr\",\"code\":\"This field is required.\",\"detail\":\"required\",\"type\":\"validation_error\"}")
 }
 
+// Upstream destroy reads flag presence in the query string (person.py:
+// "delete_events" in request.GET) while bulk_delete reads booleans from the
+// body. Accept either source, OR-ed; a non-boolean body value is invalid.
+priv fn person_delete_flag(query: str, data: std.json.Value, key: str) -> Option<bool> {
+    let flag: bool = person_has(query,key)
+    if data.get_view(key) is .Some(_) {
+        flag = flag || (trend_field(data,key).as_bool() ?? return .None)
+    }
+    .Some(flag)
+}
+
+test "person delete flags accept query presence or body booleans" {
+    let empty = std.json.Value.parse("{}") ?? .Null
+    assert person_delete_flag("delete_events=true",empty,"delete_events") == .Some(true)
+    assert person_delete_flag("",empty,"delete_events") == .Some(false)
+    let body = std.json.Value.parse(r#"{"keep_person":true,"delete_recordings":false}"#) ?? .Null
+    assert person_delete_flag("",body,"keep_person") == .Some(true)
+    assert person_delete_flag("",body,"delete_recordings") == .Some(false)
+    let invalid = std.json.Value.parse(r#"{"delete_events":"yes"}"#) ?? .Null
+    assert person_delete_flag("",invalid,"delete_events") is .None
+}
+
+// Snapshot every distinct_id of the targeted persons BEFORE any deletion, so
+// event deletion can still match rows after the profile (and its distinct_id
+// rows, via cascade) is gone.
+priv fn person_distinct_snapshot(server: Server, id: str, data: std.json.Value, bulk: bool) -> Vec<str> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let raw = if bulk {
+        let by_uuid = data.get_view("ids") is .Some(_)
+        let join = if by_uuid {
+            "JOIN dashhog.posthog_person p ON (p.team_id,p.id)=(d.team_id,d.person_id) AND p.uuid IN (SELECT value::uuid FROM jsonb_array_elements_text($$2::jsonb))"
+        } else { """
+            JOIN dashhog.posthog_persondistinctid s ON (s.team_id,s.person_id)=(d.team_id,d.person_id)
+                AND s.distinct_id IN (SELECT jsonb_array_elements_text($$2::jsonb))
+            """ }
+        pg_query(server.pg,"""
+            SELECT coalesce(jsonb_agg(DISTINCT d.distinct_id),'[]'::jsonb)
+            FROM dashhog.posthog_persondistinctid d JOIN dashhog.posthog_team t ON t.id=d.team_id
+            $join WHERE t.uuid=$$1
+            """,[server.instance.team.clone(),trend_field(data,if by_uuid { "ids" } else { "distinct_ids" }).encode()])?
+    } else {
+        let predicate = if id.contains("-") { "p.uuid=$$2" } else { "p.id=$$2" }
+        pg_query(server.pg,"""
+            SELECT coalesce(jsonb_agg(DISTINCT d.distinct_id),'[]'::jsonb)
+            FROM dashhog.posthog_persondistinctid d JOIN dashhog.posthog_team t ON t.id=d.team_id
+            JOIN dashhog.posthog_person p ON (p.team_id,p.id)=(d.team_id,d.person_id)
+            WHERE t.uuid=$$1 AND $predicate
+            """,[server.instance.team.clone(),id.clone()])?
+    }
+    let ids = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+    let distinct_ids: Vec<str> = []
+    for i in 0..ids.len() {
+        if (ids.at(i) ?? .Null).as_str() is .Some(did) { distinct_ids.push(did.clone()) }
+    }
+    distinct_ids
+}
+
+// Lightweight DELETE per chunk of 1000 distinct_ids. Runs synchronously here
+// (upstream queues an AsyncDeletion and runs it in a later batch); numbers in
+// the bulk response still use upstream's queued booleans.
+priv fn person_delete_events(server: Server, distinct_ids: Vec<str>) -> Option<()> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    if distinct_ids.is_empty() { return .Some(()) }
+    let team = sql_team(server)?
+    let clause = " AND JSONExtractString(payload,'distinct_id') IN ("
+    let count: u64 = 0
+    for did in distinct_ids {
+        if count > 0 { clause.push(",") }
+        clause.push(sql_text(did))
+        count += 1
+        if count == 1000 {
+            clause.push(")")
+            let _ = sql(server.db,"DELETE FROM events WHERE team_id='$team'$clause") ?? fail std.Malformed { at: 0 }
+            clause = " AND JSONExtractString(payload,'distinct_id') IN ("
+            count = 0
+        }
+    }
+    if count > 0 {
+        clause.push(")")
+        let _ = sql(server.db,"DELETE FROM events WHERE team_id='$team'$clause") ?? fail std.Malformed { at: 0 }
+    }
+    .Some(())
+}
+
+// The identity.blood view cannot distinguish a tombstone override
+// (person_id='' flushed after profile deletion) from no override at all, so
+// deleted persons resurrect as d:<distinct_id>. Upstream tombstones write a
+// nil-person override; mirror that as '' here. Fold this expression into
+// identity_migrate (CREATE VIEW IF NOT EXISTS there will not replace it).
+priv fn person_tombstone_view(server: Server) -> Option<()> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+    let _ = sql(server.db,"""
+        CREATE OR REPLACE VIEW events_with_people AS
+        SELECT e.team_id AS team_id,e.payload AS payload,
+            if(o.distinct_id=JSONExtractString(e.payload,'distinct_id') AND empty(o.person_id),'',
+               if(empty(o.person_id),concat('d:',JSONExtractString(e.payload,'distinct_id')),concat('p:',o.person_id))) AS resolved_person_id
+        FROM events AS e LEFT JOIN (
+            SELECT team_id,distinct_id,argMax(person_id,version) AS person_id
+            FROM person_distinct_id_overrides GROUP BY team_id,distinct_id
+        ) AS o ON e.team_id=o.team_id AND JSONExtractString(e.payload,'distinct_id')=o.distinct_id
+        """) ?? fail std.Malformed { at: 0 }
+    .Some(())
+}
+
 priv fn person_write(server: Server, req: Request, id: str, action: str, data: std.json.Value) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     let bad = pg_response(400,r#"{"detail":"Invalid person request."}"#)
     let payload = data.encode()
     let op = action
-    if op == "delete" || op == "bulk_delete" {
-        for key in ["delete_events","delete_recordings","keep_person"] {
-            if person_has(req.query,key) || (data.get_view(key) is .Some(_) && !(trend_field(data,key).as_bool() is .Some(false))) {
-                return pg_response(400,r#"{"detail":"Only person profile deletion is supported."}"#)
-            }
+    let delete_events = false
+    let delete_recordings = false
+    let keep_person = false
+    if op == "delete" || op == "bulk_delete" || op == "delete_events" || op == "delete_recordings" {
+        delete_events = person_delete_flag(req.query,data,"delete_events") ?? return bad
+        delete_recordings = person_delete_flag(req.query,data,"delete_recordings") ?? return bad
+        keep_person = person_delete_flag(req.query,data,"keep_person") ?? return bad
+        if op == "delete_events" {
+            // Deprecated upstream action: delete events only, keep the profile.
+            delete_events = true
+            delete_recordings = false
+            keep_person = true
+            op = "delete"
+        } else if op == "delete_recordings" {
+            // Deprecated upstream action: queue recording deletion only. No
+            // recording storage is ported, so nothing is deleted and the
+            // profile is kept; bulk_delete reports recordings_deleted=0.
+            delete_events = false
+            delete_recordings = true
+            keep_person = true
+            op = "delete"
         }
         if op == "bulk_delete" {
             let uuids = data.get_view("ids") is .Some(_)
             if uuids == (data.get_view("distinct_ids") is .Some(_)) { return bad }
             if !person_strings(trend_field(data,if uuids { "ids" } else { "distinct_ids" }),uuids) { return bad }
         }
+        if delete_events {
+            // Events first: a ClickHouse failure leaves the profile intact and
+            // the request retryable, unlike deleting the profile first.
+            let snapshot = person_distinct_snapshot(server,id,data,op == "bulk_delete")?
+            let _ = person_delete_events(server,snapshot)?
+        }
+        payload = "{"
+        if op == "bulk_delete" {
+            let key = if data.get_view("ids") is .Some(_) { "ids" } else { "distinct_ids" }
+            payload.push("\"$key\":${trend_field(data,key).encode()},")
+        }
+        payload.push("\"delete_events\":${if delete_events { "true" } else { "false" }},\"delete_recordings\":${if delete_recordings { "true" } else { "false" }},\"keep_person\":${if keep_person { "true" } else { "false" }}}")
     } else if op == "split" {
         if data.get_view("distinct_ids_to_split") is .Some(items) {
             if !person_strings(items,false) || data.get_view("main_distinct_id") is .Some(_) { return bad }
@@ -94,6 +223,13 @@ priv fn person_write(server: Server, req: Request, id: str, action: str, data: s
         [server.instance.team.clone(),id.clone(),op.clone(),payload])?
     let response = std.json.Value.parse(result) ?? fail std.Malformed { at: 0 }
     if trend_field(response,"status").as_u64() is .Some(status) { return pg_response(status,result) }
+    if (op == "delete" || op == "bulk_delete") && !keep_person {
+        // Profile rows are gone: flush the identity outbox now so tombstone
+        // overrides (person_id='') reach ClickHouse instead of waiting for the
+        // next ingest or restart, then apply the tombstone-aware view.
+        identity_flush(server,server.instance.team)?
+        person_tombstone_view(server)?
+    }
     if op == "split" || op == "delete_property" { return pg_response(201,result) }
     pg_response(202,if op == "bulk_delete" { result } else { "" })
 }
@@ -180,7 +316,7 @@ priv fn person_api(server: Server, req: Request) -> Option<PgResponse> needs { s
         else if detail && !collection && req.method == "DELETE" { "delete" }
         else if detail && !collection && (req.method == "PATCH" || req.method == "PUT") { "update" }
         else { return denied }
-    if !detail && op != "split" && op != "update_property" && op != "delete_property" { return missing }
+    if !detail && op != "split" && op != "update_property" && op != "delete_property" && op != "delete_events" && op != "delete_recordings" { return missing }
     let raw = if req.body.is_empty() { "{}" } else { req.body.clone() }
     let data = std.json.Value.parse(raw) ?? return bad
     if !data.is_object() || raw.contains("\\u0000") { return bad }
