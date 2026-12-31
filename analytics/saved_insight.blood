@@ -73,10 +73,9 @@ priv fn dashboard_run(server: Server, query: str, body: str) -> Option<PgRespons
     if !selection.is_empty() {
         for token in selection.split(",") {
             let id = std.text.parse_u64(token.trim()) ?? return .Some(bad)
-            let found = false
-            for i in 0..tiles.len() {
-                if trend_field(tiles.at(i) ?? .Null,"id").as_u64() == .Some(id) { found = true; break }
-            }
+            let found = for i in 0..tiles.len() {
+                if trend_field(tiles.at(i) ?? .Null,"id").as_u64() == .Some(id) { break true }
+            } else { false }
             if !found { return .Some(bad) }
             wanted.push(id)
         }
@@ -96,7 +95,7 @@ priv fn dashboard_run(server: Server, query: str, body: str) -> Option<PgRespons
         let response = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
         let item = std.json.object()
         for key in ["id","short_id","name","derived_name","user_access_level"] {
-            item.push(key.clone(),trend_field(insight,key))
+            item.push(key,trend_field(insight,key))
         }
         item.push("result",trend_field(response,"results"))
         item.push("warnings",trend_field(response,"warnings"))
@@ -155,7 +154,7 @@ priv fn dashboard_query(source: std.json.Value, filters: std.json.Value, overrid
         if events {
             changes.push(if key == "date_from" { "after" } else { "before" },value)
         } else {
-            dates.push(key.clone(),value)
+            dates.push(key,value)
             has_dates = true
         }
     }
@@ -187,7 +186,7 @@ priv fn saved_insight_detail(server: Server, query: str, body: str) -> Option<Pg
                 wrapped.push("source",source)
                 input = capture_overlay(node,wrapped.finish(),[])
             } else { input = source.clone() }
-            fields.push("query",input.clone())
+            fields.push("query",input)
             fields.push("color",trend_field(context,"color"))
             fields.push("layouts",trend_field(context,"layouts"))
         }

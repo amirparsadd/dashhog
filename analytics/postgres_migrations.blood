@@ -17,7 +17,7 @@ priv fn pg_migrations() -> str {
     );
     DO $$upgrade$$
     BEGIN
-      IF EXISTS (SELECT 1 FROM schema_migrations WHERE version > 3) THEN
+      IF EXISTS (SELECT 1 FROM schema_migrations WHERE version > 4) THEN
           RAISE EXCEPTION 'database newer than server';
       END IF;
       IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 1) THEN
@@ -83,6 +83,15 @@ priv fn pg_migrations() -> str {
             UNIQUE (team_id,key), CONSTRAINT archived_flag_must_be_disabled CHECK (NOT archived OR NOT active)
         );
         INSERT INTO schema_migrations(version) VALUES (2);
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 4) THEN
+        ALTER TABLE posthog_user ADD COLUMN password varchar(128) NOT NULL DEFAULT '';
+        CREATE TABLE user_session (
+            session_key varchar(64) PRIMARY KEY,
+            user_id bigint NOT NULL REFERENCES posthog_user ON DELETE CASCADE,
+            expires_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+        );
+        INSERT INTO schema_migrations(version) VALUES (4);
       END IF;
     END $$upgrade$$;
     ${pg_key_schema()}

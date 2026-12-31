@@ -106,6 +106,9 @@ spec:
               value: dashhog
             {{- $postgresKey := ternary "DASHHOG_POSTGRES_URL" "DASHHOG_POSTGRES_PASSWORD" .Values.postgres.external }}
             {{- $keys := list "DASHHOG_TOKEN" "DASHHOG_ADMIN_TOKEN" "DASHHOG_CLICKHOUSE_PASSWORD" $postgresKey }}
+            {{- if .Values.adminPasswordEnabled }}
+            {{- $keys = append $keys "DASHHOG_ADMIN_PASSWORD" }}
+            {{- end }}
             {{- if .Values.redis.enabled }}
             {{- $keys = append $keys "DASHHOG_REDIS_URL" }}
             {{- end }}

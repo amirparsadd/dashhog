@@ -17,21 +17,21 @@ priv fn pg_token_team(pg: Postgres, token: str) -> str needs { std.sys.Dns, std.
     field(pg_capture_scope(pg,token)?,"team")
 }
 
-priv fn pg_access() -> str {
+priv fn pg_access(user: str) -> str {
     """
     FROM dashhog.posthog_user u
     JOIN dashhog.posthog_organizationmembership m ON m.user_id=u.id
     JOIN dashhog.posthog_organization o ON o.id=m.organization_id
     JOIN dashhog.posthog_team t ON t.organization_id=o.id
     JOIN dashhog.posthog_project p ON p.id=t.project_id
-    WHERE u.id=1 AND u.is_active AND o.is_active AND m.level >= 8 AND NOT p.is_pending_deletion
+    WHERE u.id=$user AND u.is_active AND o.is_active AND m.level >= 8 AND NOT p.is_pending_deletion
     """
 }
 
 priv fn pg_scoped_team(server: Server, id: str, org: str) -> std.json.Value needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
     let result = pg_query(server.pg, """
         SELECT jsonb_build_object('team',t.uuid,'org',o.id,'token',t.api_token,'id',t.id)
-        ${pg_access()} AND dashhog.key_access($$3,t.id,o.id)
+        ${pg_access(server.user_id)} AND dashhog.key_access($$3,t.id,o.id)
           AND ($$1='' OR t.id::text=$$1 OR ($$1='@current' AND t.id=u.current_team_id))
           AND ($$2='' OR o.id::text=$$2 OR ($$2='@current' AND o.id=u.current_organization_id))
         ORDER BY (t.id=u.current_team_id) DESC,t.id LIMIT 1
@@ -140,13 +140,13 @@ priv fn pg_directory(server: Server, req: Request, path: str) -> Option<PgRespon
         let list = if orgs {
             pg_query(server.pg, """
                 SELECT jsonb_build_object('count',count(*),'results',coalesce(jsonb_agg(o ORDER BY o.created_at),'[]'::jsonb),'next',null,'previous',null)
-                FROM (SELECT DISTINCT o.* ${pg_access()} AND dashhog.key_access($$1,t.id,o.id)) o
+                FROM (SELECT DISTINCT o.* ${pg_access(server.user_id)} AND dashhog.key_access($$1,t.id,o.id)) o
             """,[server.key_hash.clone()])?
         } else {
             pg_query(server.pg, """
                 SELECT jsonb_build_object('count',count(*),'results',coalesce(jsonb_agg(
                     (to_jsonb(t)-'organization_id') || jsonb_build_object('organization',o.id) ORDER BY t.id),'[]'::jsonb),'next',null,'previous',null)
-                ${pg_access()} AND dashhog.key_access($$3,t.id,o.id) AND ($$1='' OR o.id::text=$$1)
+                ${pg_access(server.user_id)} AND dashhog.key_access($$3,t.id,o.id) AND ($$1='' OR o.id::text=$$1)
                   AND ($$2='' OR strpos(lower(t.name),lower($$2))>0)
             """,[if nested { org.clone() } else { "" },search,server.key_hash.clone()])?
         }

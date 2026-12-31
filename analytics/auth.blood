@@ -1,0 +1,214 @@
+namespace dashhog
+
+// posthog/models/user.py + Django auth: PBKDF2 password hashing in Django's
+// stored format ("pbkdf2_sha256$iterations$salt$base64"), verified with
+// Blood's stdlib PBKDF2 so hashes minted by Django/PostHog verify here and
+// hashes minted here verify there. Sessions mirror Django's server-side
+// session rows: the cookie carries an opaque key, only its SHA-256 digest is
+// stored, and expiry is enforced on lookup.
+
+priv fn django_password_hash(password: str) -> str needs { std.sys.Random } fails { std.Malformed } {
+    let salt = (std.Uuid.v4() ?? fail std.Malformed { at: 0 }).text().replace("-", "")
+    let iterations: u64 = 600000
+    let derived = std.crypto.pbkdf2_hmac_sha256(password, salt, iterations.to_u32(), 32) ?? fail std.Malformed { at: 0 }
+    "pbkdf2_sha256$$600000$$$salt$$${std.enc.base64_str(derived.view_of(), .Standard)}"
+}
+
+priv fn check_django_password(candidate: str, stored: str) -> bool {
+    if stored.is_empty() || stored.starts_with("!") { return false }
+    let parts = stored.split("$")
+    if parts.len() != 4 { return false }
+    let iterations = std.text.parse_u64(parts[1]) ?? return false
+    if iterations < 1 || iterations > 2_000_000 { return false }
+    let derived = std.crypto.pbkdf2_hmac_sha256(candidate, parts[2], iterations.to_u32(), 32) ?? return false
+    if parts[0] == "pbkdf2_sha256" {
+        return std.crypto.ct_eq(std.enc.base64_str(derived.view_of(), .Standard), parts[3])
+    }
+    false
+}
+
+priv fn session_key() -> str needs { std.sys.Random } fails { std.Malformed } {
+    std.enc.base64_str((std.sys.Random.bytes(32) ?? fail std.Malformed { at: 0 }).view_of(), .UrlNoPad)
+}
+
+priv fn session_digest(key: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(key))
+}
+
+priv fn cookie_value(header: str, name: str) -> str {
+    for part in header.split(";") {
+        let pair = part.trim()
+        if pair.starts_with("$name=") { return pair[name.len() + 1..].clone() }
+    }
+    ""
+}
+
+// Returns the authenticated user id, or "" for bad credentials, unknown
+// emails and inactive accounts alike.
+priv fn pg_login(pg: Postgres, email: str, password: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    let raw = pg_query(pg, """
+        SELECT jsonb_build_object('id',id::text,'password',password,'active',is_active)::text
+        FROM dashhog.posthog_user WHERE lower(email)=lower($$1)
+    """, [email.clone()])?
+    if raw.is_empty() {
+        // Equalize timing so unknown emails cost the same KDF work.
+        let iterations: u64 = 600000
+        let _ = std.crypto.pbkdf2_hmac_sha256(password, "dashhog-dummy-salt", iterations.to_u32(), 32) ?? fail std.Malformed { at: 0 }
+        return ""
+    }
+    let row = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+    if (row.get("active") ?? .Null).as_bool() != .Some(true) { return "" }
+    let stored = field(row, "password")
+    if !check_django_password(password, stored) { return "" }
+    field(row, "id")
+}
+
+priv fn pg_create_session(pg: Postgres, user_id: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    let key = session_key()?
+    let _ = pg_query(pg, """
+        INSERT INTO dashhog.user_session(session_key,user_id,expires_at)
+        VALUES($$1,$$2::bigint, now() + interval '14 days')
+    """, [session_digest(key), user_id.clone()])?
+    key
+}
+
+priv fn pg_session_user(pg: Postgres, key: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    if key.is_empty() { return "" }
+    pg_query(pg, """
+        SELECT user_id::text FROM dashhog.user_session
+        WHERE session_key=$$1 AND expires_at>now()
+    """, [session_digest(key)])?
+}
+
+priv fn pg_destroy_session(pg: Postgres, key: str) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    if key.is_empty() { return false }
+    let _ = pg_query(pg, "DELETE FROM dashhog.user_session WHERE session_key=$$1", [session_digest(key)])?
+    true
+}
+
+// Seed the bootstrap owner's password from the environment when one is set,
+// so a fresh install can log in at /login with the owner's email. Rotating
+// DASHHOG_ADMIN_PASSWORD and restarting rotates the stored hash.
+priv fn pg_seed_owner_password(pg: Postgres) -> bool needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    let password = std.os.env("DASHHOG_ADMIN_PASSWORD") ?? ""
+    if password.is_empty() { return false }
+    if password.len() < 8 { fail std.Malformed { at: 0 } }
+    let hash = django_password_hash(password)?
+    let _ = pg_query(pg, "UPDATE dashhog.posthog_user SET password=$$1 WHERE id=1", [hash])?
+    true
+}
+
+priv fn form_value(body: str, name: str) -> str {
+    for pair in body.split("&") {
+        let eq = pair.find("=") ?? continue
+        if pair[0..eq] == name {
+            return pair[eq + 1..].clone().replace("%2F", "/").replace("%2f", "/")
+                .replace("%3F", "?").replace("%3D", "=").replace("%26", "&").replace("+", " ")
+        }
+    }
+    ""
+}
+
+priv fn csrf_ok(req: Request) -> bool {
+    let cookie = cookie_value(req.headers.get("cookie") ?? "", "posthog_csrftoken")
+    let header = req.headers.get("x-csrftoken") ?? ""
+    !cookie.is_empty() && !header.is_empty() && std.crypto.ct_eq(cookie, header)
+}
+
+priv fn session_cookie(key: str) -> str {
+    "sessionid=$key; HttpOnly; Max-Age=1209600; Path=/; SameSite=Lax"
+}
+
+priv fn csrf_cookie(token: str) -> str {
+    "posthog_csrftoken=$token; Max-Age=1209600; Path=/; SameSite=Lax"
+}
+
+// POST /api/login — posthog/api/authentication.py LoginViewSet.create.
+// JSON {email,password}; success rotates the session and returns
+// {"success":true} with no redirect (the frontend navigates itself).
+priv fn auth_login(fd: std.os.Fd, server: Server, req: Request) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let body = std.json.Value.parse(req.body) ?? return reply(fd, 400, "{\"type\":\"validation_error\",\"code\":\"invalid_credentials\",\"detail\":\"Invalid email or password.\",\"attr\":\"non_field_errors\"}")?
+    let email = field(body, "email")
+    let password = field(body, "password")
+    if email.is_empty() || password.is_empty() {
+        return reply(fd, 400, "{\"type\":\"validation_error\",\"code\":\"invalid_credentials\",\"detail\":\"Invalid email or password.\",\"attr\":\"non_field_errors\"}")?
+    }
+    let user_id = pg_login(server.pg, email, password)?
+    if user_id.is_empty() {
+        return reply(fd, 400, "{\"type\":\"validation_error\",\"code\":\"invalid_credentials\",\"detail\":\"Invalid email or password.\",\"attr\":\"non_field_errors\"}")?
+    }
+    let presented = cookie_value(req.headers.get("cookie") ?? "", "sessionid")
+    if !presented.is_empty() { let _ = pg_destroy_session(server.pg, presented)? }
+    let key = pg_create_session(server.pg, user_id)?
+    let csrf = session_key()?
+    reply_cookies(fd, 200, "{\"success\":true}", CookiePair { session: session_cookie(key), csrf: csrf_cookie(csrf) })?
+}
+
+// POST /api/login/precheck — {"account_exists": bool} drives the frontend's
+// login-vs-signup routing.
+priv fn auth_precheck(fd: std.os.Fd, server: Server, req: Request) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let body = std.json.Value.parse(req.body) ?? return reply(fd, 400, "{}")?
+    let email = field(body, "email")
+    if email.is_empty() { return reply(fd, 400, "{}")? }
+    let exists = pg_query(server.pg, """
+        SELECT EXISTS(SELECT 1 FROM dashhog.posthog_user
+        WHERE lower(email)=lower($$1) AND is_active AND password<>'')
+    """, [email])?
+    if exists == "t" { return reply(fd, 200, "{\"account_exists\":true}")? }
+    reply(fd, 200, "{\"account_exists\":false}")?
+}
+
+// POST /logout — form-encoded with csrfmiddlewaretoken; destroys the session
+// and redirects to a same-host next path or /login.
+priv fn auth_logout(fd: std.os.Fd, server: Server, req: Request) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let cookie = cookie_value(req.headers.get("cookie") ?? "", "posthog_csrftoken")
+    let presented = form_value(req.body, "csrfmiddlewaretoken")
+    if cookie.is_empty() || presented.is_empty() || !std.crypto.ct_eq(cookie, presented) {
+        return reply(fd, 403, "{\"detail\":\"CSRF Failed: CSRF token missing or incorrect.\"}")?
+    }
+    let key = cookie_value(req.headers.get("cookie") ?? "", "sessionid")
+    if !key.is_empty() { let _ = pg_destroy_session(server.pg, key)? }
+    let next = form_value(req.body, "next")
+    let location = if next.starts_with("/") && !next.starts_with("//") && !next.contains("\\") { next } else { "/login" }
+    reply_redirect(fd, location,
+        "sessionid=; HttpOnly; Max-Age=0; Path=/; SameSite=Lax",
+        "posthog_csrftoken=; Max-Age=0; Path=/; SameSite=Lax")?
+}
+
+// GET /login — public shell (@ensure_csrf_cookie upstream): serve the
+// deferred page and mint the CSRF cookie the frontend echoes on writes.
+priv fn auth_login_page(fd: std.os.Fd, server: Server, req: Request) needs { std.sys.Net, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let existing = cookie_value(req.headers.get("cookie") ?? "", "posthog_csrftoken")
+    let csrf = if existing.is_empty() { csrf_cookie(session_key()?) } else { "" }
+    if std.sys.Fs.exists("${server.web}/standalone.html")? {
+        return reply_cookies(fd, 200, std.sys.Fs.read_text("${server.web}/standalone.html")?, CookiePair { session: "", csrf }, "text/html; charset=utf-8")?
+    }
+    if std.sys.Fs.exists("${server.web}/index.html")? {
+        let html = std.sys.Fs.read_text("${server.web}/index.html")?
+        let anonymous = "{\"anonymous\":true,\"run_mode\":\"HOBBY\",\"current_user\":null,\"current_team\":null,\"current_project\":null,\"preflight\":{},\"persisted_feature_flags\":[],\"default_event_name\":\"$$pageview\",\"has_pageview\":false,\"has_screen\":false,\"has_person_email\":false,\"homepage\":null,\"posthog_ai_access\":false,\"switched_team\":null,\"project_access_denied\":null}"
+        return reply_cookies(fd, 200, html.replace("\"__DASHHOG_APP_CONTEXT__\"", anonymous), CookiePair { session: "", csrf }, "text/html; charset=utf-8")?
+    }
+    // Bundle-less native runs still get a working login form; packaged
+    // installs always take the SPA branches above.
+    let form = "<!doctype html><title>Log in to DashHog</title><h1>Log in to DashHog</h1><form id=\"f\"><label>Email <input name=\"email\" type=\"email\" required></label> <label>Password <input name=\"password\" type=\"password\" required></label> <button>Log in</button></form><p id=\"e\" hidden>Invalid email or password.</p><script>document.getElementById('f').onsubmit=async function(ev){ev.preventDefault();const d=new FormData(ev.target);const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:d.get('email'),password:d.get('password')})});if(r.ok){location.href='/'}else{document.getElementById('e').hidden=false}};</script>"
+    reply_cookies(fd, 200, form, CookiePair { session: "", csrf }, "text/html; charset=utf-8")?
+}
+
+test "Django PBKDF2 password format verifies and rejects" {
+    let stored = "pbkdf2_sha256$$600000$$saltsalt1234abcd$$D4qypvZ5es4ooQQN9+tJjA6yGIhFDHmsShaKE+TWAwM="
+    assert check_django_password("correct horse battery staple", stored)
+    assert !check_django_password("correct horse battery staple!", stored)
+    assert !check_django_password("", stored)
+    assert !check_django_password("correct horse battery staple", "")
+    assert !check_django_password("correct horse battery staple", "!unusable-password-marker")
+    assert !check_django_password("correct horse battery staple", "pbkdf2_sha256$$0$$saltsalt1234abcd$$AAAA")
+    assert !check_django_password("correct horse battery staple", "argon2$$600000$$saltsalt1234abcd$$AAAA")
+}
+
+test "session digests hide the key and cookies parse by name" {
+    let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    assert session_digest(key).len() == 64 && session_digest(key) != key
+    assert cookie_value("other=1; sessionid=$key; csrftoken=x", "sessionid") == key
+    assert cookie_value("sessionid=$key", "missing") == ""
+    assert cookie_value("", "sessionid") == ""
+}

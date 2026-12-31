@@ -8,6 +8,7 @@ priv struct Server {
     priv pg: Postgres
     priv kafka: Kafka
     priv key_hash: str = ""
+    priv user_id: str = "1"
     priv admin: str
     priv web: str
     priv token: str
@@ -96,6 +97,26 @@ priv fn reply(fd: std.os.Fd, status: u64, content: [u8], mime: str = "applicatio
     std.sys.Net.send(fd, content)?
 }
 
+// Django-style cookie response (posthog/settings/web.py): the session cookie
+// is HttpOnly, the CSRF cookie must stay readable from document.cookie.
+priv struct CookiePair {
+    priv session: str
+    priv csrf: str
+}
+
+priv fn reply_cookies(fd: std.os.Fd, status: u64, content: str, cookies: CookiePair, mime: str = "application/json") needs { std.sys.Net } fails { std.sys.IoError } {
+    let session_header = if cookies.session.is_empty() { "" } else { "Set-Cookie: ${cookies.session}\r\n" }
+    let csrf_header = if cookies.csrf.is_empty() { "" } else { "Set-Cookie: ${cookies.csrf}\r\n" }
+    std.sys.Net.send(fd, "HTTP/1.1 $status OK\r\nContent-Type: $mime\r\nContent-Length: ${content.len()}\r\n${session_header}${csrf_header}Connection: close\r\nCache-Control: private, no-store\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\n\r\n")?
+    std.sys.Net.send(fd, content)?
+}
+
+priv fn reply_redirect(fd: std.os.Fd, location: str, session_cookie: str, csrf_cookie: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let session_header = if session_cookie.is_empty() { "" } else { "Set-Cookie: $session_cookie\r\n" }
+    let csrf_header = if csrf_cookie.is_empty() { "" } else { "Set-Cookie: $csrf_cookie\r\n" }
+    std.sys.Net.send(fd, "HTTP/1.1 302 Found\r\nLocation: $location\r\n${session_header}${csrf_header}Connection: close\r\nCache-Control: private, no-store\r\nContent-Length: 0\r\n\r\n")?
+}
+
 priv fn mime_type(path: str) -> str {
     if path.ends_with(".js") || path.ends_with(".mjs") { return "application/javascript" }
     if path.ends_with(".css") { return "text/css" }
@@ -121,7 +142,7 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
     }
     let endpoint = if path.ends_with("/") { path[0..path.len() - 1] } else { path }
     let ingestion = req.method == "POST" && (endpoint == "/batch" || endpoint == "/capture" || endpoint == "/e" || endpoint == "/i/v0/e" || endpoint == "/engage" || endpoint == "/i/v1/analytics/events" || endpoint == "/i/v1/ai/events")
-    if req.method == "POST" && endpoint == "/flags" {
+    if req.method == "POST" && (endpoint == "/flags" || endpoint == "/decide") {
         let request = std.json.Value.parse(req.body) ?? return reply(fd, 400, "{}")?
         if !std.crypto.ct_eq(token_of(request), server.token) { return reply(fd, 401, "{}")? }
         let raw_id = request.get("distinct_id") ?? trend_field(request, "$$distinct_id")
@@ -225,6 +246,7 @@ priv fn serve() needs { std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Net, st
     let web = std.os.env("DASHHOG_WEB") ?? "build/frontend"
     let pg = postgres_config()?
     let instance = postgres_bootstrap(pg, token)?
+    let _ = pg_seed_owner_password(pg)?
     dashboard_migrate(pg)?
     group_migrate(pg)?
     experiment_migrate(pg)?
@@ -257,7 +279,7 @@ priv fn serve() needs { std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Net, st
 priv fn route(fd: std.os.Fd, base: Server, req: Request) needs { std.sys.Dns, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
     let path = req.path
     let endpoint = if path.ends_with("/") { path[0..path.len()-1] } else { path }
-    let sdk = req.method == "POST" && (endpoint == "/batch" || endpoint == "/capture" || endpoint == "/e" || endpoint == "/i/v0/e" || endpoint == "/engage" || endpoint == "/flags" || endpoint == "/i/v1/analytics/events" || endpoint == "/i/v1/ai/events")
+    let sdk = req.method == "POST" && (endpoint == "/batch" || endpoint == "/capture" || endpoint == "/e" || endpoint == "/i/v0/e" || endpoint == "/engage" || endpoint == "/flags" || endpoint == "/decide" || endpoint == "/i/v1/analytics/events" || endpoint == "/i/v1/ai/events")
     let surveys = req.method == "GET" && endpoint == "/api/surveys"
     if sdk || surveys {
         let v1 = endpoint.starts_with("/i/v1/")
@@ -293,17 +315,36 @@ priv fn route(fd: std.os.Fd, base: Server, req: Request) needs { std.sys.Dns, st
         }
         return reply(fd, 404, "{}")?
     }
+    if req.method == "POST" && endpoint == "/api/login" { return auth_login(fd, base, req)? }
+    if req.method == "POST" && endpoint == "/api/login/precheck" { return auth_precheck(fd, base, req)? }
+    if endpoint == "/logout" {
+        if req.method != "POST" { return reply(fd, 405, "{}")? }
+        return auth_logout(fd, base, req)?
+    }
+    if req.method == "GET" && endpoint == "/login" { return auth_login_page(fd, base, req)? }
     let auth = req.headers.get("authorization") ?? ""
     let admin = base.admin
     let server = base.clone()
     let scopes = std.json.Value.Null
     let context = path == "/_app_context" || path.ends_with("/_app_context")
     let shell = req.method == "GET" && !context && (path == "/" || path.starts_with("/insights/") || path.starts_with("/project/"))
-    if shell && auth.is_empty() && pg_filter(req.query,"deferred_app_context") != "0" && std.sys.Fs.exists("$web/standalone.html")? {
+    let session_cookie_key = cookie_value(req.headers.get("cookie") ?? "", "sessionid")
+    let session_user = pg_session_user(base.pg, session_cookie_key) ?? return reply(fd,503,"{}")?
+    if !session_user.is_empty() {
+        server.user_id = session_user.clone()
+        if req.method != "GET" && !csrf_ok(req) {
+            return reply(fd, 403, "{\"detail\":\"CSRF Failed: CSRF token missing or incorrect.\"}")?
+        }
+    } else if shell && auth.is_empty() && pg_filter(req.query,"deferred_app_context") != "0" && std.sys.Fs.exists("$web/standalone.html")? {
         // Only PostHog's deferred page is public. Its private context is requested separately.
         return reply(fd, 200, std.sys.Fs.read_text("$web/standalone.html")?, "text/html; charset=utf-8")?
+    } else if shell && auth.is_empty() && std.sys.Fs.exists("$web/standalone.html")? {
+        let next = if path == "/" { "/login" } else { "/login?next=$path" }
+        return reply_redirect(fd, next, "", "")?
     }
-    if auth.starts_with("Basic ") || (shell && auth.is_empty()) {
+    if !session_user.is_empty() {
+        // Session-authenticated: identity already resolved above.
+    } else if auth.starts_with("Basic ") || (shell && auth.is_empty()) {
         let expected = std.enc.base64_str("admin:$admin", .Standard)
         if !std.crypto.ct_eq(auth,"Basic $expected") {
             return std.sys.Net.send(fd, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"DashHog\", charset=\"UTF-8\"\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
@@ -316,6 +357,9 @@ priv fn route(fd: std.os.Fd, base: Server, req: Request) needs { std.sys.Dns, st
             if origin != "http://$host" { return reply(fd,403,"{}")? }
         }
     } else if !std.crypto.ct_eq(auth,"Bearer $admin") {
+        if context {
+            return reply(fd, 401, "{\"detail\":\"Authentication credentials were not provided.\"}")?
+        }
         if !auth.starts_with("Bearer phx_") { return reply(fd,401,"{}")? }
         server.key_hash = std.enc.hex_32(std.crypto.sha256(auth[7..]))
         let raw = pg_query(base.pg,"""

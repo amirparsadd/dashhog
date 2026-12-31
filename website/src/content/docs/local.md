@@ -14,6 +14,7 @@ Install Docker with Compose 2.23.1 or later, OpenSSL and curl. Download `compose
 ```sh
 export DASHHOG_TOKEN="phc_$(openssl rand -hex 24)"
 export DASHHOG_ADMIN_TOKEN="$(openssl rand -hex 32)"
+export DASHHOG_ADMIN_PASSWORD="$(openssl rand -hex 16)"
 export DASHHOG_POSTGRES_PASSWORD="$(openssl rand -hex 32)"
 export DASHHOG_CLICKHOUSE_PASSWORD="$(openssl rand -hex 32)"
 docker compose pull

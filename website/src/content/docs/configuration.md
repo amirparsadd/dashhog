@@ -11,6 +11,7 @@ DashHog reads its environment at startup. After a change, restart the native pro
 | --- | --- |
 | `DASHHOG_TOKEN` | Project token for event capture. Send it as the event’s `api_key`. |
 | `DASHHOG_ADMIN_TOKEN` | Private credential for queries and management. Send it as an HTTP bearer token. |
+| `DASHHOG_ADMIN_PASSWORD` | Optional. Sets the dashboard owner's password for email login at `/login` (PostHog-style session auth). At least 8 characters. When unset, browser login is disabled and only token/Basic access works. Set `DASHHOG_OWNER_EMAIL` (default `owner@dashhog.invalid`) to choose the login email on a fresh install. |
 
 Use separate random values for each token and each database password. Store them outside the checkout. Keep the admin token and database URLs out of client code, logs and support tickets.
 

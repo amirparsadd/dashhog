@@ -6,6 +6,9 @@ image:
 imagePullSecrets: []
 # Defaults to <release>-dashhog-secrets. Supply the Secret separately.
 existingSecret: ""
+# When true, also require DASHHOG_ADMIN_PASSWORD in the Secret to enable
+# dashboard email login at /login.
+adminPasswordEnabled: false
 storageClass: ""
 resources:
   requests:
