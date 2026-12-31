@@ -17,13 +17,21 @@ priv fn run_insight(server: Server, body: str) -> str needs { std.sys.Clock, std
     let query = insight_source(body)
     let kind = trend_text(query, "kind")
     let now = std.sys.Clock.wall()
-    let today = std.time.days_from_civil(std.time.utc(now).date)
+    let utc_today = std.time.days_from_civil(std.time.utc(now).date)
+    let today = if server.tz.is_empty() || server.tz == "UTC" {
+        utc_today
+    } else {
+        let zone = tz_literal(server.tz)
+        let raw = sql(server.db, "SELECT toInt64(toModifiedJulianDay(toString(toDate(toTimeZone(now(), $zone))))) - 40587 FORMAT TabSeparatedRaw") ?? return ""
+        let parsed = std.text.parse_u64(raw.trim()) ?? utc_today.to_u64()
+        parsed.to_i64()
+    }
     if kind == "HogQLQuery" {
-        let .Some(plan) = hog_plan(query,sql_team(server)?,server.team_id,today) else { return "" }
+        let .Some(plan) = hog_plan(query,sql_team(server)?,server.team_id,today,server.tz) else { return "" }
         return hog_response(plan,sql(server.db,plan.sql)?)
     }
     if kind == "LifecycleQuery" || kind == "PathsQuery" || kind == "FunnelsQuery" {
-        let .Some(range) = insight_days(query, today) else { return "" }
+        let .Some(range) = insight_days(query, today, server.tz) else { return "" }
         if kind == "FunnelsQuery" {
             let statement = funnel_statement(query, sql_team(server)?, range)
             if statement.is_empty() { return "" }
@@ -37,7 +45,7 @@ priv fn run_insight(server: Server, body: str) -> str needs { std.sys.Clock, std
         return lifecycle(server, query, range)?
     }
     if kind == "RetentionQuery" {
-        let .Some(plan) = retention_plan(query, sql_team(server)?, today) else { return "" }
+        let .Some(plan) = retention_plan(query, sql_team(server)?, today, server.tz) else { return "" }
         let rows = sql(server.db, plan.statement)?
         return retention_response(plan, decode_counts(rows, (plan.last + 1 - plan.first).to_u64(), plan.lookahead)?)
     }

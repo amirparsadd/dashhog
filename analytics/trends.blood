@@ -100,8 +100,8 @@ test "PostHog filters both events and day buckets" {
 test "PostHog daily weekly and monthly active users" {
     let query = std.json.Value.parse(r#"{"kind":"TrendsQuery","dateRange":{"date_from":"2020-01-09","date_to":"2020-01-20"},"series":[{"kind":"EventsNode","event":"$pageview","math":"dau"},{"kind":"EventsNode","event":"$pageview","math":"weekly_active"},{"kind":"EventsNode","event":"$pageview","math":"monthly_active"}]}"#)?
     let plan = daily_plan(query, 0) ?? fail std.Malformed { at: 0 }
-    assert daily_sql(plan, "team", 0, "").contains("uniqExact")
-    assert daily_sql(plan, "team", 1, "").contains("range(7)")
-    assert daily_sql(plan, "team", 2, "").contains("range(30)")
+    assert daily_sql(plan, "team", 0, "", "UTC").contains("uniqExact")
+    assert daily_sql(plan, "team", 1, "", "UTC").contains("range(7)")
+    assert daily_sql(plan, "team", 2, "", "UTC").contains("range(30)")
     assert day_slots(plan) == 12
 }

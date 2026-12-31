@@ -53,7 +53,7 @@ priv fn path_statement(query: std.json.Value, team: str, range: InsightDays) -> 
         clause.push(if strip { " AND path_item != cutQueryString($literal)" } else { " AND path_item != $literal" })
     }
     let stamp = "toUnixTimestamp64Micro(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC'))"
-    let source = "SELECT ${sql_actor()} AS actor, $stamp AS stamp, JSONExtractString(payload,'event') AS event_name, $item AS cleaned, $grouped AS path_item FROM events_with_people WHERE team_id = '$team' AND (${sql_day()}) BETWEEN ${range.first} AND ${range.last} AND event_name != '$$feature_flag_called' $clause"
+    let source = "SELECT ${sql_actor()} AS actor, $stamp AS stamp, JSONExtractString(payload,'event') AS event_name, $item AS cleaned, $grouped AS path_item FROM events_with_people WHERE team_id = '$team' AND (${sql_day(range.tz)}) BETWEEN ${range.first} AND ${range.last} AND event_name != '$$feature_flag_called' $clause"
     if range.end is .Some(upper) { source.push(" AND stamp<=${upper.ns / 1000}") }
     let actors = "SELECT arraySort(x -> x.1, groupArray((stamp,path_item))) AS path FROM ($source) GROUP BY actor"
     let sessions = "SELECT arrayJoin(arraySplit((x,d) -> d >= 1800000000,path,arrayDifference(path.1))) AS steps FROM ($actors)"

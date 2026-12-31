@@ -130,14 +130,14 @@ priv fn funnel_statement(query: std.json.Value, team: str, range: InsightDays) -
         } else { return "" }
     }
     let stamp = "toUnixTimestamp64Micro(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC'))"
-    let source = "SELECT $actor AS actor,$stamp AS stamp,[${std.text.join(steps,",")}] AS matches,[${std.text.join(gaps,",")}] AS blocked,$prop AS prop,JSONExtractString(payload,'uuid') AS uid FROM events_with_people WHERE team_id='$team' AND (${sql_day()}) BETWEEN ${range.first} AND ${range.last}${sql_properties(trend_field(query,"properties"))}"
+    let source = "SELECT $actor AS actor,$stamp AS stamp,[${std.text.join(steps,",")}] AS matches,[${std.text.join(gaps,",")}] AS blocked,$prop AS prop,JSONExtractString(payload,'uuid') AS uid FROM events_with_people WHERE team_id='$team' AND (${sql_day(range.tz)}) BETWEEN ${range.first} AND ${range.last}${sql_properties(trend_field(query,"properties"))}"
     if actor != sql_actor() { source.push(" AND notEmpty(actor)") }
     if range.start is .Some(lower) { source.push(" AND stamp>=${lower.ns / 1000}") }
     if range.end is .Some(upper) { source.push(" AND stamp<=${upper.ns / 1000}") }
     let weekdays = std.json.decode<Vec<u64>>(trend_field(trend_field(query,"dateRange"),"daysOfWeek").encode()) ?? []
     if !weekdays.is_empty() {
         for day in weekdays { if day < 1 || day > 7 { return "" } }
-        source.push(" AND has(${std.json.encode(weekdays)},positiveModulo((${sql_day()})+3,7)+1)")
+        source.push(" AND has(${std.json.encode(weekdays)},positiveModulo((${sql_day(range.tz)})+3,7)+1)")
     }
     let strict = order == "strict"
     let keep = if strict { "" } else { " WHERE has(matches,1) OR has(blocked,1)" }
