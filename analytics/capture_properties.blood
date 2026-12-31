@@ -47,11 +47,11 @@ priv fn person_event_keys() -> Vec<str> {
 priv fn capture_properties(raw: std.json.Value, props: std.json.Value, event: str) -> std.json.Value {
     let disabled = (props.get("$$process_person_profile") ?? .Null).as_bool() == .Some(false)
     let server = (props.get("$$is_server") ?? .Null).as_bool() == .Some(true)
-    let normalize = event != "$$$$snapshot" && event != "$$$$performance_event"
+    let normalize = event != "$$snapshot" && event != "$$performance_event"
     let alias = normalize && !server && props.get_view("$$os_name") is .Some(_)
     let patch = std.json.object()
     if alias && props.get_view("$$os") is .None { patch.push("$$os", props.get("$$os_name") ?? .Null) }
-    if disabled || event == "$$$$groupidentify" {
+    if disabled || event == "$$groupidentify" {
         return capture_overlay(props, patch.finish(), ["$$set", "$$set_once", "$$unset"])
     }
     let set = raw.get("$$set") ?? .Null

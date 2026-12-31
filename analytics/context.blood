@@ -14,13 +14,13 @@ priv fn default_event_info(events: str) -> EventInfo {
     for line in events.lines() {
         let row = std.json.Value.parse(line) ?? continue
         let name = field(row, "event")
-        if name == "$$$$pageview" { pageview = true }
-        if name == "$$$$screen" { screen = true }
+        if name == "$$pageview" { pageview = true }
+        if name == "$$screen" { screen = true }
         if pageview && screen { break }
     }
     let default_name: Option<str> = if pageview || events.is_empty() {
-        .Some("$$$$pageview")
-    } else if screen { .Some("$$$$screen") } else { .None }
+        .Some("$$pageview")
+    } else if screen { .Some("$$screen") } else { .None }
     EventInfo { pageview, screen, default_name }
 }
 
@@ -98,9 +98,9 @@ priv fn app_context(server: Server, events: str, path: str) -> str needs { std.s
 }
 
 test "default event precedence follows get_default_event_info" {
-    let screen = "{\"event\":\"$$$$screen\"}\n"
-    assert default_event_info("").default_name == .Some("$$$$pageview")
+    let screen = "{\"event\":\"$$screen\"}\n"
+    assert default_event_info("").default_name == .Some("$$pageview")
     assert default_event_info("{\"event\":\"signup\"}").default_name is .None
-    assert default_event_info(screen).default_name == .Some("$$$$screen")
-    assert default_event_info("$screen{\"event\":\"$$$$pageview\"}").default_name == .Some("$$$$pageview")
+    assert default_event_info(screen).default_name == .Some("$$screen")
+    assert default_event_info("$screen{\"event\":\"$$pageview\"}").default_name == .Some("$$pageview")
 }

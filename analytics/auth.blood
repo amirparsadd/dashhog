@@ -198,7 +198,7 @@ priv fn auth_login_page(fd: std.os.Fd, server: Server, req: Request) needs { std
         let presented = cookie_value(req.headers.get("cookie") ?? "", "sessionid")
         let session_user = pg_session_user(server.pg, presented)?
         let context = if session_user.is_empty() {
-            "{\"anonymous\":true,\"run_mode\":\"HOBBY\",\"current_user\":null,\"current_team\":null,\"current_project\":null,\"preflight\":{},\"persisted_feature_flags\":[],\"default_event_name\":\"$$$$pageview\",\"has_pageview\":false,\"has_screen\":false,\"has_person_email\":false,\"homepage\":null,\"posthog_ai_access\":false,\"switched_team\":null,\"project_access_denied\":null}"
+            "{\"anonymous\":true,\"run_mode\":\"HOBBY\",\"current_user\":null,\"current_team\":null,\"current_project\":null,\"preflight\":{},\"persisted_feature_flags\":[],\"default_event_name\":\"$$pageview\",\"has_pageview\":false,\"has_screen\":false,\"has_person_email\":false,\"homepage\":null,\"posthog_ai_access\":false,\"switched_team\":null,\"project_access_denied\":null}"
         } else {
             let session_server = server.clone()
             session_server.user_id = session_user.clone()

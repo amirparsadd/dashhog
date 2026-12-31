@@ -68,14 +68,14 @@ priv fn property_definition_capture_schema() -> str {
             CROSS JOIN LATERAL (SELECT nullif(line,'')::jsonb AS doc) e
             WHERE line<>'' AND octet_length(doc->>'event')<=200 AND doc->>'event'<>'$$$$plugin_metrics'
         ), sources AS (
-            SELECT ord,event,1 AS kind,NULL::int AS idx,props AS attrs FROM events WHERE event<>'$$$$groupidentify'
+            SELECT ord,event,1 AS kind,NULL::int AS idx,props AS attrs FROM events WHERE event<>'$$groupidentify'
             UNION ALL
             SELECT ord,event,2,NULL,props->setter FROM events CROSS JOIN unnest(ARRAY['$$set','$$set_once']) setter
-                WHERE event<>'$$$$groupidentify'
+                WHERE event<>'$$groupidentify'
             UNION ALL
             SELECT ord,event,3,g.group_type_index,props->'$$group_set' FROM events
                 JOIN posthog_grouptypemapping g ON g.project_id=pid AND g.group_type=props->>'$$group_type'
-                WHERE event='$$$$groupidentify' AND jsonb_typeof(props->'$$group_type')='string'
+                WHERE event='$$groupidentify' AND jsonb_typeof(props->'$$group_type')='string'
         ), attrs AS (
             SELECT ord,event,kind,idx,k,v,
                 kind=1 AND NOT starts_with(k,'$$feature/') AND NOT starts_with(k,'$$feature_enrollment/') AS paired

@@ -46,8 +46,8 @@ priv fn person_ingest(pg: Postgres, team: str, events: str) needs { std.sys.Dns,
         if !(trend_field(props,"$$process_person_profile").as_bool() ?? true) { continue }
         let did = field(ev,"distinct_id")
         let kind = field(ev,"event")
-        let source = if kind == "$$$$identify" { trend_field(props,"$$$$anon_distinct_id") }
-            else if kind == "$$$$create_alias" || kind == "$$$$merge_dangerously" { trend_field(props,"alias") }
+        let source = if kind == "$$identify" { trend_field(props,"$$anon_distinct_id") }
+            else if kind == "$$create_alias" || kind == "$$merge_dangerously" { trend_field(props,"alias") }
             else { std.json.Value.Null }
         let other = if source.is_number() { source.encode() } else { source.as_str() ?? "" }
         if other.contains("\u{0}") { other = "" }
@@ -117,12 +117,12 @@ priv fn person_migrations() -> str {
             seen := (ev->>'timestamp')::timestamptz;
             other := item->>1;
             link := coalesce(other<>did AND person_mergeable(other) AND person_mergeable(did),false);
-            identify := coalesce(link OR (kind='$$$$identify' AND person_mergeable(did) AND (other='' OR person_mergeable(other))),false);
+            identify := coalesce(link OR (kind='$$identify' AND person_mergeable(did) AND (other='' OR person_mergeable(other))),false);
             SELECT person_id INTO target FROM posthog_persondistinctid WHERE team_id=tid AND distinct_id=did;
             IF link THEN
                 SELECT p.* INTO src FROM posthog_person p JOIN posthog_persondistinctid d
                     ON (p.team_id,p.id)=(d.team_id,d.person_id) WHERE d.team_id=tid AND d.distinct_id=other;
-                IF src.is_identified AND kind<>'$$$$merge_dangerously' THEN
+                IF src.is_identified AND kind<>'$$merge_dangerously' THEN
                     link := false;
                 ELSIF target IS NULL THEN
                     target := src.id;
@@ -159,7 +159,7 @@ priv fn person_migrations() -> str {
             IF link THEN
                 INSERT INTO posthog_persondistinctid VALUES(tid,other,target) ON CONFLICT DO NOTHING;
             END IF;
-            IF kind IN ('$$$$exception','$$$$heatmap') THEN props := '{}'; END IF;
+            IF kind IN ('$$exception','$$$$heatmap') THEN props := '{}'; END IF;
             once_props := CASE WHEN jsonb_typeof(props->'$$set_once')='object' THEN props->'$$set_once' ELSE '{}' END;
             set_props := CASE WHEN jsonb_typeof(props->'$$set')='object' THEN props->'$$set' ELSE '{}' END;
             removed := props->'$$unset';

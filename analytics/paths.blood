@@ -20,8 +20,8 @@ priv fn path_statement(query: std.json.Value, team: str, range: InsightDays) -> 
     let types = std.json.decode<Vec<str>>(trend_field(filter, "includeEventTypes").encode()) ?? []
     let conditions: Vec<str> = []
     for kind in types {
-        if kind == "$$$$pageview" { conditions.push("event_name = '$$$$pageview'") }
-        else if kind == "$$$$screen" { conditions.push("event_name = '$$$$screen'") }
+        if kind == "$$pageview" { conditions.push("event_name = '$$pageview'") }
+        else if kind == "$$screen" { conditions.push("event_name = '$$screen'") }
         else if kind == "custom_event" { conditions.push("NOT startsWith(event_name,'$$')") }
         else { return "" }
     }
@@ -30,7 +30,7 @@ priv fn path_statement(query: std.json.Value, team: str, range: InsightDays) -> 
     let strip = trend_field(filter, "stripQueryString") == (.Bool { value: true })
     let url = "JSONExtractString(payload,'properties','$$current_url')"
     if strip { url = "cutQueryString($url)" }
-    let item = "multiIf(event_name='$$$$pageview',if(length($url)>1 AND endsWith($url,'/'),substring($url,1,length($url)-1),$url),event_name='$$$$screen',JSONExtractString(payload,'properties','$$screen_name'),event_name)"
+    let item = "multiIf(event_name='$$pageview',if(length($url)>1 AND endsWith($url,'/'),substring($url,1,length($url)-1),$url),event_name='$$screen',JSONExtractString(payload,'properties','$$screen_name'),event_name)"
     // paths_events_query applies local regex replacements in order, then
     // picks a matching wildcard grouping before exclusions and compaction.
     for i in 0..cleaning.len() {
@@ -53,7 +53,7 @@ priv fn path_statement(query: std.json.Value, team: str, range: InsightDays) -> 
         clause.push(if strip { " AND path_item != cutQueryString($literal)" } else { " AND path_item != $literal" })
     }
     let stamp = "toUnixTimestamp64Micro(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC'))"
-    let source = "SELECT ${sql_actor()} AS actor, $stamp AS stamp, JSONExtractString(payload,'event') AS event_name, $item AS cleaned, $grouped AS path_item FROM events_with_people WHERE team_id = '$team' AND (${sql_day(range.tz)}) BETWEEN ${range.first} AND ${range.last} AND event_name != '$$$$feature_flag_called' $clause"
+    let source = "SELECT ${sql_actor()} AS actor, $stamp AS stamp, JSONExtractString(payload,'event') AS event_name, $item AS cleaned, $grouped AS path_item FROM events_with_people WHERE team_id = '$team' AND (${sql_day(range.tz)}) BETWEEN ${range.first} AND ${range.last} AND event_name != '$$feature_flag_called' $clause"
     if range.end is .Some(upper) { source.push(" AND stamp<=${upper.ns / 1000}") }
     let actors = "SELECT arraySort(x -> x.1, groupArray((stamp,path_item))) AS path FROM ($source) GROUP BY actor"
     let sessions = "SELECT arrayJoin(arraySplit((x,d) -> d >= 1800000000,path,arrayDifference(path.1))) AS steps FROM ($actors)"
