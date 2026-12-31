@@ -151,8 +151,11 @@ priv fn experiment_winsor_bound(level: std.json.Value, value_expr: str, ignore_z
     .Some("quantileExact(${std.json.encode(pct)})($over)")
 }
 
-// cuped_config.py: experiment `cuped` dict wins, lookback clamped to [1, 30]
-// with invalid values falling back to 14 (no team defaults exist here).
+// cuped_config.py resolve_experiment_cuped_config (89-113) and
+// _resolve_lookback_days (40-48): precedence experiment > team default >
+// hardcoded. A present `enabled` (even false) overrides the team default; a
+// non-object `cuped` counts as unset; lookback is clamped to [1, 30] with
+// invalid values falling through experiment -> team -> 14.
 @derive(Copy)
 priv struct ExperimentCupedConfig {
     priv enabled: bool
@@ -166,12 +169,65 @@ priv fn experiment_cuped_lookback(value: std.json.Value, fallback: u64) -> u64 {
     if days < 1 { 1 } else if days > 30 { 30 } else { days.to_u64() }
 }
 
-priv fn experiment_cuped_config(config: std.json.Value, supported: bool) -> ExperimentCupedConfig {
+priv fn experiment_cuped_config_with_defaults(config: std.json.Value, supported: bool, defaults: ExperimentTeamDefaults) -> ExperimentCupedConfig {
     let disabled = ExperimentCupedConfig { enabled: false, lookback_days: 14 }
     if !supported { return disabled }
-    let cuped = trend_field(config, "cuped")
-    if !(trend_field(cuped, "enabled").as_bool() ?? false) { return disabled }
-    ExperimentCupedConfig { enabled: true, lookback_days: experiment_cuped_lookback(trend_field(cuped, "lookback_days"), 14) }
+    let raw = trend_field(config, "cuped")
+    let cuped = if raw.is_object() { raw } else { std.json.Value.Null }
+    let enabled = if cuped.get_view("enabled") is .Some(_) {
+        trend_field(cuped, "enabled").as_bool() ?? false
+    } else { defaults.cuped_enabled }
+    if !enabled { return disabled }
+    ExperimentCupedConfig { enabled: true, lookback_days: experiment_cuped_lookback(trend_field(cuped, "lookback_days"), defaults.cuped_lookback_days) }
+}
+
+priv fn experiment_cuped_config(config: std.json.Value, supported: bool) -> ExperimentCupedConfig {
+    experiment_cuped_config_with_defaults(config, supported, experiment_hardcoded_team_defaults())
+}
+
+// Team defaults as stored by pg_experiment_team_config below, shaped
+// {cuped_enabled, cuped_lookback_days, sequential:{...}} with upstream
+// column names/defaults (team_experiments_config.py:99-147): an unset or
+// invalid team lookback resolves to 14 (clamped to [1, 30]) and an unset or
+// invalid team tuning to 5000 (range [1, 1e9]).
+priv fn experiment_team_defaults_from_value(value: std.json.Value) -> ExperimentTeamDefaults {
+    let raw_seq = trend_field(value, "sequential")
+    let seq = if raw_seq.is_object() { raw_seq } else { std.json.Value.Null }
+    ExperimentTeamDefaults {
+        cuped_enabled: trend_field(value, "cuped_enabled").as_bool() ?? false
+        cuped_lookback_days: experiment_cuped_lookback(trend_field(value, "cuped_lookback_days"), 14)
+        sequential_enabled: trend_field(seq, "sequential_testing_enabled").as_bool() ?? false
+        sequential_tuning: experiment_setting(seq, "sequential_tuning_parameter", 1.0, 1000000000.0, 5000.0)
+    }
+}
+
+// Orchestrator: interpolate ${team_config_migrations()} into pg_migrations()
+// in postgres_migrations.blood (after ${action_migrations()}).
+priv fn team_config_migrations() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS dashhog.experiment_team_config (
+        team_id bigint PRIMARY KEY REFERENCES dashhog.posthog_team ON DELETE CASCADE,
+        cuped_enabled boolean NOT NULL DEFAULT false,
+        cuped_lookback_days smallint CHECK (cuped_lookback_days IS NULL OR cuped_lookback_days BETWEEN 1 AND 30),
+        sequential jsonb NOT NULL DEFAULT '{"sequential_testing_enabled":false,"sequential_tuning_parameter":null}',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    """
+}
+
+// Seed-on-first-read, mirroring upstream get_or_create_team_extension for
+// TeamExperimentsConfig (experiment_query_runner.py _team_experiments_config):
+// the row is created with the model defaults above, never from the request.
+// team_id is the team UUID, as in the other experiment_api pg_query calls.
+priv fn pg_experiment_team_config(pg: Postgres, team_id: str) -> ExperimentTeamDefaults needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    let _ = pg_query(pg, "INSERT INTO dashhog.experiment_team_config(team_id) SELECT t.id FROM dashhog.posthog_team t WHERE t.uuid=$$1 ON CONFLICT (team_id) DO NOTHING", [team_id.clone()])?
+    let row = pg_query(pg, """
+        SELECT jsonb_build_object('cuped_enabled',c.cuped_enabled,'cuped_lookback_days',c.cuped_lookback_days,'sequential',c.sequential)
+        FROM dashhog.experiment_team_config c JOIN dashhog.posthog_team t ON t.id=c.team_id WHERE t.uuid=$$1
+    """, [team_id.clone()])?
+    if row.is_empty() { return experiment_hardcoded_team_defaults() }
+    experiment_team_defaults_from_value(std.json.Value.parse(row) ?? fail std.Malformed { at: 0 })
 }
 
 priv fn experiment_variant_keys(doc: std.json.Value) -> Vec<str> {
@@ -326,8 +382,8 @@ priv fn experiment_baseline_key(config: std.json.Value, keys: Vec<str>) -> str {
 
 // The 400s experiment_report emits, checked before a parts build so the
 // breakdown assembly can reuse the same responses.
-priv fn experiment_api_reportable(arms: Vec<ExperimentApiArm>, config: std.json.Value) -> Option<PgResponse> {
-    let settings = experiment_settings(config)
+priv fn experiment_api_reportable_with_defaults(arms: Vec<ExperimentApiArm>, config: std.json.Value, defaults: ExperimentTeamDefaults) -> Option<PgResponse> {
+    let settings = experiment_settings_with_defaults(config, defaults)
     if settings.level == 0.0 || settings.level == 1.0 {
         return pg_response(400, r#"{"detail":"Alpha and credible interval level must be strictly between zero and one."}"#)
     }
@@ -341,6 +397,10 @@ priv fn experiment_api_reportable(arms: Vec<ExperimentApiArm>, config: std.json.
     pg_response(400, "{\"code\":\"no_data\",\"detail\":$detail}")
 }
 
+priv fn experiment_api_reportable(arms: Vec<ExperimentApiArm>, config: std.json.Value) -> Option<PgResponse> {
+    experiment_api_reportable_with_defaults(arms, config, experiment_hardcoded_team_defaults())
+}
+
 priv struct ExperimentApiParts {
     priv baseline: str
     priv variants: Vec<str>
@@ -350,8 +410,8 @@ priv fn experiment_api_sample(arm: ExperimentApiArm) -> ExperimentSample {
     ExperimentSample { n: arm.number_of_samples.to_f64(), sum: arm.sum, squares: arm.sum_squares }
 }
 
-priv fn experiment_api_parts(arms: Vec<ExperimentApiArm>, config: std.json.Value, mode: str, binary: bool, nu: f64) -> ExperimentApiParts {
-    let settings = experiment_settings(config)
+priv fn experiment_api_parts_with_defaults(arms: Vec<ExperimentApiArm>, config: std.json.Value, mode: str, binary: bool, nu: f64, defaults: ExperimentTeamDefaults) -> ExperimentApiParts {
+    let settings = experiment_settings_with_defaults(config, defaults)
     let keys: Vec<str> = []
     for arm in arms { keys.push(arm.key.clone()) }
     let key = experiment_baseline_key(config, keys)
@@ -395,6 +455,10 @@ priv fn experiment_api_parts(arms: Vec<ExperimentApiArm>, config: std.json.Value
         variants.push("{$fields,$inference}")
     }
     ExperimentApiParts { baseline: base, variants }
+}
+
+priv fn experiment_api_parts(arms: Vec<ExperimentApiArm>, config: std.json.Value, mode: str, binary: bool, nu: f64) -> ExperimentApiParts {
+    experiment_api_parts_with_defaults(arms, config, mode, binary, nu, experiment_hardcoded_team_defaults())
 }
 
 // utils.py aggregate_variants_across_breakdowns over the additive fields;
@@ -460,16 +524,16 @@ priv fn experiment_breakdown_rows(rows: Vec<ExperimentApiArm>, keys: Vec<str>) -
     filled
 }
 
-priv fn experiment_api_response(rows: Vec<ExperimentApiArm>, keys: Vec<str>, config: std.json.Value, mode: str,
-                                binary: bool, nu: f64, overall_quantile: bool) -> Option<PgResponse> {
+priv fn experiment_api_response_with_defaults(rows: Vec<ExperimentApiArm>, keys: Vec<str>, config: std.json.Value, mode: str,
+                                binary: bool, nu: f64, overall_quantile: bool, defaults: ExperimentTeamDefaults) -> Option<PgResponse> {
     let source = if rows.is_empty() {
         let zeros: Vec<ExperimentApiArm> = []
         for key in keys { zeros.push(experiment_zero_api_arm(key, [])) }
         zeros
     } else { rows.clone() }
     let overall = experiment_aggregate_api_arms(source, overall_quantile)
-    if experiment_api_reportable(overall, config) is .Some(bad) { return .Some(bad) }
-    let parts = experiment_api_parts(overall, config, mode, binary, nu)
+    if experiment_api_reportable_with_defaults(overall, config, defaults) is .Some(bad) { return .Some(bad) }
+    let parts = experiment_api_parts_with_defaults(overall, config, mode, binary, nu, defaults)
     let rows_joined = std.text.join(parts.variants, ",")
     let body = "{\"kind\":\"ExperimentQuery\",\"is_precomputed\":false,\"baseline\":${parts.baseline},\"variant_results\":[$rows_joined]}"
     let filled = experiment_breakdown_rows(source, keys)
@@ -484,7 +548,7 @@ priv fn experiment_api_response(rows: Vec<ExperimentApiArm>, keys: Vec<str>, con
             for row in filled {
                 if row.breakdown == tuple { group.push(row.clone()) }
             }
-            let group_parts = experiment_api_parts(group, config, mode, binary, nu)
+            let group_parts = experiment_api_parts_with_defaults(group, config, mode, binary, nu, defaults)
             let joined = std.text.join(group_parts.variants, ",")
             entries.push("{\"breakdown_value\":${std.json.encode(tuple.clone())},\"baseline\":${group_parts.baseline},\"variants\":[$joined]}")
         }
@@ -495,7 +559,13 @@ priv fn experiment_api_response(rows: Vec<ExperimentApiArm>, keys: Vec<str>, con
     pg_response(200, body)
 }
 
+priv fn experiment_api_response(rows: Vec<ExperimentApiArm>, keys: Vec<str>, config: std.json.Value, mode: str,
+                                binary: bool, nu: f64, overall_quantile: bool) -> Option<PgResponse> {
+    experiment_api_response_with_defaults(rows, keys, config, mode, binary, nu, overall_quantile, experiment_hardcoded_team_defaults())
+}
+
 priv fn experiment_results(server: Server, doc: std.json.Value, requested: std.json.Value) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let team_defaults = pg_experiment_team_config(server.pg, server.instance.team)?
     let team = sql_team(server)?
     let key = sql_text(trend_text(doc,"feature_flag_key"))
     let start = sql_text(trend_text(doc,"start_date"))
@@ -509,20 +579,20 @@ priv fn experiment_results(server: Server, doc: std.json.Value, requested: std.j
     let kind = trend_text(metric,"metric_type")
     if kind=="ratio" {
         if !direct { return pg_response(400,"{}") }
-        return experiment_ratio_results(server,doc,metric)?
+        return experiment_ratio_results(server,doc,metric,team_defaults)?
     }
     if kind=="quantile" {
         if !direct { return pg_response(400,"{}") }
-        return experiment_quantile_results(server,doc,metric)?
+        return experiment_quantile_results(server,doc,metric,team_defaults)?
     }
     if kind!="mean" && !kind.is_empty() { return pg_response(400,"{}") }
     let specs = experiment_breakdown_specs(trend_field(metric,"breakdownFilter")) ?? return pg_response(400,"{}")
     let winsor = !trend_field(metric,"lower_bound_percentile").is_null() || !trend_field(metric,"upper_bound_percentile").is_null()
     let threshold = trend_field(metric,"threshold")
-    let cuped = experiment_cuped_config(trend_field(doc,"stats_config"), threshold.is_null())
+    let cuped = experiment_cuped_config_with_defaults(trend_field(doc,"stats_config"), threshold.is_null(), team_defaults)
     if direct && (!specs.is_empty() || winsor || cuped.enabled) {
         if winsor && !threshold.is_null() { return pg_response(400,"{}") }
-        return experiment_extended_mean_results(server,doc,metric,specs,winsor,cuped)?
+        return experiment_extended_mean_results(server,doc,metric,specs,winsor,cuped,team_defaults)?
     }
     if (!math.is_empty() && math!="total" && math!="dau") || !specs.is_empty() || winsor { return pg_response(400,"{}") }
     let window = trend_field(metric,"conversion_window")
@@ -568,7 +638,7 @@ priv fn experiment_results(server: Server, doc: std.json.Value, requested: std.j
     """,[doc.encode(),rows.encode()])?
     if !direct { return pg_response(200,"{\"variants\":$answer}") }
     let arms = std.json.decode<Vec<ExperimentArm>>(answer) ?? fail std.Malformed { at: 0 }
-    experiment_report(arms, trend_field(doc, "stats_config"), !threshold.is_null())
+    experiment_report_with_defaults(arms, trend_field(doc, "stats_config"), !threshold.is_null(), team_defaults)
 }
 
 // Mean metrics with breakdowns, winsorization or CUPED. Breakdown values
@@ -579,7 +649,7 @@ priv fn experiment_results(server: Server, doc: std.json.Value, requested: std.j
 // exposures before the experiment start never count (cuped_config.py,
 // experiment_cuped_query_builder.py). Aggregating the per-breakdown arms
 // here matches aggregate_variants_across_breakdowns upstream.
-priv fn experiment_extended_mean_results(server: Server, doc: std.json.Value, metric: std.json.Value, specs: Vec<ExperimentBreakdownSpec>, winsor: bool, cuped: ExperimentCupedConfig) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+priv fn experiment_extended_mean_results(server: Server, doc: std.json.Value, metric: std.json.Value, specs: Vec<ExperimentBreakdownSpec>, winsor: bool, cuped: ExperimentCupedConfig, defaults: ExperimentTeamDefaults) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed } {
     let team = sql_team(server)?
     let key = sql_text(trend_text(doc,"feature_flag_key"))
     let start = sql_text(trend_text(doc,"start_date"))
@@ -649,7 +719,7 @@ priv fn experiment_extended_mean_results(server: Server, doc: std.json.Value, me
     let data = trend_field(std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 },"data")
     let rows: Vec<ExperimentApiArm> = []
     for i in 0..data.len() { rows.push(experiment_api_arm(data.at(i) ?? .Null, specs.len(), mode)) }
-    experiment_api_response(rows, experiment_variant_keys(doc), trend_field(doc,"stats_config"), mode, binary, 0.0, false)
+    experiment_api_response_with_defaults(rows, experiment_variant_keys(doc), trend_field(doc,"stats_config"), mode, binary, 0.0, false, defaults)
 }
 
 // Ratio metrics (experiment_ratio_query_builder.py): per-entity numerator
@@ -657,7 +727,7 @@ priv fn experiment_extended_mean_results(server: Server, doc: std.json.Value, me
 // supports, aggregated with their cross product for the delta-method
 // variance. Outlier handling on either side winsorizes that side against
 // its own pooled bounds, per breakdown group when broken down.
-priv fn experiment_ratio_results(server: Server, doc: std.json.Value, metric: std.json.Value) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+priv fn experiment_ratio_results(server: Server, doc: std.json.Value, metric: std.json.Value, defaults: ExperimentTeamDefaults) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed } {
     let team = sql_team(server)?
     let key = sql_text(trend_text(doc,"feature_flag_key"))
     let start = sql_text(trend_text(doc,"start_date"))
@@ -731,7 +801,7 @@ priv fn experiment_ratio_results(server: Server, doc: std.json.Value, metric: st
     let data = trend_field(std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 },"data")
     let rows: Vec<ExperimentApiArm> = []
     for i in 0..data.len() { rows.push(experiment_api_arm(data.at(i) ?? .Null, specs.len(), "ratio")) }
-    experiment_api_response(rows, experiment_variant_keys(doc), trend_field(doc,"stats_config"), "ratio", false, 0.0, false)
+    experiment_api_response_with_defaults(rows, experiment_variant_keys(doc), trend_field(doc,"stats_config"), "ratio", false, 0.0, false, defaults)
 }
 
 // Quantile metrics (experiment_quantile_query_builder.py): quantilesExact
@@ -748,7 +818,7 @@ priv fn experiment_quantile_levels_sql(nu: f64) -> str {
     "quantilesExact(${std.json.encode(nu)},${std.text.join(levels,",")})(value)"
 }
 
-priv fn experiment_quantile_results(server: Server, doc: std.json.Value, metric: std.json.Value) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed } {
+priv fn experiment_quantile_results(server: Server, doc: std.json.Value, metric: std.json.Value, defaults: ExperimentTeamDefaults) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed } {
     let team = sql_team(server)?
     let key = sql_text(trend_text(doc,"feature_flag_key"))
     let start = sql_text(trend_text(doc,"start_date"))
@@ -823,7 +893,7 @@ priv fn experiment_quantile_results(server: Server, doc: std.json.Value, metric:
     let data = trend_field(std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 },"data")
     let rows: Vec<ExperimentApiArm> = []
     for i in 0..data.len() { rows.push(experiment_api_arm(data.at(i) ?? .Null, specs.len(), "quantile")) }
-    experiment_api_response(rows, experiment_variant_keys(doc), trend_field(doc,"stats_config"), "quantile", false, nu, has_bd)
+    experiment_api_response_with_defaults(rows, experiment_variant_keys(doc), trend_field(doc,"stats_config"), "quantile", false, nu, has_bd, defaults)
 }
 
 priv fn experiment_list(server: Server, req: Request, family: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
@@ -1085,4 +1155,66 @@ test "PostHog experiment breakdown ratio and CUPED response shapes" {
     let excluded_config = std.json.Value.parse(r#"{"baseline_variant_key":"control"}"#)?
     let excluded = experiment_api_response([experiment_test_arm("test", [], 100, 10.0, 20.0)], ["test"], excluded_config, "mean", false, 0.0, false) ?? fail std.Malformed { at: 0 }
     assert excluded.status == 400 && excluded.body.contains("\"code\":\"no_data\"")
+}
+
+// hogql_queries/test/test_cuped_config.py::test_get_cuped_config_priority
+// (22-38), uses_experiment_lookback_days (41-48), default lookback when the
+// team enables (51-54), team default ignored when unsupported (57-60),
+// disabled for threshold metrics (73-76) and lookback resolution (91-130),
+// against cuped_config.py resolve_experiment_cuped_config (89-113) and
+// _resolve_lookback_days (40-48).
+test "PostHog experiment CUPED team defaults apply only when the experiment omits them" {
+    let team_on = ExperimentTeamDefaults { cuped_enabled: true, cuped_lookback_days: 10, sequential_enabled: false, sequential_tuning: 5000.0 }
+    let team_off = ExperimentTeamDefaults { cuped_enabled: false, cuped_lookback_days: 14, sequential_enabled: false, sequential_tuning: 5000.0 }
+    for cfg in [std.json.Value.Null,
+                std.json.Value.parse(r#"{"cuped":{}}"#)?,
+                std.json.Value.parse(r#"{"method":"bayesian"}"#)?,
+                std.json.Value.parse(r#"{"cuped":null}"#)?,
+                std.json.Value.parse(r#"{"cuped":["enabled"]}"#)?] {
+        let resolved = experiment_cuped_config_with_defaults(cfg, true, team_on)
+        assert resolved.enabled && resolved.lookback_days == 10
+    }
+    let explicit = experiment_cuped_config_with_defaults(std.json.Value.parse(r#"{"cuped":{"enabled":true,"lookback_days":7}}"#)?, true, team_off)
+    assert explicit.enabled && explicit.lookback_days == 7
+    let explicit_on = experiment_cuped_config_with_defaults(std.json.Value.parse(r#"{"cuped":{"enabled":true}}"#)?, true, team_off)
+    assert explicit_on.enabled && explicit_on.lookback_days == 14
+    let opted_out = experiment_cuped_config_with_defaults(std.json.Value.parse(r#"{"cuped":{"enabled":false}}"#)?, true, team_on)
+    assert !opted_out.enabled && opted_out.lookback_days == 14
+    let unsupported = experiment_cuped_config_with_defaults(.Null, false, team_on)
+    assert !unsupported.enabled
+    let team_seven = ExperimentTeamDefaults { cuped_enabled: true, cuped_lookback_days: 7, sequential_enabled: false, sequential_tuning: 5000.0 }
+    let exp_wins = experiment_cuped_config_with_defaults(std.json.Value.parse(r#"{"cuped":{"enabled":true,"lookback_days":21}}"#)?, true, team_seven)
+    assert exp_wins.enabled && exp_wins.lookback_days == 21
+    let invalid_exp = experiment_cuped_config_with_defaults(std.json.Value.parse(r#"{"cuped":{"enabled":true,"lookback_days":"abc"}}"#)?, true, team_seven)
+    assert invalid_exp.enabled && invalid_exp.lookback_days == 7
+    let clamped_from_value = experiment_team_defaults_from_value(std.json.Value.parse(r#"{"cuped_enabled":true,"cuped_lookback_days":1000}"#)?)
+    assert clamped_from_value.cuped_enabled && clamped_from_value.cuped_lookback_days == 30
+    let invalid_team = experiment_team_defaults_from_value(std.json.Value.parse(r#"{"cuped_enabled":true,"cuped_lookback_days":"not-a-number"}"#)?)
+    assert invalid_team.cuped_lookback_days == 14
+    let clamped_low_team = experiment_team_defaults_from_value(std.json.Value.parse(r#"{"cuped_enabled":true,"cuped_lookback_days":0}"#)?)
+    assert clamped_low_team.cuped_lookback_days == 1
+}
+
+// utils.py _resolve_sequential_settings (640-666): experiment > team >
+// hardcoded, explicit false opts out of a team true, and an invalid/absent
+// tuning falls back to the validated team tuning then 5000.
+test "PostHog experiment sequential team defaults apply only when the experiment omits them" {
+    let team = ExperimentTeamDefaults { cuped_enabled: false, cuped_lookback_days: 14, sequential_enabled: true, sequential_tuning: 1000.0 }
+    let inherited = experiment_settings_with_defaults(std.json.Value.parse(r#"{"method":"frequentist"}"#)?, team)
+    assert inherited.sequential && inherited.tuning == 1000.0
+    let opted_out = experiment_settings_with_defaults(std.json.Value.parse(r#"{"method":"frequentist","frequentist":{"sequential_testing_enabled":false}}"#)?, team)
+    assert !opted_out.sequential && opted_out.tuning == 1000.0
+    let exp_tuning = experiment_settings_with_defaults(std.json.Value.parse(r#"{"method":"frequentist","frequentist":{"sequential_tuning_parameter":2000}}"#)?, team)
+    assert exp_tuning.sequential && exp_tuning.tuning == 2000.0
+    let invalid_exp_tuning = experiment_settings_with_defaults(std.json.Value.parse(r#"{"method":"frequentist","frequentist":{"sequential_tuning_parameter":-1}}"#)?, team)
+    assert invalid_exp_tuning.sequential && invalid_exp_tuning.tuning == 1000.0
+    let bayes = experiment_settings_with_defaults(.Null, team)
+    assert !bayes.frequentist && !bayes.sequential
+    let plain = experiment_settings(std.json.Value.parse(r#"{"method":"frequentist"}"#)?)
+    assert !plain.sequential && plain.tuning == 5000.0
+    let stored = experiment_team_defaults_from_value(std.json.Value.parse(r#"{"sequential":{"sequential_testing_enabled":true,"sequential_tuning_parameter":0}}"#)?)
+    assert stored.sequential_enabled && stored.sequential_tuning == 5000.0
+    let migrations = team_config_migrations()
+    assert migrations.contains("experiment_team_config") && migrations.contains("cuped_enabled")
+        && migrations.contains("cuped_lookback_days") && migrations.contains("sequential")
 }

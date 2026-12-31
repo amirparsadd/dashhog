@@ -17,17 +17,47 @@ priv fn experiment_setting(config: std.json.Value, key: str, low: f64, high: f64
     if n >= low && n <= high { n } else { fallback }
 }
 
-priv fn experiment_settings(config: std.json.Value) -> ExperimentSettings {
+// Team (project) experiment defaults, mirroring upstream
+// TeamExperimentsConfig (products/experiments/backend/models/
+// team_experiments_config.py:99-147): default_cuped_enabled (default false),
+// default_cuped_lookback_days (null, 1-30), default_sequential_testing_enabled
+// (default false) and default_sequential_tuning_parameter (null, 1-1e9). The
+// lookback/tuning fields here are already resolved against the hardcoded
+// fallbacks (14 days, 5000), so resolution never needs an "unset" sentinel.
+@derive(Copy)
+priv struct ExperimentTeamDefaults {
+    priv cuped_enabled: bool
+    priv cuped_lookback_days: u64
+    priv sequential_enabled: bool
+    priv sequential_tuning: f64
+}
+
+priv fn experiment_hardcoded_team_defaults() -> ExperimentTeamDefaults {
+    ExperimentTeamDefaults { cuped_enabled: false, cuped_lookback_days: 14, sequential_enabled: false, sequential_tuning: 5000.0 }
+}
+
+// utils.py _resolve_sequential_settings (640-666) and resolve_frequentist_settings
+// (703-722): precedence experiment > team default > hardcoded. An experiment
+// value that is present (even false) wins over the team default; an absent or
+// invalid tuning falls back to the validated team tuning, then 5000.
+priv fn experiment_settings_with_defaults(config: std.json.Value, defaults: ExperimentTeamDefaults) -> ExperimentSettings {
     let frequentist = trend_text(config, "method") == "frequentist"
     let options = trend_field(config, if frequentist { "frequentist" } else { "bayesian" })
     let level = if frequentist { experiment_setting(options, "alpha", 0.0, 1.0, 0.05) }
         else { experiment_setting(options, "ci_level", 0.0, 1.0, 0.95) }
+    let sequential_enabled = if options.get_view("sequential_testing_enabled") is .Some(_) {
+        trend_field(options, "sequential_testing_enabled").as_bool() ?? false
+    } else { defaults.sequential_enabled }
     ExperimentSettings {
         frequentist, level,
         absolute: trend_text(options, "difference_type") == "ABSOLUTE"
-        sequential: frequentist && (trend_field(options, "sequential_testing_enabled").as_bool() ?? false)
-        tuning: experiment_setting(options, "sequential_tuning_parameter", 1.0, 1000000000.0, 5000.0)
+        sequential: frequentist && sequential_enabled
+        tuning: experiment_setting(options, "sequential_tuning_parameter", 1.0, 1000000000.0, defaults.sequential_tuning)
     }
+}
+
+priv fn experiment_settings(config: std.json.Value) -> ExperimentSettings {
+    experiment_settings_with_defaults(config, experiment_hardcoded_team_defaults())
 }
 
 @derive(Copy)
@@ -166,8 +196,8 @@ priv fn experiment_inference_fields(result: Option<ExperimentInference>, frequen
     "$fields,\"significant\":$significant"
 }
 
-priv fn experiment_report(arms: Vec<ExperimentArm>, config: std.json.Value, binary: bool) -> Option<PgResponse> {
-    let settings = experiment_settings(config)
+priv fn experiment_report_with_defaults(arms: Vec<ExperimentArm>, config: std.json.Value, binary: bool, defaults: ExperimentTeamDefaults) -> Option<PgResponse> {
+    let settings = experiment_settings_with_defaults(config, defaults)
     if settings.level == 0.0 || settings.level == 1.0 {
         return pg_response(400, r#"{"detail":"Alpha and credible interval level must be strictly between zero and one."}"#)
     }
@@ -198,6 +228,10 @@ priv fn experiment_report(arms: Vec<ExperimentArm>, config: std.json.Value, bina
     }
     let rows = std.text.join(variants, ",")
     pg_response(200, "{\"kind\":\"ExperimentQuery\",\"is_precomputed\":false,\"baseline\":{$base},\"variant_results\":[$rows]}")
+}
+
+priv fn experiment_report(arms: Vec<ExperimentArm>, config: std.json.Value, binary: bool) -> Option<PgResponse> {
+    experiment_report_with_defaults(arms, config, binary, experiment_hardcoded_team_defaults())
 }
 
 // --- Baseline-aware relative effects (stats/shared/utils.py) -----------------
