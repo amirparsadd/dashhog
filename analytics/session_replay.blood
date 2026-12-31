@@ -1,0 +1,377 @@
+namespace dashhog
+
+// products/session_replay/backend/presentation/views/recordings.py,
+// recording_serializers.py and models/session_recording.py, plus the Rust
+// capture replay validation in rust/capture/src/events/recordings.rs at
+// verify/posthog.rev. Snapshot payloads are stored as ordered chunks in
+// PostgreSQL here; upstream keeps them in object storage (out of scope).
+
+priv fn session_replay_migrations() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS dashhog.session_recording (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        team_id bigint NOT NULL REFERENCES dashhog.posthog_team ON DELETE CASCADE,
+        session_id varchar(70) NOT NULL,
+        distinct_id varchar(400),
+        start_time timestamptz, end_time timestamptz,
+        snapshot_count bigint NOT NULL DEFAULT 0,
+        size_bytes bigint NOT NULL DEFAULT 0,
+        snapshot_source varchar(200), snapshot_library varchar(200),
+        start_url varchar(512),
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (team_id, session_id)
+    );
+    CREATE INDEX IF NOT EXISTS session_recording_team_start
+        ON dashhog.session_recording(team_id, start_time DESC, session_id);
+    CREATE INDEX IF NOT EXISTS session_recording_team_distinct
+        ON dashhog.session_recording(team_id, distinct_id);
+    CREATE TABLE IF NOT EXISTS dashhog.session_recording_chunk (
+        recording_id uuid NOT NULL REFERENCES dashhog.session_recording ON DELETE CASCADE,
+        window_id varchar(1024) NOT NULL,
+        seq bigint NOT NULL,
+        event_uuid uuid NOT NULL,
+        chunk_time timestamptz,
+        data text NOT NULL,
+        size_bytes bigint NOT NULL DEFAULT 0,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (recording_id, window_id, seq),
+        UNIQUE (recording_id, window_id, event_uuid)
+    );
+    CREATE INDEX IF NOT EXISTS session_recording_chunk_order
+        ON dashhog.session_recording_chunk(recording_id, chunk_time, window_id, seq);
+    CREATE OR REPLACE FUNCTION dashhog.session_recording_ingest(tid bigint, batch text)
+    RETURNS void LANGUAGE plpgsql SET search_path=dashhog AS $$ingest$$
+    DECLARE line text; item jsonb; rid uuid; added bigint;
+    BEGIN
+        FOR line IN SELECT unnest(string_to_array(batch, E'\n')) LOOP
+            item := line::jsonb;
+            INSERT INTO dashhog.session_recording
+                (team_id, session_id, distinct_id, start_time, end_time, snapshot_source, snapshot_library, start_url)
+            VALUES (tid, item->>0, nullif(item->>2,''), (item->>3)::timestamptz, (item->>3)::timestamptz,
+                item->>5, item->>6, nullif(item->>8,''))
+            ON CONFLICT (team_id, session_id) DO UPDATE SET
+                distinct_id=coalesce(nullif(EXCLUDED.distinct_id,''), dashhog.session_recording.distinct_id),
+                start_time=least(dashhog.session_recording.start_time, EXCLUDED.start_time),
+                end_time=greatest(dashhog.session_recording.end_time, EXCLUDED.end_time),
+                snapshot_source=EXCLUDED.snapshot_source,
+                snapshot_library=EXCLUDED.snapshot_library,
+                start_url=coalesce(dashhog.session_recording.start_url, EXCLUDED.start_url),
+                updated_at=now()
+            RETURNING id INTO rid;
+            INSERT INTO dashhog.session_recording_chunk
+                (recording_id, window_id, seq, event_uuid, chunk_time, data, size_bytes)
+            SELECT rid, item->>1,
+                coalesce((SELECT max(seq)+1 FROM dashhog.session_recording_chunk c
+                    WHERE c.recording_id=rid AND c.window_id=item->>1),0),
+                (item->>4)::uuid, (item->>3)::timestamptz, (item->>7)::text,
+                octet_length((item->>7)::text)
+            ON CONFLICT (recording_id, window_id, event_uuid) DO NOTHING
+            RETURNING seq INTO added;
+            IF added IS NOT NULL THEN
+                UPDATE dashhog.session_recording
+                SET snapshot_count=snapshot_count+1,
+                    size_bytes=size_bytes+octet_length((item->>7)::text),
+                    updated_at=now()
+                WHERE id=rid;
+            END IF;
+        END LOOP;
+    END $$ingest$$;
+    CREATE OR REPLACE FUNCTION dashhog.session_recording_record(r dashhog.session_recording)
+    RETURNS jsonb LANGUAGE sql STABLE SET search_path=dashhog AS $$record$$
+        SELECT jsonb_build_object(
+            'id', r.session_id, 'distinct_id', r.distinct_id,
+            'viewed', false, 'viewers', '[]'::jsonb,
+            'recording_duration', coalesce(extract(epoch from (r.end_time-r.start_time))::bigint,0),
+            'active_seconds', null, 'inactive_seconds', null,
+            'start_time', r.start_time, 'end_time', r.end_time,
+            'click_count', null, 'keypress_count', null, 'mouse_activity_count', null,
+            'console_log_count', null, 'console_warn_count', null, 'console_error_count', null,
+            'start_url', r.start_url,
+            'retention_period_days', null, 'expiry_time', null, 'recording_ttl', null,
+            'snapshot_source', coalesce(r.snapshot_source,'web'), 'snapshot_library', r.snapshot_library,
+            'ongoing', coalesce(r.end_time > now() - interval '5 minutes',false),
+            'activity_score', null, 'external_references', '[]'::jsonb, 'matches_filters', true,
+            'total_size', r.size_bytes, 'event_count', r.snapshot_count,
+            'snapshot_count', r.snapshot_count, 'size_bytes', r.size_bytes)
+    $$record$$;
+    """
+}
+
+// rust/capture/src/events/recordings.rs: session IDs are ASCII alphanumeric
+// or '-', at most 70 bytes. Length is evaluated before charset upstream.
+priv fn replay_session_valid(id: str) -> bool {
+    if id.is_empty() || id.len() > 70 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+test "replay session IDs follow the Rust capture charset and length rules" {
+    assert replay_session_valid("0192a1b2-3c4d-4e5f-8a9b-0123456789ab")
+    assert replay_session_valid("a")
+    assert !replay_session_valid("")
+    assert !replay_session_valid("018f8a2c-1234-7abc-def0-1234567890ab-extra-padding-to-exceed-seventy-chars-x")
+    assert !replay_session_valid("bad_session")
+    assert !replay_session_valid("bad.session")
+    assert !replay_session_valid("bad/session")
+    assert !replay_session_valid("café")
+}
+
+// $snapshot_data must be an array or object, either as a JSON value or as a
+// JSON-encoded string from older SDKs (Rust MissingSnapshotData).
+priv fn replay_snapshot_data(props: std.json.Value) -> Option<std.json.Value> {
+    let raw = trend_field(props, "$$snapshot_data")
+    if raw.is_array() || raw.is_object() { return .Some(raw) }
+    if raw.is_str() {
+        let parsed = std.json.Value.parse(raw.as_str() ?? "") ?? return .None
+        if parsed.is_array() || parsed.is_object() { return .Some(parsed) }
+    }
+    .None
+}
+
+priv fn replay_snapshot_valid(props: std.json.Value) -> bool {
+    replay_session_valid(field(props, "$$session_id")) && replay_snapshot_data(props) is .Some(_)
+}
+
+@derive(std.Json)
+priv struct ReplayChunk {
+    priv session_id: str
+    priv window_id: str
+    priv distinct_id: str
+    priv timestamp: str
+    priv uuid: str
+    priv source: str
+    priv library: str
+    priv url: str
+    priv data: std.json.Value
+}
+
+priv fn replay_chunk(ev: std.json.Value) -> Option<ReplayChunk> {
+    if field(ev, "event") != "$$snapshot" { return .None }
+    let props = trend_field(ev, "properties")
+    if !props.is_object() { return .None }
+    let session_id = field(props, "$$session_id")
+    if !replay_session_valid(session_id) { return .None }
+    let data = replay_snapshot_data(props) ?? return .None
+    let window = field(props, "$$window_id")
+    let window_id = if window.is_empty() || window.len() > 1024 { session_id.clone() } else { window }
+    let source = field(props, "$$snapshot_source")
+    let library = field(props, "$$lib")
+    let url = field(props, "$$current_url").split("?")[0].clone()
+    .Some(ReplayChunk {
+        session_id,
+        window_id,
+        distinct_id: field(ev, "distinct_id"),
+        timestamp: field(ev, "timestamp"),
+        uuid: field(ev, "uuid"),
+        source: if source.is_empty() { "web" } else { source },
+        library: if library.is_empty() { "unknown" } else { library },
+        url: if url.len() > 512 { url[0..512].clone() } else { url },
+        data,
+    })
+}
+
+test "replay chunks normalize snapshot data and default window, source and library" {
+    let ev = std.json.Value.parse(r#"{"event":"$snapshot","distinct_id":"person-1","timestamp":"2020-01-10T00:00:00Z","uuid":"018f8a2c-1234-7000-8000-000000000001","properties":{"$session_id":"sess-1","$snapshot_data":[{"type":2,"data":{"source":1}}]}}"#)?
+    let chunk = replay_chunk(ev) ?? fail std.Malformed { at: 0 }
+    assert chunk.session_id == "sess-1" && chunk.window_id == "sess-1"
+    assert chunk.source == "web" && chunk.library == "unknown"
+    assert chunk.data.is_array() && chunk.data.len() == 1
+    let encoded = std.json.Value.parse(r#"{"event":"$snapshot","distinct_id":"person-1","timestamp":"2020-01-10T00:00:00Z","uuid":"018f8a2c-1234-7000-8000-000000000002","properties":{"$session_id":"sess-2","$window_id":"win-9","$snapshot_source":"mobile","$lib":"posthog-ios","$snapshot_data":"[{\"type\":3}]"}}"#)?
+    let second = replay_chunk(encoded) ?? fail std.Malformed { at: 0 }
+    assert second.session_id == "sess-2" && second.window_id == "win-9"
+    assert second.source == "mobile" && second.library == "posthog-ios"
+    assert second.data.is_array() && second.data.len() == 1
+    let object = std.json.Value.parse(r#"{"event":"$snapshot","distinct_id":"p","timestamp":"2020-01-10T00:00:00Z","uuid":"018f8a2c-1234-7000-8000-000000000003","properties":{"$session_id":"sess-3","$snapshot_data":{"type":2}}}"#)?
+    assert (replay_chunk(object) ?? fail std.Malformed { at: 0 }).data.is_object()
+}
+
+test "replay chunks reject missing or malformed snapshot payloads" {
+    for raw in [
+        r#"{"event":"$snapshot","distinct_id":"p","properties":{"$snapshot_data":[]}}"#,
+        r#"{"event":"$snapshot","distinct_id":"p","properties":{"$session_id":"bad id","$snapshot_data":[]}}"#,
+        r#"{"event":"$snapshot","distinct_id":"p","properties":{"$session_id":"sess-1"}}"#,
+        r#"{"event":"$snapshot","distinct_id":"p","properties":{"$session_id":"sess-1","$snapshot_data":42}}"#,
+        r#"{"event":"$snapshot","distinct_id":"p","properties":{"$session_id":"sess-1","$snapshot_data":"42"}}"#,
+        r#"{"event":"$pageview","distinct_id":"p","properties":{"$session_id":"sess-1","$snapshot_data":[]}}"#,
+    ] {
+        assert replay_chunk(std.json.Value.parse(raw)?) is .None
+    }
+    let props = std.json.Value.parse(r#"{"$session_id":"sess-1","$snapshot_data":[]}"#)?
+    assert replay_snapshot_valid(props)
+    let bad = std.json.Value.parse(r#"{"$session_id":"sess-1"}"#)?
+    assert !replay_snapshot_valid(bad)
+}
+
+// Absolute bounds only; upstream also accepts relative offsets like '-7d'.
+priv fn replay_bound(value: str, end: bool) -> Option<str> {
+    if value.is_empty() { return .Some("") }
+    if (try std.time.parse_rfc3339(value)) is .Ok(_) { return .Some(value.clone()) }
+    let _ = std.time.parse_date(value) ?? return .None
+    let bound = value.clone()
+    bound.push(if end { "T23:59:59Z" } else { "T00:00:00Z" })
+    .Some(bound)
+}
+
+test "replay date bounds accept timestamps and expand plain dates" {
+    assert replay_bound("2020-01-10T05:00:00Z", false) == .Some("2020-01-10T05:00:00Z")
+    assert replay_bound("2020-01-10", false) == .Some("2020-01-10T00:00:00Z")
+    assert replay_bound("2020-01-10", true) == .Some("2020-01-10T23:59:59Z")
+    assert replay_bound("", false) == .Some("")
+    assert replay_bound("-7d", false) is .None
+    assert replay_bound("junk", false) is .None
+}
+
+// Mirror person_ingest: one SQL function call per batch, chunks appended in
+// arrival order. Called from persist_events (clickhouse.blood) alongside
+// person_ingest, so both the v0 capture() and v1 capture_v1() lanes and the
+// Kafka worker share this hook.
+priv fn replay_ingest(pg: Postgres, team: str, events: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    if events.is_empty() { return }
+    let batch = ""
+    for line in events.split("\n") {
+        if line.is_empty() { continue }
+        let ev = std.json.Value.parse(line) ?? fail std.Malformed { at: 0 }
+        let chunk = replay_chunk(ev) ?? continue
+        batch.push("[${std.json.encode(chunk.session_id)},${std.json.encode(chunk.window_id)},${std.json.encode(chunk.distinct_id)},${std.json.encode(chunk.timestamp)},${std.json.encode(chunk.uuid)},${std.json.encode(chunk.source)},${std.json.encode(chunk.library)},${chunk.data.encode()},${std.json.encode(chunk.url)}]\n")
+    }
+    if batch.is_empty() { return }
+    let tid = pg_query(pg,"SELECT id FROM dashhog.posthog_team WHERE uuid=$$1",[team.clone()])?
+    if tid.is_empty() { fail std.Malformed { at: 0 } }
+    let _ = pg_query(pg, "SELECT dashhog.session_recording_ingest($$1,$$2)", [tid,batch])?
+}
+
+// products/session_replay/backend/presentation/views/recordings.py
+// SessionRecordingViewSet: list, retrieve, snapshots (playback chunks),
+// destroy and bulk_delete. The <id> path segment is the session ID, matching
+// the serializer's id field (source="session_id").
+priv fn session_replay_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = req.path.clone()
+    let path = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path }
+    let parts = path.split("/")
+    if parts.len() < 5 || parts[1] != "api" || (parts[2] != "projects" && parts[2] != "environments") || parts[3] != "1" || parts[4] != "session_recordings" { return .None }
+    let bad = pg_response(400, r#"{"detail":"Invalid session recording request."}"#)
+    let missing = pg_response(404, r#"{"detail":"Session recording not found."}"#)
+    let method = pg_response(405, r#"{"detail":"Method not allowed."}"#)
+    let team = "${server.team_id}"
+    let id = if parts.len() > 5 { parts[5].clone() } else { "" }
+    let action = if parts.len() == 7 { parts[6].clone() } else { "" }
+    if parts.len() > 7 { return missing }
+    if req.body.contains("\u{0}") { return bad }
+    if id == "bulk_delete" && (parts.len() != 6 || req.method != "POST") { return method }
+    if !id.is_empty() && id != "bulk_delete" && !replay_session_valid(id) { return missing }
+    if !action.is_empty() && action != "snapshots" { return missing }
+
+    if id == "bulk_delete" {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        let ids = trend_field(body, "session_recording_ids")
+        if !ids.is_array() || ids.len() == 0 || ids.len() > 100 { return bad }
+        let wanted: Vec<str> = []
+        for i in 0..ids.len() {
+            let sid = (ids.at(i) ?? return bad).as_str() ?? return bad
+            if !replay_session_valid(sid) { return bad }
+            wanted.push(sid.clone())
+        }
+        let deleted_raw = pg_query(server.pg, """
+            WITH gone AS (DELETE FROM dashhog.session_recording
+                WHERE team_id=$$1::bigint AND session_id = ANY(SELECT jsonb_array_elements_text($$2::jsonb))
+                RETURNING session_id)
+            SELECT coalesce(jsonb_agg(session_id),'[]')::text FROM gone
+        """, [team.clone(), ids.encode()])?
+        let deleted = std.json.Value.parse(deleted_raw) ?? return bad
+        let failed_ids: Vec<str> = []
+        for sid in wanted {
+            let hit = false
+            for i in 0..deleted.len() {
+                if (deleted.at(i) ?? .Null).as_str() == .Some(sid.clone()) { hit = true }
+            }
+            if !hit { failed_ids.push(std.json.encode(sid)) }
+        }
+        let success = if failed_ids.is_empty() { "true" } else { "false" }
+        return pg_response(200, "{\"success\":$success,\"deleted_count\":${deleted.len()},\"total_requested\":${wanted.len()},\"failed_ids\":[${std.text.join(failed_ids, ",")}]}")
+    }
+
+    if id.is_empty() {
+        if req.method != "GET" { return method }
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 50
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit>1000 || offset>9223372036854774807 { return bad }
+        if limit==0 { limit=50 }
+        let from = replay_bound(pg_filter(req.query,"date_from"),false) ?? return bad
+        let to = replay_bound(pg_filter(req.query,"date_to"),true) ?? return bad
+        let distinct_id = pg_filter(req.query,"distinct_id")
+        let person_uuid = pg_filter(req.query,"person_uuid")
+        let person_ids = "[]"
+        if !person_uuid.is_empty() {
+            let _ = std.Uuid.parse(person_uuid) ?? return bad
+            person_ids = pg_query(server.pg, """
+                SELECT coalesce(jsonb_agg(d.distinct_id),'[]')::text
+                FROM dashhog.posthog_persondistinctid d
+                JOIN dashhog.posthog_person p ON p.team_id=d.team_id AND p.id=d.person_id
+                WHERE p.team_id=$$1::bigint AND p.uuid=$$2::uuid
+            """, [team.clone(), person_uuid.clone()])?
+        }
+        let url = "/api/${parts[2]}/$team/session_recordings/?"
+        for pair in req.query.split("&") {
+            if !pair.is_empty() && pair!="offset" && !pair.starts_with("offset=") { url.push("$pair&") }
+        }
+        url.push("offset=")
+        let rows = pg_query(server.pg, """
+            WITH bounds AS (SELECT nullif($$4,'')::timestamptz AS f, nullif($$5,'')::timestamptz AS t),
+            filtered AS (SELECT r.* FROM dashhog.session_recording r, bounds
+                WHERE r.team_id=$$1::bigint
+                AND ($$2='' OR r.distinct_id=$$2)
+                AND ($$3='[]' OR r.distinct_id = ANY(SELECT jsonb_array_elements_text($$3::jsonb)))
+                AND (bounds.f IS NULL OR r.start_time >= bounds.f)
+                AND (bounds.t IS NULL OR r.start_time <= bounds.t))
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM filtered),
+                'next',CASE WHEN (SELECT count(*) FROM filtered)>$$6::bigint+$$7::bigint THEN $$8::text||($$6::bigint+$$7::bigint) END,
+                'previous',CASE WHEN $$7::bigint>=$$6::bigint THEN $$8||($$7::bigint-$$6::bigint) END,
+                'has_next',(SELECT count(*) FROM filtered)>$$6::bigint+$$7::bigint,
+                'version',4,
+                'results',coalesce((SELECT jsonb_agg(dashhog.session_recording_record(page::dashhog.session_recording) ORDER BY page.start_time DESC, page.session_id)
+                    FROM (SELECT * FROM filtered ORDER BY start_time DESC, session_id LIMIT $$6::bigint OFFSET $$7::bigint) page),'[]'::jsonb))::text
+        """, [team.clone(),distinct_id.clone(),person_ids.clone(),from.clone(),to.clone(),"$limit","$offset",url])?
+        if rows.is_empty() { return bad }
+        return pg_response(200, rows)
+    }
+
+    if action == "snapshots" {
+        if req.method != "GET" { return method }
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 1000
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit>10000 || offset>9223372036854774807 { return bad }
+        if limit==0 { limit=1000 }
+        let window_id = pg_filter(req.query,"window_id")
+        let rows = pg_query(server.pg, """
+            WITH rec AS (SELECT id FROM dashhog.session_recording WHERE team_id=$$1::bigint AND session_id=$$2),
+            filtered AS (SELECT c.* FROM dashhog.session_recording_chunk c, rec
+                WHERE c.recording_id=rec.id AND ($$3='' OR c.window_id=$$3))
+            SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM rec) THEN '' ELSE jsonb_build_object(
+                'id',$$2,'count',(SELECT count(*) FROM filtered),
+                'results',coalesce((SELECT jsonb_agg(jsonb_build_object('seq',c.seq,'window_id',c.window_id,'timestamp',c.chunk_time,'data',c.data::jsonb) ORDER BY c.chunk_time, c.window_id, c.seq)
+                    FROM (SELECT * FROM filtered ORDER BY chunk_time, window_id, seq LIMIT $$4::bigint OFFSET $$5::bigint) c),'[]'::jsonb))::text END
+        """, [team.clone(),id.clone(),window_id.clone(),"$limit","$offset"])?
+        if rows.is_empty() { return missing }
+        return pg_response(200, rows)
+    }
+
+    if req.method == "DELETE" {
+        let gone = pg_query(server.pg, """
+            DELETE FROM dashhog.session_recording WHERE team_id=$$1::bigint AND session_id=$$2 RETURNING 1
+        """, [team.clone(), id.clone()])?
+        if gone.is_empty() { return missing }
+        return pg_response(204, "")
+    }
+    if req.method != "GET" { return method }
+    let row = pg_query(server.pg, """
+        SELECT dashhog.session_recording_record(r)::text FROM dashhog.session_recording r
+        WHERE r.team_id=$$1::bigint AND r.session_id=$$2
+    """, [team.clone(), id.clone()])?
+    if row.is_empty() { return missing }
+    pg_response(200, row)
+}
