@@ -1,14 +1,142 @@
 namespace dashhog
 
-// Two-sided normal tail, inverted for the Gaussian credible interval.
-priv fn experiment_normal_critical(alpha: f64) -> f64 {
-    let lo = 0.0
+// Standard normal CDF (scipy.stats.norm.cdf upstream) and its inverse
+// (norm.ppf). The credible interval critical value is ppf(1 - alpha / 2).
+priv fn experiment_normal_cdf(x: f64) -> f64 {
+    0.5 * std.f64.erfc(-x / std.f64.sqrt(2.0))
+}
+
+priv fn experiment_normal_ppf(p: f64) -> f64 {
+    if !(p > 0.0 && p < 1.0) { return std.f64.NAN }
+    let lo = -10.0
     let hi = 10.0
-    for _ in 0..60 {
+    for _ in 0..100 {
         let mid = (lo + hi) / 2.0
-        if std.f64.erfc(mid / std.f64.sqrt(2.0)) > alpha { lo = mid } else { hi = mid }
+        if experiment_normal_cdf(mid) < p { lo = mid } else { hi = mid }
     }
     (lo + hi) / 2.0
+}
+
+// Two-sided normal tail, inverted for the Gaussian credible interval.
+priv fn experiment_normal_critical(alpha: f64) -> f64 {
+    experiment_normal_ppf(1.0 - alpha / 2.0)
+}
+
+// Log gamma by the Lanczos approximation (g = 7, nine coefficients), with the
+// reflection formula below 1/2. Blood std has no lgamma; this feeds the
+// regularized incomplete gamma used by the chi-square survival function.
+priv fn experiment_lgamma(x: f64) -> f64 {
+    if x < 0.5 {
+        return std.f64.ln(std.f64.PI) - std.f64.ln(std.f64.sin(std.f64.PI * x)) - experiment_lgamma(1.0 - x)
+    }
+    let coeff: [f64; 9] = [0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313,
+        -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7]
+    let y = x - 1.0
+    let a = coeff[0]
+    for i in 1..9 {
+        a += coeff[i] / (y + i.to_f64())
+    }
+    let t = y + 7.5
+    0.5 * std.f64.ln(2.0 * std.f64.PI) + (y + 0.5) * std.f64.ln(t) - t + std.f64.ln(a)
+}
+
+// Regularized lower incomplete gamma P(s, x) by its series expansion
+// (converges for x < s + 1), and Q(s, x) = 1 - P(s, x) by the Lentz continued
+// fraction otherwise. Same split as Numerical Recipes gser/gcf, also used by
+// upstream products/experiments/skills/debugging-experiments/scripts/srm_check.py.
+priv fn experiment_gamma_p(s: f64, x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let ap = s
+    let sum = 1.0 / s
+    let delta = sum
+    let done = false
+    for _ in 0..1000 {
+        if done { break }
+        ap += 1.0
+        delta *= x / ap
+        sum += delta
+        if std.f64.abs(delta) < std.f64.abs(sum) * 1e-15 { done = true }
+    }
+    sum * std.f64.exp(-x + s * std.f64.ln(x) - experiment_lgamma(s))
+}
+
+priv fn experiment_gamma_q(s: f64, x: f64) -> f64 {
+    if x <= 0.0 { return 1.0 }
+    let tiny = 1e-300
+    let b = x + 1.0 - s
+    let c = 1.0 / tiny
+    let d = if std.f64.abs(b) < tiny { 1.0 / tiny } else { 1.0 / b }
+    let h = d
+    let done = false
+    for i in 1..1000 {
+        if done { break }
+        let an = -i.to_f64() * (i.to_f64() - s)
+        b += 2.0
+        d = an * d + b
+        if std.f64.abs(d) < tiny { d = tiny }
+        c = b + an / c
+        if std.f64.abs(c) < tiny { c = tiny }
+        d = 1.0 / d
+        let delta = d * c
+        h *= delta
+        if std.f64.abs(delta - 1.0) < 1e-15 { done = true }
+    }
+    std.f64.exp(-x + s * std.f64.ln(x) - experiment_lgamma(s)) * h
+}
+
+// Chi-square survival function sf(x, k) = Q(k/2, x/2), as scipy.stats.chi2.sf
+// upstream (products/experiments/backend/health/checks/srm.py uses scipy).
+priv fn experiment_chi2_sf(x: f64, dof: f64) -> f64 {
+    if !(dof > 0.0) { return std.f64.NAN }
+    if x <= 0.0 { return 1.0 }
+    let s = dof / 2.0
+    let scaled = x / 2.0
+    if scaled < s + 1.0 { 1.0 - experiment_gamma_p(s, scaled) } else { experiment_gamma_q(s, scaled) }
+}
+
+// Chi-square goodness of fit of observed counts against expected counts:
+// (chi2, dof, sf) with dof = (positive expectations) - 1, mirroring
+// scipy.stats.chisquare as used by upstream srm.py. None on mismatched or
+// degenerate inputs.
+priv fn experiment_chi2_gof(observed: Vec<f64>, expected: Vec<f64>) -> Option<(f64, f64, f64)> {
+    if observed.len() != expected.len() || observed.is_empty() { return .None }
+    let chi2 = 0.0
+    let positives: u64 = 0
+    for i in 0..observed.len() {
+        let e = expected[i]
+        if e > 0.0 {
+            positives += 1
+            let diff = observed[i] - e
+            chi2 += diff * diff / e
+        } else if observed[i] != 0.0 {
+            return .None
+        }
+    }
+    if positives < 2 { return .None }
+    let dof = (positives - 1).to_f64()
+    .Some((chi2, dof, experiment_chi2_sf(chi2, dof)))
+}
+
+// Percentile with numpy's default linear interpolation on sorted values:
+// rank = q * (n - 1), interpolated between the bracketing order statistics.
+priv fn experiment_percentile_sorted(sorted: [f64], q: f64) -> Option<f64> {
+    let n = sorted.len()
+    if n == 0 || !(q >= 0.0 && q <= 1.0) { return .None }
+    if n == 1 { return .Some(sorted[0]) }
+    let rank = q * (n - 1).to_f64()
+    let lo: u64 = 0
+    while lo + 1 < n && (lo + 1).to_f64() <= rank { lo += 1 }
+    let frac = rank - lo.to_f64()
+    if frac == 0.0 || lo + 1 >= n { return .Some(sorted[lo]) }
+    .Some(sorted[lo] + frac * (sorted[lo + 1] - sorted[lo]))
+}
+
+// Same percentile on unsorted values (copies and sorts first).
+priv fn experiment_percentile(values: Vec<f64>, q: f64) -> Option<f64> {
+    let sorted: Vec<f64> = []
+    for v in values { sorted.push(v) }
+    sorted.sort()
+    experiment_percentile_sorted(sorted.view_of(), q)
 }
 
 // Unnormalized Student density. log1p preserves precision at large Welch df.

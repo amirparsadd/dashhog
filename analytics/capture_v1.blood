@@ -3,7 +3,7 @@ namespace dashhog
 // rust/capture/src/v1/context.rs and analytics/{types,response}.rs.
 // Keep the first occurrence of each UUID in wire order and report later
 // duplicates on that entry. A bad UUID rejects the whole batch.
-priv fn capture_v1(req: Request, token: str, ai: bool, mut events: str, mut response: str) -> u64 needs { std.sys.Clock } {
+priv fn capture_v1(req: Request, token: str, ai: bool, mut events: str, mut response: str) -> u64 needs { std.sys.Clock, std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let auth = req.headers.get("authorization") ?? return 401
     if !auth.starts_with("Bearer ") { return 400 }
     let key = auth[7..]
@@ -68,6 +68,14 @@ priv fn capture_v1(req: Request, token: str, ai: bool, mut events: str, mut resp
                 }
                 let ignore = (v1_flag(options.get("disable_skew_correction") ?? .Null) ?? .None) ?? false
                 let timestamp = event_time(raw, if ignore { "" } else { sent }, now)
+                // Cookieless fallbacks: header IP (first forwarded hop),
+                // user-agent and host, used only when the matching event
+                // properties are absent.
+                let forwarded = req.headers.get("x-forwarded-for") ?? ""
+                let ip_header = forwarded.split(",")[0].trim().clone()
+                let (resolved_id, resolved_props) = cookieless_apply(token, timestamp, event, CookielessFallbacks { ip: ip_header, user_agent: req.headers.get("user-agent") ?? "", host: req.headers.get("host") ?? "" }, distinct_id, properties)
+                distinct_id = resolved_id
+                properties = resolved_props
                 events.push(std.json.encode(Captured { uuid: uuid.clone(), timestamp, properties, event, distinct_id }))
                 events.push("\n")
             }

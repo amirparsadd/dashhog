@@ -81,3 +81,407 @@ test "PostHog experiment Student tails and critical values across sample sizes" 
     assert std.f64.abs(large_p - 0.012419332240054537) < 1e-12
     assert std.f64.abs(large_critical - 3.290526828789235) < 1e-11
 }
+
+// scipy.stats.norm cdf/ppf reference values.
+test "PostHog experiment normal cdf and inverse match scipy" {
+    assert experiment_normal_cdf(0.0) == 0.5
+    assert std.f64.abs(experiment_normal_cdf(1.96) - 0.9750021048517795) < 1e-12
+    assert std.f64.abs(experiment_normal_ppf(0.975) - 1.959963984540054) < 1e-12
+    assert std.f64.abs(experiment_normal_ppf(0.8) - 0.8416212335729144) < 1e-12
+    assert std.f64.abs(experiment_normal_ppf(0.025) + 1.959963984540054) < 1e-12
+    assert !std.f64.is_finite(experiment_normal_ppf(0.0))
+    assert !std.f64.is_finite(experiment_normal_ppf(1.0))
+}
+
+// Lanczos lgamma against ln(Gamma) at integer and half-integer points, and
+// the regularized incomplete gamma at s = 1 (closed forms 1 - e^-x, e^-x).
+test "PostHog experiment log gamma and incomplete gamma closed forms" {
+    assert std.f64.abs(experiment_lgamma(5.0) - 3.1780538303479458) < 1e-12
+    assert std.f64.abs(experiment_lgamma(0.5) - 0.5723649429247001) < 1e-12
+    assert std.f64.abs(experiment_gamma_p(1.0, 1.0) - 0.6321205588285577) < 1e-12
+    assert std.f64.abs(experiment_gamma_q(1.0, 1.0) - 0.36787944117144233) < 1e-12
+    assert std.f64.abs(experiment_gamma_q(1.0, 5.0) - 0.006737946999085467) < 1e-12
+}
+
+// Published chi-square upper-tail critical values from upstream
+// skills/debugging-experiments/scripts/srm_check.py _CHI2_CASES, and its
+// worked SRM example (832 vs 1123 at an even split, p = 4.66e-11).
+test "PostHog experiment chi-square survival and goodness of fit" {
+    assert std.f64.abs(experiment_chi2_sf(3.841459, 1.0) - 0.05) < 1e-4
+    assert std.f64.abs(experiment_chi2_sf(10.827566, 1.0) - 0.001) < 1e-4
+    assert std.f64.abs(experiment_chi2_sf(5.991465, 2.0) - 0.05) < 1e-4
+    assert std.f64.abs(experiment_chi2_sf(13.815511, 2.0) - 0.001) < 1e-4
+    assert std.f64.abs(experiment_chi2_sf(7.814728, 3.0) - 0.05) < 1e-4
+    assert std.f64.abs(experiment_chi2_sf(16.266236, 3.0) - 0.001) < 1e-4
+    assert experiment_chi2_sf(0.0, 2.0) == 1.0
+    let observed: Vec<f64> = [832.0, 1123.0]
+    let expected: Vec<f64> = [977.5, 977.5]
+    let (chi2, dof, p) = experiment_chi2_gof(observed, expected) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(chi2 - 43.31508951406649) < 1e-9
+    assert dof == 1.0
+    assert std.f64.abs(p / 4.66e-11 - 1.0) < 0.01
+    assert experiment_chi2_gof(observed, [977.5]) is .None
+}
+
+// numpy.percentile default linear interpolation: rank = q * (n - 1).
+test "PostHog experiment percentile uses numpy linear interpolation" {
+    let values: Vec<f64> = [4.0, 1.0, 3.0, 2.0]
+    assert std.f64.abs((experiment_percentile(values, 0.9) ?? fail std.Malformed { at: 0 }) - 3.7) < 1e-12
+    assert std.f64.abs((experiment_percentile(values, 0.25) ?? fail std.Malformed { at: 0 }) - 1.75) < 1e-12
+    assert std.f64.abs((experiment_percentile(values, 0.5) ?? fail std.Malformed { at: 0 }) - 2.5) < 1e-12
+    assert (experiment_percentile(values, 0.0) ?? fail std.Malformed { at: 0 }) == 1.0
+    assert (experiment_percentile(values, 1.0) ?? fail std.Malformed { at: 0 }) == 4.0
+    let single: Vec<f64> = [7.0]
+    assert (experiment_percentile(single, 0.9) ?? fail std.Malformed { at: 0 }) == 7.0
+    let empty: Vec<f64> = []
+    assert experiment_percentile(empty, 0.5) is .None
+    assert experiment_percentile(values, 1.5) is .None
+    let sorted: Vec<f64> = [1.0, 2.0, 3.0, 4.0]
+    assert std.f64.abs((experiment_percentile_sorted(sorted.view_of(), 0.9) ?? fail std.Malformed { at: 0 }) - 3.7) < 1e-12
+}
+
+// test_frequentist.py::TestSequentialMath primitives.
+test "PostHog experiment sequential rho halfwidth and p-value primitives" {
+    let rho = experiment_sequential_rho(0.05, 5000.0) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(rho / 0.03984006677137368 - 1.0) < 1e-12
+    assert experiment_sequential_rho(0.0, 5000.0) is .None
+    assert experiment_sequential_rho(1.0, 5000.0) is .None
+    assert experiment_sequential_rho(0.05, 0.0) is .None
+    assert experiment_sequential_rho(0.05, -1.0) is .None
+    let halfwidth = experiment_sequential_halfwidth(1.0, 5000.0, 5000.0, 0.05) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(halfwidth - 0.042924337188268456) < 1e-12
+    assert halfwidth > 1.96 * std.f64.sqrt(1.0 / 5000.0)
+    assert experiment_sequential_halfwidth(0.0, 5000.0, 5000.0, 0.05) is .None
+    let clamped = experiment_sequential_p_value(0.01, 1.0, 10.0, 5000.0, 0.05) ?? fail std.Malformed { at: 0 }
+    assert clamped == 1.0
+    let strong = experiment_sequential_p_value(0.05, 0.0001, 10000.0, 5000.0, 0.05) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(strong / 3.211124617100284e-05 - 1.0) < 1e-12
+    assert strong < 0.05
+    assert experiment_sequential_p_value(0.05, 0.0, 10000.0, 5000.0, 0.05) is .None
+}
+
+// test_statistics.py::TestRatioStatistic and the ratio variance vectors of
+// backend/test/test_running_time_calculator.py::TestCalculateVarianceFromStats.
+test "PostHog experiment ratio statistic delta variance" {
+    let numerator = ExperimentSample { n: 3.0, sum: 60.0, squares: 1400.0 }
+    let denominator = ExperimentSample { n: 3.0, sum: 3.0, squares: 3.0 }
+    let ratio = experiment_ratio(3.0, numerator, false, denominator, false, 60.0) ?? fail std.Malformed { at: 0 }
+    assert ratio.mean == 20.0
+    let conversions = ExperimentSample { n: 100.0, sum: 20.0, squares: 20.0 }
+    let revenue = ExperimentSample { n: 100.0, sum: 500.0, squares: 5000.0 }
+    let per_conversion = experiment_ratio(100.0, revenue, false, conversions, true, 100.0)
+        ?? fail std.Malformed { at: 0 }
+    assert per_conversion.mean == 25.0
+    assert experiment_ratio(3.0, numerator, false, ExperimentSample { n: 3.0, sum: 0.0, squares: 0.0 }, false, 0.0) is .None
+    let big_m = ExperimentSample { n: 10000.0, sum: 500000.0, squares: 30000000.0 }
+    let big_d = ExperimentSample { n: 10000.0, sum: 50000.0, squares: 300000.0 }
+    let big = experiment_ratio(10000.0, big_m, false, big_d, false, 2600000.0) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(big.variance / 32.003200320032002 - 1.0) < 1e-9
+}
+
+// test_frequentist.py::test_two_sided_ttest_with_ratio_statistic (places=4 upstream).
+test "PostHog experiment ratio Welch comparison matches upstream" {
+    let treatment = experiment_ratio(2034.0, ExperimentSample { n: 2034.0, sum: 99673.9364269569, squares: 11298745.182728939 },
+                                     false, ExperimentSample { n: 2034.0, sum: 947.0, squares: 947.0 }, false,
+                                     99673.9364269569) ?? fail std.Malformed { at: 0 }
+    let control = experiment_ratio(1966.0, ExperimentSample { n: 1966.0, sum: 94605.79858780127, squares: 10463129.505392816 },
+                                   false, ExperimentSample { n: 1966.0, sum: 936.0, squares: 936.0 }, false,
+                                   94605.79858780127) ?? fail std.Malformed { at: 0 }
+    let fixed = experiment_settings(std.json.Value.parse(r#"{"method":"frequentist"}"#)?)
+    let r = experiment_ratio_compare(control, treatment, fixed) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(r.probability - 0.0032826) < 5e-5
+    assert std.f64.abs(r.low - 0.01378609) < 5e-5
+    assert std.f64.abs(r.high - 0.0689) < 5e-5
+    assert r.significant
+}
+
+// test_statistics.py QUANTILE_CONTROL / QUANTILE_TREATMENT clustered variances
+// (rel=1e-12 upstream) and the variance floor cases.
+test "PostHog experiment quantile clustered variance and floor" {
+    let control = ExperimentQuantile { nu: 0.9, n: 1263.0, n_clusters: 400.0, quantile: 10.899,
+        quantile_lower: 10.34, quantile_upper: 11.633, n_star: 800.0, s_sum: 1137.0, s_sum_squares: 4443.0,
+        n_sum: 1263.0, n_sum_squares: 5193.0, s_n_sum_of_products: 4684.0 }
+    let treatment = ExperimentQuantile { nu: 0.9, n: 1217.0, n_clusters: 400.0, quantile: 12.314,
+        quantile_lower: 11.178, quantile_upper: 13.101, n_star: 800.0, s_sum: 1096.0, s_sum_squares: 4138.0,
+        n_sum: 1217.0, n_sum_squares: 4793.0, s_n_sum_of_products: 4330.0 }
+    assert std.f64.abs(experiment_quantile_iid_variance(control) / 86.97348405307501 - 1.0) < 1e-12
+    assert std.f64.abs(experiment_quantile_cdf_cluster_variance(control) / 0.00013708395792512163 - 1.0) < 1e-12
+    assert std.f64.abs(experiment_quantile_variance(control) / 167.31479431374606 - 1.0) < 1e-12
+    assert std.f64.abs(experiment_quantile_iid_variance(treatment) / 192.3691290860306 - 1.0) < 1e-12
+    assert std.f64.abs(experiment_quantile_cdf_cluster_variance(treatment) / 0.0001531846058978492 - 1.0) < 1e-12
+    assert std.f64.abs(experiment_quantile_variance(treatment) / 398.4726987554284 - 1.0) < 1e-12
+    let se = std.f64.sqrt(experiment_quantile_variance(control) / control.n)
+    assert std.f64.abs(se / std.f64.sqrt(167.31479431374606 / 1263.0) - 1.0) < 1e-12
+    assert experiment_quantile_validation_errors(control).is_empty()
+    assert !experiment_quantile_has_zero_variance(control)
+    let floored = ExperimentQuantile { nu: 0.5, n: 400.0, n_clusters: 400.0, quantile: 10.00005,
+        quantile_lower: 10.0, quantile_upper: 10.0001, n_star: 400.0, s_sum: 200.0, s_sum_squares: 200.0,
+        n_sum: 400.0, n_sum_squares: 400.0, s_n_sum_of_products: 200.0 }
+    assert experiment_quantile_variance(floored) == 1e-5
+    let small = ExperimentQuantile { nu: 0.5, n: 50.0, n_clusters: 50.0, quantile: 10.00005,
+        quantile_lower: 10.0, quantile_upper: 10.0001, n_star: 100.0, s_sum: 25.0, s_sum_squares: 25.0,
+        n_sum: 50.0, n_sum_squares: 50.0, s_n_sum_of_products: 25.0 }
+    assert std.f64.abs(experiment_quantile_variance(small) / 6.507944290644809e-08 - 1.0) < 1e-9
+}
+
+// test_statistics.py degenerate quantile cases and TestQuantileGridLevels /
+// TestChooseQuantileBounds selections.
+test "PostHog experiment quantile validation and grid selection" {
+    let collapsed = ExperimentQuantile { nu: 0.6, n: 700.0, n_clusters: 700.0, quantile: 4.0,
+        quantile_lower: 4.0, quantile_upper: 4.0, n_star: 400.0, s_sum: 420.0, s_sum_squares: 420.0,
+        n_sum: 700.0, n_sum_squares: 700.0, s_n_sum_of_products: 420.0 }
+    let collapsed_errors = experiment_quantile_validation_errors(collapsed)
+    assert collapsed_errors[0] == "Quantile has zero variance - not enough events or too many tied values"
+    let tail = ExperimentQuantile { nu: 0.98, n: 150.0, n_clusters: 150.0, quantile: 4.0,
+        quantile_lower: 3.9, quantile_upper: 4.1, n_star: 100.0, s_sum: 147.0, s_sum_squares: 147.0,
+        n_sum: 150.0, n_sum_squares: 150.0, s_n_sum_of_products: 147.0 }
+    assert experiment_quantile_has_zero_variance(tail)
+    let single_cluster = ExperimentQuantile { nu: 0.6, n: 700.0, n_clusters: 1.0, quantile: 4.0,
+        quantile_lower: 3.9, quantile_upper: 4.1, n_star: 400.0, s_sum: 420.0, s_sum_squares: 420.0,
+        n_sum: 700.0, n_sum_squares: 700.0, s_n_sum_of_products: 420.0 }
+    assert experiment_quantile_has_zero_variance(single_cluster)
+    let tied = ExperimentQuantile { nu: 0.6, n: 700.0, n_clusters: 700.0, quantile: 4.0,
+        quantile_lower: 4.0, quantile_upper: 4.1, n_star: 400.0, s_sum: 420.0, s_sum_squares: 420.0,
+        n_sum: 700.0, n_sum_squares: 700.0, s_n_sum_of_products: 420.0 }
+    assert experiment_quantile_has_tied_bound(tied)
+    assert experiment_quantile_validation_errors(tied)[0]
+        == "Quantile variance is unreliable - too many events tie with the quantile value"
+    let dominant = ExperimentQuantile { nu: 0.9, n: 1000.0, n_clusters: 500.0, quantile: 12.0,
+        quantile_lower: 11.0, quantile_upper: 13.0, n_star: 800.0, s_sum: 900.0, s_sum_squares: 65860.0,
+        n_sum: 1000.0, n_sum_squares: 81100.0, s_n_sum_of_products: 72990.0 }
+    assert std.f64.abs(experiment_quantile_effective_clusters(dominant) - 12.330456226880395) < 1e-9
+    let dominant_errors = experiment_quantile_validation_errors(dominant)
+    assert dominant_errors.len() == 1
+    assert dominant_errors[0] == "Quantile variance is unreliable - a few users produce most of the events"
+    let levels = experiment_quantile_grid_levels(0.75)
+    assert levels.len() == 20
+    assert levels[0].n_star == 100.0
+    assert std.f64.abs(levels[0].lower_level - 0.6651310699) < 1e-12
+    assert std.f64.abs(levels[0].upper_level - 0.8348689301) < 1e-12
+    assert levels[4].n_star == 1600.0
+    assert std.f64.abs(levels[4].lower_level - 0.7287827675) < 1e-12
+    assert std.f64.abs(levels[4].upper_level - 0.7712172325) < 1e-12
+    let clamped = experiment_quantile_grid_levels(0.99)
+    assert std.f64.abs(clamped[0].lower_level - 0.9704986046) < 1e-12
+    assert std.f64.abs(clamped[0].upper_level - 0.99999999) < 1e-12
+    assert experiment_quantile_grid_levels(1.0).is_empty()
+    let bounds: Vec<ExperimentQuantileBounds> = [
+        ExperimentQuantileBounds { n_star: 100.0, lower: 1.0, upper: 3.0 },
+        ExperimentQuantileBounds { n_star: 200.0, lower: 1.5, upper: 2.5 },
+        ExperimentQuantileBounds { n_star: 400.0, lower: 1.8, upper: 2.2 },
+        ExperimentQuantileBounds { n_star: 800.0, lower: 2.0, upper: 2.0 },
+    ]
+    let chosen = experiment_choose_quantile_bounds(300.0, bounds) ?? fail std.Malformed { at: 0 }
+    assert chosen.n_star == 200.0 && chosen.lower == 1.5 && chosen.upper == 2.5
+    let stepped = experiment_choose_quantile_bounds(1000.0, bounds) ?? fail std.Malformed { at: 0 }
+    assert stepped.n_star == 400.0
+    let below = experiment_choose_quantile_bounds(40.0, bounds) ?? fail std.Malformed { at: 0 }
+    assert below.n_star == 100.0
+    let collapsed_bounds: Vec<ExperimentQuantileBounds> = [
+        ExperimentQuantileBounds { n_star: 100.0, lower: 2.0, upper: 2.0 },
+        ExperimentQuantileBounds { n_star: 200.0, lower: 2.0, upper: 2.0 },
+    ]
+    assert experiment_choose_quantile_bounds(1000.0, collapsed_bounds) is .None
+}
+
+// test_frequentist.py::test_two_sided_ttest_with_quantile_statistic and
+// test_bayesian.py::test_gaussian_test_with_quantile_statistic.
+test "PostHog experiment quantile comparisons match upstream" {
+    let control = ExperimentQuantile { nu: 0.9, n: 1263.0, n_clusters: 400.0, quantile: 10.899,
+        quantile_lower: 10.34, quantile_upper: 11.633, n_star: 800.0, s_sum: 1137.0, s_sum_squares: 4443.0,
+        n_sum: 1263.0, n_sum_squares: 5193.0, s_n_sum_of_products: 4684.0 }
+    let treatment = ExperimentQuantile { nu: 0.9, n: 1217.0, n_clusters: 400.0, quantile: 12.314,
+        quantile_lower: 11.178, quantile_upper: 13.101, n_star: 800.0, s_sum: 1096.0, s_sum_squares: 4138.0,
+        n_sum: 1217.0, n_sum_squares: 4793.0, s_n_sum_of_products: 4330.0 }
+    let absolute = experiment_settings(std.json.Value.parse(r#"{"method":"frequentist","frequentist":{"difference_type":"ABSOLUTE"}}"#)?)
+    let a = experiment_quantile_compare(control, treatment, absolute) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs((a.low + a.high) / 2.0 - 1.415000000000001) < 1e-9
+    assert std.f64.abs(a.low - 0.08506091978298969) < 1e-9
+    assert std.f64.abs(a.high - 2.744939080217012) < 1e-9
+    assert std.f64.abs(a.probability - 0.0370517987954897) < 1e-9
+    assert a.significant
+    let relative = experiment_settings(std.json.Value.parse(r#"{"method":"frequentist"}"#)?)
+    let r = experiment_quantile_compare(control, treatment, relative) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs((r.low + r.high) / 2.0 - 0.12982842462611258) < 1e-9
+    assert std.f64.abs(r.low - 0.003037963247587039) < 1e-9
+    assert std.f64.abs(r.high - 0.2566188860046381) < 1e-9
+    assert std.f64.abs(r.probability - 0.044762375592802384) < 1e-9
+    let bayes = experiment_settings(std.json.Value.parse(r#"{"bayesian":{"difference_type":"ABSOLUTE"}}"#)?)
+    let b = experiment_quantile_compare(control, treatment, bayes) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(b.probability - 0.9815350910332983) < 1e-9
+    assert std.f64.abs(b.low - 0.08583772923349264) < 1e-9
+    assert std.f64.abs(b.high - 2.744162270766509) < 1e-9
+    let sequential = experiment_settings(std.json.Value.parse(r#"{"method":"frequentist","frequentist":{"sequential_testing_enabled":true,"sequential_tuning_parameter":800}}"#)?)
+    let s = experiment_quantile_compare(control, treatment, sequential) ?? fail std.Malformed { at: 0 }
+    assert s.probability < 1.0
+    let invalid = ExperimentQuantile { nu: 0.9, n: 1217.0, n_clusters: 400.0, quantile: 12.314,
+        quantile_lower: 12.314, quantile_upper: 13.101, n_star: 800.0, s_sum: 1096.0, s_sum_squares: 4138.0,
+        n_sum: 1217.0, n_sum_squares: 4793.0, s_n_sum_of_products: 4330.0 }
+    assert experiment_quantile_compare(control, invalid, relative) is .None
+}
+
+// test_cuped.py::TestCupedReferenceData deterministic vectors.
+test "PostHog experiment CUPED theta adjustment and baseline" {
+    let post = ExperimentSample { n: 5.0, sum: 14.0, squares: 48.0 }
+    let cuped = ExperimentCupedCovariate { pre: ExperimentSample { n: 5.0, sum: 28.5, squares: 520.3 },
+                                            sum_of_cross_products: 85.2 }
+    assert std.f64.abs(experiment_cuped_covariance(5.0, 14.0, 28.5, 85.2) - 1.35) < 1e-9
+    let (zero_adj, zero_vr) = experiment_cuped_adjust_group(post, cuped, 0.0, false)
+    assert std.f64.abs(zero_adj.sum / zero_adj.n - 2.8) < 1e-12
+    assert std.f64.abs(experiment_sample_variance(zero_adj, false) - 2.2) < 1e-9
+    assert zero_vr == 0.0
+    let (adj, _) = experiment_cuped_adjust_group(post, cuped, 0.31, false)
+    assert std.f64.abs(adj.sum / adj.n - 1.033) < 1e-9
+    assert std.f64.abs(experiment_sample_variance(adj, false) - 9.96034625) < 1e-7
+    let single = experiment_cuped_adjust_group(ExperimentSample { n: 1.0, sum: 8.0, squares: 64.0 },
+                                               ExperimentCupedCovariate { pre: ExperimentSample { n: 1.0, sum: 15.3, squares: 234.09 },
+                                                                          sum_of_cross_products: 50.0 }, 0.4, false)
+    assert experiment_sample_variance(single.0, false) == 0.0
+    let theta = experiment_cuped_theta(post, post, cuped, cuped)
+    assert std.f64.abs(theta - 0.015090122) < 1e-7
+    let control_post = ExperimentSample { n: 2801.0, sum: 280.0, squares: 560.0 }
+    let treatment_post = ExperimentSample { n: 2800.0, sum: 205.0, squares: 510.0 }
+    let control_cuped = ExperimentCupedCovariate { pre: ExperimentSample { n: 2801.0, sum: 195.0, squares: 390.0 },
+                                                    sum_of_cross_products: -18.0 }
+    let treatment_cuped = ExperimentCupedCovariate { pre: ExperimentSample { n: 2800.0, sum: 110.0, squares: 380.0 },
+                                                      sum_of_cross_products: -8.0 }
+    let result = experiment_cuped_adjust(treatment_post, control_post, treatment_cuped, control_cuped, false)
+        ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(result.baseline.mean - 0.099964299) < 1e-8
+    assert std.f64.abs(result.theta - -0.069566052) < 1e-8
+    assert std.f64.abs(result.control_adjusted.sum / result.control_adjusted.n - 0.104807347) < 1e-8
+    assert std.f64.abs(result.treatment_adjusted.sum / result.treatment_adjusted.n - 0.075947238) < 1e-8
+    assert experiment_sample_variance(result.treatment_adjusted, false) < experiment_sample_variance(treatment_post, false)
+    assert experiment_sample_variance(result.control_adjusted, false) < experiment_sample_variance(control_post, false)
+    let mismatched = ExperimentCupedCovariate { pre: ExperimentSample { n: 99.0, sum: 490.0, squares: 2500.0 },
+                                                 sum_of_cross_products: 2450.0 }
+    assert experiment_cuped_adjust(treatment_post, control_post, mismatched, control_cuped, false) is .None
+    // Zero pre-exposure variance: theta 0 and unadjusted stats.
+    let constant = ExperimentCupedCovariate { pre: ExperimentSample { n: 2801.0, sum: 14005.0, squares: 70025.0 },
+                                               sum_of_cross_products: 0.0 }
+    let zero_pre = experiment_cuped_adjust(ExperimentSample { n: 2801.0, sum: 500.0, squares: 3000.0 },
+                                           ExperimentSample { n: 2801.0, sum: 480.0, squares: 2800.0 },
+                                           constant, constant, false) ?? fail std.Malformed { at: 0 }
+    assert zero_pre.theta == 0.0
+    assert zero_pre.variance_reduction_treatment == 0.0 && zero_pre.variance_reduction_control == 0.0
+}
+
+// test_cuped.py mean-metric end-to-end frequentist and Bayesian relative
+// effects (places=5 upstream), plus the binomial-metric variance reductions.
+test "PostHog experiment CUPED end-to-end relative effects" {
+    let control_post = ExperimentSample { n: 2801.0, sum: 280.0, squares: 560.0 }
+    let treatment_post = ExperimentSample { n: 2800.0, sum: 205.0, squares: 510.0 }
+    let control_cuped = ExperimentCupedCovariate { pre: ExperimentSample { n: 2801.0, sum: 195.0, squares: 390.0 },
+                                                    sum_of_cross_products: -18.0 }
+    let treatment_cuped = ExperimentCupedCovariate { pre: ExperimentSample { n: 2800.0, sum: 110.0, squares: 380.0 },
+                                                      sum_of_cross_products: -8.0 }
+    let result = experiment_cuped_adjust(treatment_post, control_post, treatment_cuped, control_cuped, false)
+        ?? fail std.Malformed { at: 0 }
+    let fixed = experiment_settings(std.json.Value.parse(r#"{"method":"frequentist"}"#)?)
+    let f = experiment_cuped_compare(result, fixed) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs((f.low + f.high) / 2.0 - -0.288704169) < 1e-5
+    assert std.f64.abs(f.low - -0.482034) < 1e-5
+    assert std.f64.abs(f.high - -0.095375) < 1e-5
+    assert f.significant
+    let bayes = experiment_settings(.Null)
+    let b = experiment_cuped_compare(result, bayes) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(b.low - -0.481992) < 1e-5
+    assert std.f64.abs(b.high - -0.095417) < 1e-5
+    let binomial = experiment_cuped_adjust(ExperimentSample { n: 2800.0, sum: 205.0, squares: 205.0 },
+                                           ExperimentSample { n: 2801.0, sum: 280.0, squares: 280.0 },
+                                           ExperimentCupedCovariate { pre: ExperimentSample { n: 2800.0, sum: 110.0, squares: 110.0 },
+                                                                      sum_of_cross_products: -8.0 },
+                                           ExperimentCupedCovariate { pre: ExperimentSample { n: 2801.0, sum: 195.0, squares: 195.0 },
+                                                                      sum_of_cross_products: -18.0 }, true)
+        ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(binomial.baseline.mean - 0.09996429846483398) < 1e-12
+    assert binomial.variance_reduction_treatment > 0.0
+    assert binomial.variance_reduction_control > 0.0
+}
+
+// stats/bayesian/utils.py posterior helpers with a proper Gaussian prior
+// (expected values from the conjugate-update formulas).
+test "PostHog experiment Gaussian posterior chance to win and credible interval" {
+    let (post_mean, post_var) = experiment_gaussian_posterior(0.1, 0.001, 0.05, 0.01, true)
+        ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(post_mean - 0.09545454545454546) < 1e-12
+    assert std.f64.abs(post_var - 0.0009090909090909091) < 1e-12
+    let (flat_mean, flat_var) = experiment_gaussian_posterior(0.1, 0.001, 0.05, 0.01, false)
+        ?? fail std.Malformed { at: 0 }
+    assert flat_mean == 0.1 && flat_var == 0.001
+    assert experiment_gaussian_posterior(0.1, 0.0, 0.05, 0.01, true) is .None
+    let stddev = std.f64.sqrt(post_var)
+    let chance = experiment_chance_to_win(post_mean, stddev, false) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(chance - 0.9992268982614596) < 1e-12
+    let inverse = experiment_chance_to_win(post_mean, stddev, true) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(chance + inverse - 1.0) < 1e-12
+    assert experiment_chance_to_win(post_mean, 0.0, false) is .None
+    let (lo, hi) = experiment_credible_interval(post_mean, stddev, 0.05) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(lo - 0.0363594078242792) < 1e-12
+    assert std.f64.abs(hi - 0.1545496830848117) < 1e-12
+    assert experiment_credible_interval(post_mean, stddev, 0.0) is .None
+}
+
+// test_bayesian.py::TestRelativeEffectSignedBaseline: relative effects divide
+// by the baseline magnitude, so a negative baseline flips the sign.
+test "PostHog experiment relative effect divides by baseline magnitude" {
+    let control = ExperimentSample { n: 2500.0, sum: -25000.0, squares: 312475.0 }
+    let treatment = ExperimentSample { n: 2000.0, sum: -10000.0, squares: 121964.0 }
+    let fixed = experiment_settings(std.json.Value.parse(r#"{"method":"frequentist"}"#)?)
+    let f = experiment_compare(control, treatment, false, fixed) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs((f.low + f.high) / 2.0 - 0.5) < 1e-12
+    assert f.low > 0.0
+}
+
+// backend/test/test_running_time_calculator.py sample-size, detectable
+// effect inversion, variance and running-time vectors.
+test "PostHog experiment minimum detectable effect and sample size" {
+    assert experiment_z_factor(0.95) == 16.0
+    assert experiment_z_factor(1.5) == 16.0
+    assert std.f64.abs(experiment_z_factor(0.9) / 12.603189125119115 - 1.0) < 1e-9
+    assert (experiment_mde_variance("mean_count", 4.0) ?? fail std.Malformed { at: 0 }) == 8.0
+    assert (experiment_mde_variance("mean_sum_or_avg", 50.0) ?? fail std.Malformed { at: 0 }) == 625.0
+    assert experiment_mde_variance("funnel", 0.1) is .None
+    let no_split: Vec<f64> = []
+    assert (experiment_sample_size("mean_count", 4.0, 5.0, 2, .None, no_split) ?? fail std.Malformed { at: 0 }) == 6400
+    assert (experiment_sample_size("mean_sum_or_avg", 50.0, 5.0, 2, .None, no_split) ?? fail std.Malformed { at: 0 }) == 3200
+    assert (experiment_sample_size("funnel", 0.1, 50.0, 2, .None, no_split) ?? fail std.Malformed { at: 0 }) == 1152
+    assert (experiment_sample_size("funnel", 0.1, 50.0, 2, .None, [80.0, 20.0]) ?? fail std.Malformed { at: 0 }) == 1800
+    assert (experiment_sample_size("funnel", 0.1, 50.0, 3, .None, [1.0, 1.0, 1.0]) ?? fail std.Malformed { at: 0 }) == 1728
+    assert (experiment_sample_size("ratio", 10.0, 10.0, 2, .Some(32.0), no_split) ?? fail std.Malformed { at: 0 }) == 1024
+    assert experiment_sample_size("ratio", 10.0, 10.0, 2, .None, no_split) is .None
+    assert experiment_sample_size("funnel", 0.1, 0.0, 2, .None, no_split) is .None
+    assert experiment_sample_size("mean_count", 0.0, 5.0, 2, .None, no_split) is .None
+    assert experiment_sample_size("funnel", 1.5, 50.0, 2, .None, no_split) is .None
+    assert experiment_sample_size("ratio", 10.0, 10.0, 2, .Some(-32.0), no_split) is .None
+    assert std.f64.abs((experiment_detectable_effect("funnel", 0.1, 576.0, 576.0, .None, .None)
+        ?? fail std.Malformed { at: 0 }) - 50.0) < 1e-9
+    let detectable = experiment_detectable_effect("mean_count", 4.0, 3200.0, 3200.0, .None, .None)
+        ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(detectable / 5.0 - 1.0) < 0.01
+    assert experiment_detectable_effect("funnel", 1.5, 100.0, 100.0, .None, .None) is .None
+    assert experiment_detectable_effect("mean_count", 4.0, 0.0, 100.0, .None, .None) is .None
+    assert (experiment_running_time_days(.Some(6400), .Some(100.0)) ?? fail std.Malformed { at: 0 }) == 64
+    assert (experiment_running_time_days(.Some(1000), .Some(300.0)) ?? fail std.Malformed { at: 0 }) == 4
+    assert experiment_running_time_days(.None, .Some(100.0)) is .None
+    assert experiment_running_time_days(.Some(6400), .Some(0.0)) is .None
+}
+
+// hogql_queries/utils.py::aggregate_variants_across_breakdowns over the
+// additive arm fields, preserving first-seen variant order.
+test "PostHog experiment breakdown arms aggregate across combinations" {
+    let arms: Vec<ExperimentArm> = [
+        ExperimentArm { key: "control", number_of_samples: 100, sum: 10, sum_squares: 150 },
+        ExperimentArm { key: "test", number_of_samples: 90, sum: 12, sum_squares: 200 },
+        ExperimentArm { key: "control", number_of_samples: 50, sum: 5, sum_squares: 75 },
+        ExperimentArm { key: "test", number_of_samples: 10, sum: 1, sum_squares: 3 },
+    ]
+    let aggregated = experiment_aggregate_breakdown_arms(arms)
+    assert aggregated.len() == 2
+    assert aggregated[0].key == "control"
+    assert aggregated[0].number_of_samples == 150 && aggregated[0].sum == 15 && aggregated[0].sum_squares == 225
+    assert aggregated[1].key == "test"
+    assert aggregated[1].number_of_samples == 100 && aggregated[1].sum == 13 && aggregated[1].sum_squares == 203
+    let empty: Vec<ExperimentArm> = []
+    assert experiment_aggregate_breakdown_arms(empty).is_empty()
+}

@@ -39,6 +39,13 @@ priv fn funnel_match(item: std.json.Value) -> Option<str> {
     .Some("((${std.text.join(choices," OR ")})$extra)")
 }
 
+// posthog/schema.py EventsNode.optionalInFunnel (funnel.py collects these as
+// 1-indexed optional steps). Clients also send the short "optional" spelling;
+// accept it as an alias so the step is not silently treated as required.
+priv fn funnel_step_optional(item: std.json.Value) -> bool {
+    trend_field(item,"optionalInFunnel") == (.Bool { value: true }) || trend_field(item,"optional") == (.Bool { value: true })
+}
+
 // products/product_analytics/backend/hogql_queries/funnels/funnel.py and
 // funnel-udf/src/steps.rs::process_event at verify/posthog.rev. Each slot contains the
 // current path's timestamps. Keep the first longest match across resets.
@@ -48,6 +55,12 @@ priv fn funnel_statement(query: std.json.Value, team: str, range: InsightDays) -
     let viz = trend_text(filter, "funnelVizType")
     if !order.is_empty() && order != "ordered" && order != "strict" && order != "unordered" { return "" }
     if !viz.is_empty() && viz != "steps" { return "" }
+    // posthog/schema_enums.py FunnelStepReference (default TOTAL,
+    // schema.py FunnelsFilter.funnelStepReference). Display-only upstream:
+    // the frontend derives conversion chips from step counts, so total and
+    // previous produce identical SQL; reject values outside the enum.
+    let step_ref = trend_text(filter, "funnelStepReference")
+    if !step_ref.is_empty() && step_ref != "total" && step_ref != "previous" { return "" }
     let actor = funnel_actor(query) ?? return ""
     let size = trend_field(filter, "funnelWindowInterval").as_u64() ?? 14
     if size == 0 { size = 14 }
@@ -59,6 +72,8 @@ priv fn funnel_statement(query: std.json.Value, team: str, range: InsightDays) -
         "day" => 86400,
         "" => 86400,
         "week" => 604800,
+        // posthog/utils.py DATERANGE_MAP: month is 31 days (funnel.py conversion_window_limit).
+        "month" => 2678400,
         _ => return ""
     }
     if size > 9223372036854 / multiplier { return "" }
@@ -72,7 +87,7 @@ priv fn funnel_statement(query: std.json.Value, team: str, range: InsightDays) -
     let required: u64 = 0
     for item in series {
         base.push(required)
-        if trend_field(item,"optionalInFunnel") == (.Bool { value: true }) {
+        if funnel_step_optional(item) {
             if steps.is_empty() || steps.len()+1 == n || order == "unordered" { return "" }
             optional.push(steps.len()+1)
         } else { required = steps.len()+1 }
@@ -352,4 +367,58 @@ test "PostHog funnel breakdown keys preserve boxed event properties and reject u
     assert keys.len() == 1 && keys[0] == "channel"
     assert funnel_breakdown_keys(boxed) == .Some(keys)
     assert funnel_breakdown_keys(unsupported) is .None
+}
+
+// test_funnel.py:5640 test_funnel_with_optional_steps (counts 8,3,7,3,4).
+// funnel_validation_rules.py ValidateOptionalFunnelSteps also rejects an
+// optional step shadowed by an equivalent required step, but DashHog ports
+// the UDF tied-step semantics instead (verify/journeys.mjs ABBB case), so a
+// shadowed shape stays valid here; see the tied assertion below.
+test "PostHog optional steps accept the optional alias" {
+    let range = InsightDays { first: 1, last: 2, start: .None, end: .None }
+    let canonical = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two","optionalInFunnel":true},{"kind":"EventsNode","event":"step three"},{"kind":"EventsNode","event":"step four","optionalInFunnel":true},{"kind":"EventsNode","event":"step five"}]}"#)?
+    let aliased = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two","optional":true},{"kind":"EventsNode","event":"step three"},{"kind":"EventsNode","event":"step four","optional":true},{"kind":"EventsNode","event":"step five"}]}"#)?
+    let statement = funnel_statement(canonical,"test",range)
+    assert !statement.is_empty() && statement.contains("[2,4]")
+    assert funnel_statement(aliased,"test",range) == statement
+    let first = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one","optional":true},{"kind":"EventsNode","event":"step two"}]}"#)?
+    assert funnel_statement(first,"test",range).is_empty()
+    // funnel-udf tied case ported in verify/journeys.mjs: ABBB with steps
+    // 2,3 optional converts [1,1,1,1] on ABA, so consecutive optional steps
+    // followed by the same required event must stay valid at this layer.
+    let tied = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"tie-a"},{"kind":"EventsNode","event":"tie-b","optionalInFunnel":true},{"kind":"EventsNode","event":"tie-b","optional":true},{"kind":"EventsNode","event":"tie-b"}]}"#)?
+    assert funnel_statement(tied,"test",range).contains("[2,3]")
+    // test_funnel.py:5719 test_funnel_with_optional_steps_same_event (counts
+    // 4,2,1,1): a required step with extra filters narrows the optional step,
+    // so it does not shadow it and the funnel stays valid.
+    let narrowed = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"same_event"},{"kind":"EventsNode","event":"same_event","optionalInFunnel":true},{"kind":"EventsNode","event":"same_event","properties":[{"type":"event","key":"$current_url","value":"url"}]},{"kind":"EventsNode","event":"same_event"}]}"#)?
+    assert !funnel_statement(narrowed,"test",range).is_empty()
+}
+
+// test_funnel.py:2021 test_funnel_conversion_window_seconds (15s window,
+// counts 25,10,0) and funnel_query_context.py funnelWindowInterval/Unit with
+// posthog/utils.py DATERANGE_MAP (month = 31 days).
+test "PostHog funnel window converts interval and unit to the microsecond expiry" {
+    let range = InsightDays { first: 1, last: 2, start: .None, end: .None }
+    let seconds = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"},{"kind":"EventsNode","event":"step three"}],"funnelsFilter":{"funnelWindowInterval":15,"funnelWindowIntervalUnit":"second"}}"#)?
+    assert funnel_statement(seconds,"test",range).contains("<=15000000")
+    let month = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"funnelsFilter":{"funnelWindowInterval":1,"funnelWindowIntervalUnit":"month"}}"#)?
+    assert funnel_statement(month,"test",range).contains("<=2678400000")
+    let plain = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}]}"#)?
+    assert funnel_statement(plain,"test",range).contains("<=1209600000000")
+}
+
+// posthog/schema_enums.py FunnelStepReference (total|previous, default total).
+// Display-only upstream, so both references yield the plain funnel statement.
+test "PostHog funnelStepReference accepts total and previous and rejects other values" {
+    let range = InsightDays { first: 1, last: 2, start: .None, end: .None }
+    let plain = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}]}"#)?
+    let statement = funnel_statement(plain,"test",range)
+    assert !statement.is_empty()
+    for reference in ["total","previous"] {
+        let query = std.json.Value.parse("{\"series\":[{\"kind\":\"EventsNode\",\"event\":\"step one\"},{\"kind\":\"EventsNode\",\"event\":\"step two\"}],\"funnelsFilter\":{\"funnelStepReference\":\"$reference\"}}")?
+        assert funnel_statement(query,"test",range) == statement
+    }
+    let invalid = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"funnelsFilter":{"funnelStepReference":"first"}}"#)?
+    assert funnel_statement(invalid,"test",range).is_empty()
 }

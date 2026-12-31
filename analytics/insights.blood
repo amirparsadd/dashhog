@@ -45,7 +45,7 @@ priv fn run_insight(server: Server, body: str) -> str needs { std.sys.Clock, std
         return lifecycle(server, query, range)?
     }
     if kind == "RetentionQuery" {
-        let .Some(plan) = retention_plan(query, sql_team(server)?, today, server.tz) else { return "" }
+        let .Some(plan) = retention_plan_ws(query, sql_team(server)?, today, server.tz, server.week_start) else { return "" }
         let rows = sql(server.db, plan.statement)?
         return retention_response(plan, decode_counts(rows, (plan.last + 1 - plan.first).to_u64(), plan.lookahead)?)
     }
@@ -55,7 +55,7 @@ priv fn run_insight(server: Server, body: str) -> str needs { std.sys.Clock, std
     }
     let .Some(plan) = daily_plan(query, today) else { return "" }
     let grouped = grouped_counts(server, plan)?
-    let plan = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names: grouped.names }
+    let plan = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names: grouped.names, criteria_op: plan.criteria_op.clone(), criteria_value: plan.criteria_value }
     daily_response(plan, grouped.counts)
 }
 

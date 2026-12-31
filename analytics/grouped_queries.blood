@@ -13,6 +13,8 @@ priv struct DailyPlan {
     priv sticky: bool
     priv cumulative: bool
     priv names: Vec<str>
+    priv criteria_op: str = ""
+    priv criteria_value: i64 = -1
 }
 
 priv fn daily_plan(query: std.json.Value, today: i64) -> Option<DailyPlan> {
@@ -35,10 +37,19 @@ priv fn daily_plan(query: std.json.Value, today: i64) -> Option<DailyPlan> {
     if width == 0 || width > 3661 || (!sticky && width != 1) { return .None }
     let weekdays = std.json.decode<Vec<u64>>(trend_field(range, "daysOfWeek").encode()) ?? []
     let cumulative = false
+    let criteria_op = ""
+    let criteria_value: i64 = -1
     if sticky {
         let filter = trend_field(query, "stickinessFilter")
         cumulative = trend_text(filter, "computedAs") == "cumulative"
-        if !weekdays.is_empty() || !trend_field(filter, "stickinessCriteria").is_null() { return .None }
+        if !weekdays.is_empty() { return .None }
+        let criteria = trend_field(filter, "stickinessCriteria")
+        if !criteria.is_null() {
+            let cop = trend_text(criteria, "operator")
+            criteria_op = if cop == "gt" { ">" } else if cop == "gte" { ">=" } else if cop == "lt" { "<" } else if cop == "lte" { "<=" } else if cop == "eq" || cop == "exact" || cop.is_empty() { "=" } else { return .None }
+            criteria_value = trend_field(criteria, "value").as_i64() ?? return .None
+            if criteria_value < 0 { return .None }
+        }
     } else {
         let filter = trend_field(query, "trendsFilter")
         let display = trend_text(filter, "display")
@@ -62,7 +73,7 @@ priv fn daily_plan(query: std.json.Value, today: i64) -> Option<DailyPlan> {
         if sticky && math == "hogql" { return .None }
         if !sticky && !math.is_empty() && math != "total" && math != "dau" && math != "weekly_active" && math != "monthly_active" && math != "unique_session" && math != "unique_group" { return .None }
     }
-    .Some(DailyPlan { first, last, width, series: items, filters, weekdays, sticky, cumulative, names })
+    .Some(DailyPlan { first, last, width, series: items, filters, weekdays, sticky, cumulative, names, criteria_op, criteria_value })
 }
 
 priv fn day_slots(plan: DailyPlan) -> u64 {
@@ -269,7 +280,8 @@ priv fn daily_sql(plan: DailyPlan, team: str, index: u64, action_clause: str, tz
         // StickinessQueryRunner._events_query: distinct actor/interval pairs,
         // intervals per actor, then the actor histogram. Intervals align to date_to.
         let pairs = "SELECT $actor AS actor, intDiv($last - ($day), $width) AS slot FROM events_with_people WHERE $predicate AND ($day) BETWEEN $first AND $last AND actor != '' GROUP BY actor, slot"
-        let active = "SELECT actor, count() AS n FROM ($pairs) GROUP BY actor"
+        let having = if plan.criteria_op.is_empty() { "" } else { " HAVING count() ${plan.criteria_op} ${plan.criteria_value}" }
+        let active = "SELECT actor, count() AS n FROM ($pairs) GROUP BY actor$having"
         return "SELECT $index, n - 1 AS bucket, count() FROM ($active) GROUP BY bucket"
     }
     // TrendsQueryBuilder._base_events_query and _inner_select_query. Rolling
@@ -323,7 +335,7 @@ priv fn grouped_counts(server: Server, plan: DailyPlan) -> GroupedCounts needs {
             clauses.push("")
         }
     }
-    let resolved = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names }
+    let resolved = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names, criteria_op: plan.criteria_op.clone(), criteria_value: plan.criteria_value }
     let parts: Vec<str> = []
     for index in 0..resolved.series.len() { parts.push(daily_sql(resolved, team, index, clauses[index], server.tz)) }
     let statement = std.text.join(parts, " UNION ALL ")

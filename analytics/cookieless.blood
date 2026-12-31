@@ -1,0 +1,415 @@
+namespace dashhog
+
+// Port of rust/common/cookieless/{hash,manager,constants}.rs (and the
+// identify semantics of nodejs/src/ingestion/common/cookieless/
+// cookieless-manager.ts). The sentinel distinct ID "$posthog_cookieless"
+// is rewritten at capture to "cookieless_" + base64(16-byte SipHash-2-4
+// 128-bit hash), trimming "=" padding exactly like upstream
+// hash_to_distinct_id.
+//
+// Divergences from upstream, by design:
+// - Salt and identify counts live in Postgres (dashhog.cookieless_salt /
+//   dashhog.cookieless_identify) instead of Redis; the salt is per team
+//   and day (upstream salts are global per day). Salt rows never expire,
+//   which upstream's 96h Redis TTL also effectively allows for late events.
+// - The salt day is the event timestamp in the TEAM timezone (upstream
+//   prefers the event's $timezone property, then the team timezone).
+// - Root domain is approximated with the last two host labels instead of
+//   the public-suffix list, so e.g. "example.co.uk" hashes as "co.uk"
+//   where upstream uses "example.co.uk". Ports are preserved, and a bare
+//   IPv6 host is bracket-wrapped without address compression.
+// - Legacy capture() has no request, so IP/UA/host come only from event
+//   properties ($ip, $raw_user_agent, $host) and default to "" (upstream
+//   drops such events; we hash with empty strings instead). Capture v1
+//   additionally falls back to the request's x-forwarded-for, user-agent
+//   and host headers. The connection IP is never available here.
+// - Identify counts increment on every cookieless $identify; upstream
+//   stores a set of identify event UUIDs, so redeliveries double-count
+//   here. Any Postgres failure leaves the event untouched (fail open)
+//   instead of upstream's fail-closed drop.
+// - cookieless_enabled() gates on the DASHHOG_COOKIELESS env var only.
+//   The per-team column (cookieless_server_hash_mode) does not exist in
+//   our schema yet; wiring it into cookieless_enabled is follow-up work
+//   for the orchestrator.
+// Sessions/device IDs from the TS manager are out of scope.
+
+priv fn cookieless_migrations() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS dashhog.cookieless_salt (
+        team_id bigint NOT NULL REFERENCES dashhog.posthog_team(id) ON DELETE CASCADE,
+        day text NOT NULL,
+        salt_hex text NOT NULL CHECK (length(salt_hex) = 32),
+        PRIMARY KEY (team_id, day)
+    );
+    CREATE TABLE IF NOT EXISTS dashhog.cookieless_identify (
+        base_hash text NOT NULL,
+        team_id bigint NOT NULL REFERENCES dashhog.posthog_team(id) ON DELETE CASCADE,
+        count bigint NOT NULL DEFAULT 0,
+        expires_at timestamptz NOT NULL,
+        PRIMARY KEY (team_id, base_hash)
+    );
+    """
+}
+
+priv fn cookieless_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path = dashhog;
+        ${cookieless_migrations()}
+        COMMIT;
+    """, [])?
+}
+
+// Global kill switch until the per-team cookieless_server_hash_mode
+// column lands; team_id is accepted now so callers do not change later.
+priv fn cookieless_enabled(team_id: u64) -> bool needs { std.sys.Env } {
+    let _ = team_id
+    (std.os.env("DASHHOG_COOKIELESS") ?? "") != "disabled"
+}
+
+// IDENTIFIES_TTL from constants.rs: 24h + 72h ingestion lag +
+// 12h max negative offset + 14h max positive offset = 122h.
+priv fn cookieless_identifies_ttl_seconds() -> u64 { 439_200 }
+
+priv fn cookieless_rotl(x: u64, b: u64) -> u64 { (x << b) | (x >> (64 - b)) }
+
+@derive(Copy)
+priv struct CookielessState {
+    priv v0: u64
+    priv v1: u64
+    priv v2: u64
+    priv v3: u64
+}
+
+@overflow(wrap)
+priv fn cookieless_sip_round(state: CookielessState) -> CookielessState {
+    let v0 = state.v0
+    let v1 = state.v1
+    let v2 = state.v2
+    let v3 = state.v3
+    v0 = v0 + v1
+    v1 = cookieless_rotl(v1, 13)
+    v1 = v1 ^ v0
+    v0 = cookieless_rotl(v0, 32)
+    v2 = v2 + v3
+    v3 = cookieless_rotl(v3, 16)
+    v3 = v3 ^ v2
+    v0 = v0 + v3
+    v3 = cookieless_rotl(v3, 21)
+    v3 = v3 ^ v0
+    v2 = v2 + v1
+    v1 = cookieless_rotl(v1, 17)
+    v1 = v1 ^ v2
+    v2 = cookieless_rotl(v2, 32)
+    CookielessState { v0, v1, v2, v3 }
+}
+
+// SipHash-2-4 with 128-bit output, as in the Rust siphasher crate's
+// SipHasher24 Hasher128: v1 is XORed with 0xee at init, finalization
+// XORs v2 with 0xee for h1 and then v1 with 0xdd for h2.
+@overflow(wrap)
+priv fn cookieless_sip128(key0: u64, key1: u64, data: Vec<u8>) -> (u64, u64) {
+    let state = CookielessState {
+        v0: 0x736f6d6570736575 ^ key0
+        v1: (0x646f72616e646f6d ^ key1) ^ 0xee
+        v2: 0x6c7967656e657261 ^ key0
+        v3: 0x7465646279746573 ^ key1
+    }
+    let at: u64 = 0
+    while at + 8 <= data.len() {
+        let m = std.bytes.load_u64_le(data.view_of(), at)
+        state.v3 = state.v3 ^ m
+        state = cookieless_sip_round(state)
+        state = cookieless_sip_round(state)
+        state.v0 = state.v0 ^ m
+        at += 8
+    }
+    let last: u64 = (data.len() & 0xff) << 56
+    let tail: u64 = 0
+    while at + tail < data.len() {
+        last = last | (data[at + tail].to_u64() << (8 * tail))
+        tail += 1
+    }
+    state.v3 = state.v3 ^ last
+    state = cookieless_sip_round(state)
+    state = cookieless_sip_round(state)
+    state.v0 = state.v0 ^ last
+    state.v2 = state.v2 ^ 0xee
+    for _ in 0..4 { state = cookieless_sip_round(state) }
+    let h1 = state.v0 ^ state.v1 ^ state.v2 ^ state.v3
+    state.v1 = state.v1 ^ 0xdd
+    for _ in 0..4 { state = cookieless_sip_round(state) }
+    let h2 = state.v0 ^ state.v1 ^ state.v2 ^ state.v3
+    (h1, h2)
+}
+
+priv fn cookieless_truncate_extra(extra: str) -> str {
+    let result = ""
+    let count: u64 = 0
+    for c in extra.chars() {
+        if count == 100 { break }
+        std.text.push_char(mut result, c)
+        count += 1
+    }
+    result
+}
+
+// rust/common/cookieless hash.rs do_hash. Returns an empty Vec when the
+// salt is not exactly 16 bytes (upstream's HashError::InvalidSaltSize).
+priv fn cookieless_hash(salt: Vec<u8>, team_id: u64, ip: str, root_domain: str, user_agent: str, n: u64, hash_extra: str) -> Vec<u8> {
+    if salt.len() != 16 { return Vec.new() }
+    let key0 = std.bytes.load_u64_le(salt.view_of(), 0)
+    let key1 = std.bytes.load_u64_le(salt.view_of(), 8)
+    let extra = cookieless_truncate_extra(hash_extra)
+    let input = "$team_id-$ip-$root_domain-$user_agent-$n-$extra"
+    let (h1, h2) = cookieless_sip128(key0, key1, std.bytes.of_str(input))
+    // Upstream rearrangement: h2[4..8] || h2[0..4] || h1[4..8] || h1[0..4].
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le((h2 >> 32).to_u32())
+    out.push_u32_le((h2 & 0xffffffff).to_u32())
+    out.push_u32_le((h1 >> 32).to_u32())
+    out.push_u32_le((h1 & 0xffffffff).to_u32())
+    out.into_vec()
+}
+
+priv fn cookieless_distinct_id(hash: Vec<u8>) -> str {
+    let encoded = std.enc.base64_str(hash.view_of(), .Standard)
+    while encoded.ends_with("=") { encoded = encoded[0..encoded.len() - 1].clone() }
+    "cookieless_$encoded"
+}
+
+test "cookieless distinct IDs match upstream hash_to_distinct_id" {
+    // rust/common/cookieless manager.rs test_hash_to_distinct_id.
+    let hash: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    assert cookieless_distinct_id(hash) == "cookieless_AQIDBAUGBwgJCgsMDQ4PEA"
+}
+
+// Vectors from rust/common/cookieless/src/test_cases.json test_cases
+// (indices 0, 1, 2, 4, 6, 8, 9): expected base64 with padding, compared
+// through cookieless_distinct_id which trims the padding like upstream.
+test "cookieless hash matches upstream test_cases.json vectors" {
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3"
+    let salt = "AQIDBAUGBwgJCgsMDQ4PEA=="
+    assert cookieless_distinct_id(cookieless_hash(std.enc.base64_decode_vec(salt, .Standard)?, 1, "1.2.3.4", "example.com", ua, 0, "")) == "cookieless_jZfBjkLcdjlQTVmIKIhC3Q"
+    assert cookieless_distinct_id(cookieless_hash(std.enc.base64_decode_vec("BBBBBBBBBBBBBBBBBBBBBA==", .Standard)?, 1, "1.2.3.4", "example.com", ua, 0, "")) == "cookieless_+enbKKNpXkdkAyA7u+VkRA"
+    assert cookieless_distinct_id(cookieless_hash(std.enc.base64_decode_vec(salt, .Standard)?, 3000, "1.2.3.4", "example.com", ua, 0, "")) == "cookieless_BiC9Zpcr2Ctyc6mvZh4+lg"
+    assert cookieless_distinct_id(cookieless_hash(std.enc.base64_decode_vec(salt, .Standard)?, 1, "1.2.3.4", "other.com", ua, 0, "")) == "cookieless_HSTgvTovdKSCZxOWE0fiOA"
+    assert cookieless_distinct_id(cookieless_hash(std.enc.base64_decode_vec(salt, .Standard)?, 1, "1.2.3.4", "example.com", ua, 1, "")) == "cookieless_igaaEDUIUxmCqAaPyFWP7Q"
+    let long_extra = "Sphinx of Black Quartz, Judge My Vow. This is a pretty long extra string - it is exactly 100 chars!!! Actually no, it's longer, to make sure that this is truncated properly"
+    assert cookieless_distinct_id(cookieless_hash(std.enc.base64_decode_vec(salt, .Standard)?, 1, "1.2.3.4", "example.com", ua, 0, long_extra)) == "cookieless_lPLnR7N4qR683u8oyGmTGg"
+    let ff_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0"
+    assert cookieless_distinct_id(cookieless_hash(std.enc.base64_decode_vec("ymdOUMYgo0sM6RlAEjs6qQ==", .Standard)?, 1, "127.0.0.1", "127.0.0.1:3000", ff_ua, 0, "")) == "cookieless_/R98LDV5ssv0VIx1j8n8aQ"
+    assert cookieless_hash(Vec.new(), 42, "127.0.0.1", "example.com", "Mozilla/5.0", 0, "extra").is_empty()
+}
+
+priv fn cookieless_is_ipv4(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 { return false }
+        let value: u64 = 0
+        for c in part.chars() {
+            if c < 48 || c > 57 { return false }
+            value = value * 10 + (c - 48).to_u64()
+        }
+        if value > 255 { return false }
+    }
+    true
+}
+
+priv fn cookieless_cut_at(text: str, markers: Vec<str>) -> str {
+    let cut = text.len()
+    for marker in markers {
+        if (try text.find(marker)) is .Ok(at) {
+            if at < cut { cut = at }
+        }
+    }
+    text[0..cut].clone()
+}
+
+// Last-two-labels approximation of upstream extract_root_domain (which
+// uses the public-suffix list for the eTLD+1). Scheme, userinfo, path,
+// query and fragment are stripped; the port is preserved.
+priv fn cookieless_root_domain(host: str) -> str {
+    let text = host.trim().clone()
+    if (try text.find("://")) is .Ok(at) { text = text[at + 3..].clone() }
+    text = cookieless_cut_at(text, ["/", "?", "#"])
+    if (try text.find("@")) is .Ok(at) { text = text[at + 1..].clone() }
+    while text.ends_with(".") { text = text[0..text.len() - 1].clone() }
+    if text.starts_with("[") {
+        if (try text.find("]")) is .Ok(close) {
+            let bracketed = text[0..close + 1].clone()
+            bracketed.push(text[close + 1..].clone())
+            return bracketed
+        }
+        return text
+    }
+    let colons: u64 = 0
+    for c in text.chars() {
+        if c == 58 { colons += 1 }
+    }
+    if colons > 1 { return "[$text]" }
+    let name = text.clone()
+    let port = ""
+    if colons == 1 {
+        let parts = text.split(":")
+        name = parts[0].clone()
+        port = ":${parts[1]}"
+    }
+    if name.is_empty() { return "" }
+    if name == "localhost" { return "127.0.0.1$port" }
+    if cookieless_is_ipv4(name) { return "$name$port" }
+    let labels = name.split(".")
+    if labels.len() <= 2 { return "$name$port" }
+    "${labels[labels.len() - 2]}.${labels[labels.len() - 1]}$port"
+}
+
+test "cookieless root domain keeps the last two labels and the port" {
+    assert cookieless_root_domain("sub.example.com") == "example.com"
+    assert cookieless_root_domain("https://test.example.com/foo") == "example.com"
+    assert cookieless_root_domain("http://localhost:3000") == "127.0.0.1:3000"
+    assert cookieless_root_domain("http://127.0.0.1:3000/foo") == "127.0.0.1:3000"
+    assert cookieless_root_domain("example.com:8080") == "example.com:8080"
+    assert cookieless_root_domain("1.2.3.4:5000") == "1.2.3.4:5000"
+    assert cookieless_root_domain("") == ""
+    assert cookieless_root_domain("example.com") == "example.com"
+    // Known divergence: upstream's public-suffix list returns
+    // "example.co.uk" here; the last-two-labels rule returns "co.uk".
+    assert cookieless_root_domain("sub.example.co.uk:8080") == "co.uk:8080"
+}
+
+priv fn cookieless_hex_encode(data: [u8]) -> str {
+    let out = ""
+    for b in data {
+        std.text.push_char(mut out, hex_char((b >> 4).to_u64()))
+        std.text.push_char(mut out, hex_char((b & 15).to_u64()))
+    }
+    out
+}
+
+priv fn hex_char(nibble: u64) -> std.text.Char {
+    if nibble < 10 { return std.text.Char(48 + nibble.to_u32()) }
+    std.text.Char(87 + nibble.to_u32())
+}
+
+priv fn cookieless_hex_decode(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    if text.len() % 2 != 0 { return out }
+    let at: u64 = 0
+    while at < text.len() {
+        let hi = std.enc.hex_nibble(text.byte(at)) ?? return Vec.new()
+        let lo = std.enc.hex_nibble(text.byte(at + 1)) ?? return Vec.new()
+        out.push((hi << 4) | lo)
+        at += 2
+    }
+    out
+}
+
+priv fn cookieless_pg(pg: Postgres, statement: str, args: Vec<str>) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    (try pg_query(pg, statement, args)).ok() ?? ""
+}
+
+// Upsert-on-read: a random 16-byte salt is generated per team/day in the
+// team timezone; concurrent inserts resolve to the first stored salt.
+priv fn cookieless_salt_for(pg: Postgres, team_id: u64, timestamp: str, tz: str) -> Vec<u8> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let candidate = (try std.sys.Random.bytes(16)).ok() ?? return Vec.new()
+    let candidate_hex = cookieless_hex_encode(candidate.view_of())
+    let team_text = "$team_id"
+    for zone in [tz_literal(tz), "'UTC'"] {
+        let raw = cookieless_pg(pg, """
+            WITH d AS (SELECT ($$1::timestamptz AT TIME ZONE ${zone})::date AS day),
+            ins AS (
+                INSERT INTO dashhog.cookieless_salt(team_id, day, salt_hex)
+                SELECT $$2::bigint, day::text, $$3 FROM d
+                ON CONFLICT (team_id, day) DO NOTHING RETURNING salt_hex
+            )
+            SELECT coalesce(
+                (SELECT salt_hex FROM ins),
+                (SELECT salt_hex FROM dashhog.cookieless_salt s JOIN d
+                    ON s.team_id = $$2::bigint AND s.day = d.day::text))
+        """, [timestamp.clone(), team_text.clone(), candidate_hex.clone()])
+        if !raw.is_empty() { return cookieless_hex_decode(raw) }
+    }
+    Vec.new()
+}
+
+priv fn cookieless_identify_count(pg: Postgres, team_id: u64, base_hex: str) -> u64 needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let raw = cookieless_pg(pg, """
+        SELECT count::text FROM dashhog.cookieless_identify
+        WHERE team_id = $$1::bigint AND base_hash = $$2 AND expires_at > now()
+    """, ["$team_id", base_hex.clone()])
+    std.text.parse_u64(raw) ?? 0
+}
+
+priv fn cookieless_identify_increment(pg: Postgres, team_id: u64, base_hex: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let _ = cookieless_pg(pg, """
+        INSERT INTO dashhog.cookieless_identify(base_hash, team_id, count, expires_at)
+        VALUES ($$2, $$1::bigint, 1, now() + make_interval(secs => $$3::bigint))
+        ON CONFLICT (team_id, base_hash) DO UPDATE SET
+            count = CASE WHEN cookieless_identify.expires_at <= now() THEN 1
+                ELSE cookieless_identify.count + 1 END,
+            expires_at = now() + make_interval(secs => $$3::bigint)
+    """, ["$team_id", base_hex.clone(), "${cookieless_identifies_ttl_seconds()}"])
+}
+
+priv fn cookieless_pick(primary: str, fallback: str) -> str {
+    if !primary.is_empty() { return primary.clone() }
+    fallback.clone()
+}
+
+priv struct CookielessFallbacks {
+    priv ip: str
+    priv user_agent: str
+    priv host: str
+}
+
+// Rewrites a cookieless event in place at capture: sentinel distinct IDs
+// (and sentinel $anon_distinct_id on $identify) become the cookieless
+// hash; cookieless $identify events increment the identify count after
+// hashing with the pre-increment count, matching the TS manager. The
+// fallback ip/user_agent/host strings are only used when the matching
+// event properties ($ip/$raw_user_agent/$host) are absent.
+priv fn cookieless_apply(token: str, timestamp: str, event: str, fallbacks: CookielessFallbacks, distinct_id: str, properties: std.json.Value) -> (str, std.json.Value) needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let sentinel = "$$posthog_cookieless"
+    let mode = (properties.get("$$cookieless_mode") ?? .Null).as_bool() == .Some(true)
+    let sentinel_distinct = distinct_id == sentinel
+    let sentinel_anon = field(properties, "$$anon_distinct_id") == sentinel
+    let is_identify = event == "$$identify"
+    if !sentinel_distinct && !sentinel_anon && !(is_identify && mode) {
+        return (distinct_id.clone(), properties.clone())
+    }
+    let pg = (try postgres_config()).ok() ?? return (distinct_id.clone(), properties.clone())
+    let scope = (try pg_capture_scope(pg, token)).ok() ?? return (distinct_id.clone(), properties.clone())
+    if scope.is_null() { return (distinct_id.clone(), properties.clone()) }
+    let team_id = trend_field(scope, "id").as_u64() ?? 0
+    if team_id == 0 || !cookieless_enabled(team_id) {
+        return (distinct_id.clone(), properties.clone())
+    }
+    let ip = cookieless_pick(field(properties, "$$ip"), fallbacks.ip)
+    let user_agent = cookieless_pick(field(properties, "$$raw_user_agent"), fallbacks.user_agent)
+    let host = cookieless_pick(field(properties, "$$host"), fallbacks.host)
+    let extra = field(properties, "$$cookieless_extra")
+    let salt = cookieless_salt_for(pg, team_id, timestamp, field(scope, "timezone"))
+    if salt.len() != 16 { return (distinct_id.clone(), properties.clone()) }
+    let root_domain = cookieless_root_domain(host)
+    let base_hash = cookieless_hash(salt, team_id, ip, root_domain, user_agent, 0, extra)
+    if base_hash.len() != 16 { return (distinct_id.clone(), properties.clone()) }
+    let base_hex = cookieless_hex_encode(base_hash.view_of())
+    let count = cookieless_identify_count(pg, team_id, base_hex)
+    let final_hash = base_hash
+    if count > 0 {
+        final_hash = cookieless_hash(salt, team_id, ip, root_domain, user_agent, count, extra)
+    }
+    if final_hash.len() != 16 { return (distinct_id.clone(), properties.clone()) }
+    let final_id = cookieless_distinct_id(final_hash)
+    if is_identify { cookieless_identify_increment(pg, team_id, base_hex) }
+    let resolved_id = distinct_id.clone()
+    if sentinel_distinct { resolved_id = final_id.clone() }
+    let resolved_props = properties.clone()
+    if sentinel_anon {
+        let patch = std.json.object()
+        patch.push("$$anon_distinct_id", .Str { value: final_id })
+        resolved_props = capture_overlay(properties, patch.finish(), [])
+    }
+    (resolved_id, resolved_props)
+}

@@ -9,9 +9,10 @@ priv fn identity_migrate(db: ClickHouse) needs { std.sys.Dns, std.sys.Net, std.s
         ENGINE = ReplacingMergeTree(version) ORDER BY (team_id,distinct_id)
     """)?
     let _ = sql(db, """
-        CREATE VIEW IF NOT EXISTS events_with_people AS
+        CREATE OR REPLACE VIEW events_with_people AS
         SELECT e.team_id AS team_id,e.payload AS payload,
-            if(empty(o.person_id),concat('d:',JSONExtractString(e.payload,'distinct_id')),concat('p:',o.person_id)) AS resolved_person_id
+            if(o.distinct_id=JSONExtractString(e.payload,'distinct_id') AND empty(o.person_id),'',
+               if(empty(o.person_id),concat('d:',JSONExtractString(e.payload,'distinct_id')),concat('p:',o.person_id))) AS resolved_person_id
         FROM events AS e LEFT JOIN (
             SELECT team_id,distinct_id,argMax(person_id,version) AS person_id
             FROM person_distinct_id_overrides GROUP BY team_id,distinct_id
