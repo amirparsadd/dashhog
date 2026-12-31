@@ -1,0 +1,111 @@
+namespace dashhog
+
+// nodejs/src/common/groups/group-type-manager.ts and
+// nodejs/src/ingestion/common/groups/group-update.ts
+priv fn group_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg,"""
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,6); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_grouptypemapping(
+            project_id bigint NOT NULL REFERENCES posthog_project ON DELETE CASCADE,
+            group_type varchar(400) NOT NULL, group_type_index int NOT NULL CHECK(group_type_index BETWEEN 0 AND 4),
+            name_singular varchar(400), name_plural varchar(400), detail_dashboard bigint, default_columns jsonb,
+            created_at timestamptz NOT NULL,
+            PRIMARY KEY(project_id,group_type), UNIQUE(project_id,group_type_index)
+        );
+        CREATE TABLE IF NOT EXISTS posthog_group(
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            group_type_index int NOT NULL, group_key varchar(400) NOT NULL,
+            group_properties jsonb NOT NULL DEFAULT '{}', created_at timestamptz NOT NULL,
+            version bigint NOT NULL DEFAULT 1, PRIMARY KEY(team_id,group_type_index,group_key)
+        );
+        CREATE TABLE IF NOT EXISTS group_processed_event(
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            event_uuid uuid NOT NULL, PRIMARY KEY(team_id,event_uuid)
+        );
+        CREATE OR REPLACE FUNCTION ingest_groups(scope uuid, batch text) RETURNS jsonb
+        LANGUAGE plpgsql SET search_path=dashhog AS $$groups$$
+        DECLARE
+            tid bigint; pid bigint; ev json; props json; kind text; idx int;
+            seen timestamptz; gkey text; changes jsonb; names text[]; mapping jsonb;
+        BEGIN
+            SELECT id,project_id INTO STRICT tid,pid FROM posthog_team WHERE uuid=scope;
+            PERFORM pg_advisory_xact_lock(hashtextextended('groups:' || pid,0));
+            SELECT coalesce(jsonb_object_agg(group_type,group_type_index),'{}') INTO mapping
+                FROM posthog_grouptypemapping WHERE project_id=pid;
+            FOR ev IN SELECT line::json FROM unnest(string_to_array(batch,chr(10))) line WHERE line<>'' LOOP
+                props := ev->'properties';
+                seen := (ev->>'timestamp')::timestamptz;
+                names := ARRAY[]::text[];
+                IF json_typeof(props->'$$groups')='object' THEN
+                    names := ARRAY(SELECT json_object_keys(props->'$$groups'));
+                END IF;
+                IF ev->>'event'='$$groupidentify' AND props->>'$$group_type' IS NOT NULL THEN
+                    names := array_append(names,props->>'$$group_type');
+                END IF;
+                FOREACH kind IN ARRAY names LOOP
+                    IF length(kind)>400 OR kind='' OR mapping ? kind THEN CONTINUE; END IF;
+                    SELECT min(i) INTO idx FROM generate_series(0,4) i WHERE NOT EXISTS(
+                        SELECT 1 FROM posthog_grouptypemapping WHERE project_id=pid AND group_type_index=i);
+                    EXIT WHEN idx IS NULL;
+                    INSERT INTO posthog_grouptypemapping(project_id,group_type,group_type_index,created_at)
+                        VALUES(pid,kind,idx,seen);
+                    mapping := mapping || jsonb_build_object(kind,idx);
+                END LOOP;
+                IF ev->>'event' <> '$$groupidentify' THEN CONTINUE; END IF;
+                idx := (mapping->>(props->>'$$group_type'))::int;
+                gkey := props->>'$$group_key';
+                IF idx IS NULL OR gkey IS NULL OR length(gkey) NOT BETWEEN 1 AND 400 THEN CONTINUE; END IF;
+                INSERT INTO group_processed_event VALUES(tid,(ev->>'uuid')::uuid) ON CONFLICT DO NOTHING;
+                IF NOT FOUND THEN CONTINUE; END IF;
+                changes := CASE WHEN json_typeof(props->'$$group_set')='object' THEN (props->'$$group_set')::jsonb ELSE '{}' END;
+                INSERT INTO posthog_group(team_id,group_type_index,group_key,group_properties,created_at)
+                    VALUES(tid,idx,gkey,changes,seen)
+                    ON CONFLICT(team_id,group_type_index,group_key) DO UPDATE SET
+                    group_properties=posthog_group.group_properties || excluded.group_properties,
+                    version=posthog_group.version+1
+                    WHERE posthog_group.group_properties IS DISTINCT FROM posthog_group.group_properties || excluded.group_properties;
+            END LOOP;
+            RETURN mapping;
+        END $$groups$$;
+        COMMIT;
+    """,[])?
+}
+
+// nodejs/src/ingestion/common/steps/event-processing/groups.ts
+priv fn enrich_groups(props: std.json.Value, mapping: std.json.Value) -> std.json.Value {
+    let groups = trend_field(props,"$$groups")
+    let patch = std.json.object()
+    if groups is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if trend_field(mapping,keys[i]).as_u64() is .Some(idx) {
+                patch.push("$$group_$idx",values[i].clone())
+            }
+        }
+    }
+    capture_overlay(props,patch.finish(),[])
+}
+
+priv fn group_ingest(pg: Postgres, team: str, events: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    if !events.contains("\"$$groups\"") && !events.contains("\"$$groupidentify\"") { return events.clone() }
+    let raw = pg_query(pg,"SELECT dashhog.ingest_groups($$1,$$2)",[team.clone(),person_json(events)])?
+    let mapping = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+    let enriched = ""
+    for line in events.lines() {
+        let ev = std.json.decode<Captured>(line) ?? fail std.Malformed { at: 0 }
+        ev.properties = enrich_groups(ev.properties,mapping)
+        enriched.push(std.json.encode(ev))
+        enriched.push("\n")
+    }
+    enriched
+}
+
+test "group mapping keeps supplied properties and skips unallocated types" {
+    let props = std.json.Value.parse(r#"{"foo":"bar","$groups":{"org":"posthog","project":"web","unknown":"other"}}"#)?
+    let mapping = std.json.Value.parse(r#"{"org":0,"project":1}"#)?
+    let result = enrich_groups(props,mapping)
+    assert field(result,"foo")=="bar" && field(result,"$$group_0")=="posthog" && field(result,"$$group_1")=="web"
+    assert result.get_view("$$group_2") is .None
+    assert trend_field(result,"$$groups").encode()==trend_field(props,"$$groups").encode()
+}

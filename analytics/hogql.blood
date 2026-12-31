@@ -1,0 +1,361 @@
+namespace dashhog
+
+// posthog/hogql/grammar/HogQLParser.g4 selectStmt, columnExpr and orderExpr.
+// Parse a bounded SELECT grammar. Never send user SQL or column aliases to ClickHouse.
+priv struct HogParser {
+    priv tokens: Vec<str>
+    priv pos: u64 = 0
+    priv values: std.json.Value
+    priv aliases: Vec<str>
+    priv variables: std.json.Value
+    priv mask: str
+    priv team_id: u64
+}
+
+priv struct HogPlan {
+    priv sql: str
+    priv columns: Vec<str>
+    priv limit: u64
+    priv offset: u64
+    priv explicit: bool
+}
+
+priv fn hog_word(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == 95 || c == 36
+}
+
+priv fn hog_lex(source: str) -> Option<Vec<str>> {
+    if source.len() > 16384 { return .None }
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    while i < source.len() {
+        let start = i
+        let c = std.text.byte(source,i)
+        i += 1
+        if std.text.is_ascii_space(c) { continue }
+        if hog_word(c) {
+            while i < source.len() && hog_word(std.text.byte(source,i)) { i += 1 }
+        } else if c == 39 || c == 34 || c == 96 {
+            loop {
+                if i == source.len() { return .None }
+                let ch = std.text.byte(source,i)
+                i += 1
+                if ch == c {
+                    if i < source.len() && std.text.byte(source,i) == c { i += 1; continue }
+                    break
+                }
+            }
+        } else {
+            if c > 127 || !"(),.=<>!;{}*-".contains(source[start..i]) { return .None }
+            if (c == 60 || c == 62 || c == 33) && i < source.len() && std.text.byte(source,i) == 61 { i += 1 }
+        }
+        if tokens.len() >= 512 { return .None }
+        tokens.push(source[start..i].clone())
+    }
+    .Some(tokens)
+}
+
+priv fn hog_peek(p: HogParser) -> str {
+    if p.pos >= p.tokens.len() { return "" }
+    p.tokens[p.pos].clone()
+}
+
+priv fn hog_eat(mut p: HogParser, token: str) -> bool {
+    if !std.text.eq_ignore_ascii_case(hog_peek(p),token) { return false }
+    p.pos += 1
+    true
+}
+
+priv fn hog_name(token: str) -> Option<str> {
+    if token.is_empty() { return .None }
+    if token.starts_with("\"") || token.starts_with("`") { return .Some(token[1..token.len()-1].clone()) }
+    if !hog_word(std.text.byte(token,0)) { return .None }
+    .Some(token.clone())
+}
+
+priv fn hog_expr(mut p: HogParser, depth: u64) -> Option<str> {
+    if depth > 12 { return .None }
+    let raw = hog_peek(p)
+    if raw.is_empty() { return .None }
+    p.pos += 1
+    if raw.starts_with("'") { return .Some(sql_text(raw[1..raw.len()-1].clone().replace("''","'"))) }
+    if raw == "{" {
+        let key = hog_name(hog_peek(p)) ?? return .None
+        p.pos += 1
+        let value: std.json.Value = .Null
+        if key == "variables" && hog_eat(mut p,".") {
+            let code = hog_name(hog_peek(p)) ?? return .None
+            p.pos += 1
+            if p.variables is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    if trend_text(values[i],"code_name") == code {
+                        value = trend_field(values[i],"value")
+                        break
+                    }
+                }
+            }
+        } else {
+            value = p.values.get(key) ?? return .None
+        }
+        if !hog_eat(mut p,"}") { return .None }
+        if value.as_str() is .Some(s) { return .Some(sql_text(s)) }
+        let n = value.as_u64() ?? return .None
+        return .Some("$n")
+    }
+    if std.text.is_ascii_digit(std.text.byte(raw,0)) { let n = std.text.parse_u64(raw) ?? return .None; return .Some("$n") }
+    let name = hog_name(raw) ?? return .None
+    if hog_eat(mut p,"(") {
+        if std.text.eq_ignore_ascii_case(name,"now") || std.text.eq_ignore_ascii_case(name,"today") {
+            if !hog_eat(mut p,")") { return .None }
+            let time = if std.text.eq_ignore_ascii_case(name,"now") { "now('UTC')" } else { "today()" }
+            if hog_eat(mut p,"-") {
+                if !hog_eat(mut p,"interval") { return .None }
+                let n = hog_unsigned(mut p) ?? return .None
+                if n>100000 { return .None }
+                let unit = std.text.ascii_upper_str(hog_peek(p))
+                let units: Vec<str> = ["SECOND","MINUTE","HOUR","DAY","WEEK","MONTH","YEAR"]
+                if !units.contains(unit) { return .None }
+                p.pos += 1
+                time.push(" - INTERVAL $n $unit")
+            }
+            return .Some(time)
+        }
+        let allowed: Vec<str> = ["count","uniq","uniqExact","lower","upper","toDate","toHour","toStartOfDay","toStartOfWeek","toStartOfMonth","toStartOfHour","toString","toFloat64OrNull","length","min","max","avg","sum"]
+        let function = ""
+        for f in allowed { if std.text.eq_ignore_ascii_case(f,name) { function = f.clone(); break } }
+        if function.is_empty() { return .None }
+        if function == "count" {
+            if hog_eat(mut p,")") { return .Some("count()") }
+            if hog_eat(mut p,"*") {
+                if !hog_eat(mut p,")") { return .None }
+                return .Some("count()")
+            }
+            if hog_eat(mut p,"distinct") { function = "uniqExact" }
+        }
+        let inner = hog_expr(mut p,depth+1) ?? return .None
+        if !hog_eat(mut p,")") { return .None }
+        return .Some("$function($inner)")
+    }
+    if name == "properties" {
+        if !hog_eat(mut p,".") { return .Some("JSONExtractRaw(payload,'properties')") }
+        let key = hog_name(hog_peek(p)) ?? return .None
+        p.pos += 1
+        let token = "JSONExtractRaw(payload,'properties',${sql_text(key)})"
+        return .Some("multiIf($token IN ('','null'),NULL,JSONType($token)='String',JSONExtractString($token),$token)")
+    }
+    if name == "number" { return .Some("number") }
+    if name == "timestamp" { return .Some("parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC')") }
+    if name == "team_id" { return .Some("${p.team_id}") }
+    if name == "person_id" { return .Some(sql_actor()) }
+    if name == "event" || name == "distinct_id" || name == "uuid" || name == "elements_chain" {
+        return .Some("JSONExtractString(payload,${sql_text(name)})")
+    }
+    .None
+}
+
+priv fn hog_predicate(mut p: HogParser, depth: u64) -> Option<str> {
+    if depth > 12 { return .None }
+    let out = ""
+    loop {
+        if p.pos+2 < p.tokens.len() && p.tokens[p.pos]=="{" && p.tokens[p.pos+1]=="filters" && p.tokens[p.pos+2]=="}" {
+            if p.mask.is_empty() { return .None }
+            p.pos += 3
+            out.push("(${p.mask})")
+        } else if hog_eat(mut p,"(") {
+            let inner = hog_predicate(mut p,depth+1) ?? return .None
+            if !hog_eat(mut p,")") { return .None }
+            out.push("($inner)")
+        } else {
+            let left = hog_expr(mut p,0) ?? return .None
+            let op = std.text.ascii_upper_str(hog_peek(p))
+            let operators: Vec<str> = ["=","!=","<",">","<=",">=","LIKE","ILIKE"]
+            if !operators.contains(op) { return .None }
+            p.pos += 1
+            let right = hog_expr(mut p,0) ?? return .None
+            if left.starts_with("parseDateTime64BestEffort(") && right.starts_with("unhex(") {
+                right = "parseDateTime64BestEffort($right,6,'UTC')"
+            }
+            out.push("$left $op $right")
+        }
+        if hog_eat(mut p,"AND") { out.push(" AND ") }
+        else if hog_eat(mut p,"OR") { out.push(" OR ") }
+        else { break }
+    }
+    .Some(out)
+}
+
+// print_hogql_filters uses typed date masks and parses HogQLPropertyFilter keys
+// as expressions. They use the same restricted parser without nested filters.
+priv fn hog_filters(query: std.json.Value, team_id: u64, today: i64) -> Option<str> {
+    let filters = trend_field(query,"filters")
+    let range = trend_field(filters,"dateRange")
+    let result = "1"
+    if !range.is_null() {
+        let start = trend_text(range,"date_from")
+        let end = trend_text(range,"date_to")
+        let first = trend_day(if start.is_empty() { "-7d" } else { start },today) ?? return .None
+        let last = trend_day(if end.is_empty() { "-0d" } else { end },today) ?? return .None
+        result.push(" AND (${sql_day()}) BETWEEN $first AND $last")
+    }
+    let properties = trend_field(filters,"properties")
+    if !properties.is_null() && (!properties.is_array() || properties.len()>32) { return .None }
+    for i in 0..properties.len() {
+        let field = properties.at(i) ?? return .None
+        if trend_text(field,"type") == "hogql" {
+            let tokens = hog_lex(trend_text(field,"key")) ?? return .None
+            let sub = HogParser {tokens, values:.Null, variables:.Null, mask:"", aliases:[], team_id}
+            let clause = hog_predicate(mut sub,0) ?? return .None
+            if sub.pos != sub.tokens.len() { return .None }
+            result.push(" AND ($clause)")
+        } else {
+            let one = std.json.Value.parse("[${field.encode()}]") ?? return .None
+            if !supports_event_filters(one) { return .None }
+            result.push(sql_properties(one))
+        }
+    }
+    .Some(result)
+}
+
+priv fn hog_unsigned(mut p: HogParser) -> Option<u64> {
+    if hog_eat(mut p,"{") {
+        let key = hog_name(hog_peek(p)) ?? return .None
+        p.pos += 1
+        if !hog_eat(mut p,"}") { return .None }
+        return trend_field(p.values,key).as_u64()
+    }
+    let n = std.text.parse_u64(hog_peek(p)) ?? return .None
+    p.pos += 1
+    .Some(n)
+}
+
+// The pinned HogQLQueryRunner uses a lookahead row only for implicit limits.
+// Resolve order/group aliases to ordinal positions, never interpolated identifiers.
+priv fn hog_order(mut p: HogParser, sort: bool) -> Option<str> {
+    let parts: Vec<str> = []
+    loop {
+        let key = hog_peek(p)
+        let item = ""
+        for i in 0..p.aliases.len() {
+            if key == p.aliases[i] { item = "${i+1}"; p.pos += 1; break }
+        }
+        if item.is_empty() { item = hog_expr(mut p,0) ?? return .None }
+        if sort {
+            if hog_eat(mut p,"DESC") { item.push(" DESC") }
+            else if hog_eat(mut p,"ASC") { item.push(" ASC") }
+        }
+        parts.push(item)
+        if !hog_eat(mut p,",") { break }
+    }
+    .Some(std.text.join(parts,","))
+}
+
+priv fn hog_plan(query: std.json.Value, team: str, team_id: u64, today: i64) -> Option<HogPlan> {
+    if !trend_empty(trend_field(query,"connectionId")) || trend_field(query,"sendRawQuery") == (.Bool { value:true }) { return .None }
+    let tokens = hog_lex(trend_text(query,"query")) ?? return .None
+    let mask = hog_filters(query,team_id,today) ?? return .None
+    let p = HogParser {tokens, values:trend_field(query,"values"), variables:trend_field(query,"variables"), mask, aliases:[], team_id}
+    if !hog_eat(mut p,"SELECT") { return .None }
+    let distinct = hog_eat(mut p,"DISTINCT")
+    let columns: Vec<str> = []
+    loop {
+        if columns.len() >= 64 { return .None }
+        let start = p.pos
+        let expr = hog_expr(mut p,0) ?? return .None
+        let label = ""
+        for i in start..p.pos { label.push(p.tokens[i]) }
+        if hog_eat(mut p,"AS") {
+            label = hog_name(hog_peek(p)) ?? return .None
+            p.pos += 1
+        }
+        columns.push("$expr AS col${columns.len()}")
+        p.aliases.push(label)
+        if !hog_eat(mut p,",") { break }
+    }
+    let sql = if distinct { "SELECT DISTINCT " } else { "SELECT " }
+    sql.push(std.text.join(columns,","))
+    if hog_eat(mut p,"FROM") {
+        if hog_eat(mut p,"events") {
+            let table = if sql.contains("resolved_person_id") || p.tokens.contains("person_id") || p.tokens.contains("\"person_id\"") || p.tokens.contains("`person_id`") || p.mask.contains("resolved_person_id") { "events_with_people" } else { "events" }
+            sql.push(" FROM $table WHERE team_id=${sql_text(team)}")
+        } else if hog_eat(mut p,"numbers") {
+            if !hog_eat(mut p,"(") { return .None }
+            let size = hog_unsigned(mut p) ?? return .None
+            if size > 100000 || !hog_eat(mut p,")") { return .None }
+            sql.push(" FROM numbers($size) WHERE 1")
+        } else { return .None }
+        if hog_eat(mut p,"WHERE") {
+            let predicate = hog_predicate(mut p,0) ?? return .None
+            sql.push(" AND ($predicate)")
+        }
+        if hog_eat(mut p,"GROUP") {
+            if !hog_eat(mut p,"BY") { return .None }
+            let group = hog_order(mut p,false) ?? return .None
+            sql.push(" GROUP BY $group")
+        }
+        if hog_eat(mut p,"HAVING") {
+            let having = hog_predicate(mut p,0) ?? return .None
+            sql.push(" HAVING $having")
+        }
+    }
+    if hog_eat(mut p,"ORDER") {
+        if !hog_eat(mut p,"BY") { return .None }
+        let order = hog_order(mut p,true) ?? return .None
+        sql.push(" ORDER BY $order")
+    }
+    let explicit = hog_eat(mut p,"LIMIT")
+    let limit: u64 = 100
+    let offset: u64 = 0
+    if explicit {
+        limit = hog_unsigned(mut p) ?? return .None
+        if hog_eat(mut p,",") {
+            offset = limit
+            limit = hog_unsigned(mut p) ?? return .None
+        }
+        if limit > 50000 { return .None }
+    } else if !trend_field(query,"limit").is_null() {
+        limit = trend_field(query,"limit").as_u64() ?? return .None
+        if limit > 49999 { limit = 49999 }
+    }
+    if hog_eat(mut p,"OFFSET") {
+        if offset != 0 { return .None }
+        offset = hog_unsigned(mut p) ?? return .None
+    } else if !trend_field(query,"offset").is_null() {
+        offset = trend_field(query,"offset").as_u64() ?? return .None
+    }
+    let _ = hog_eat(mut p,";")
+    if p.pos != p.tokens.len() || offset > 10000000 { return .None }
+    let take = if explicit { limit } else { limit+1 }
+    sql.push(" LIMIT $take OFFSET $offset SETTINGS max_execution_time=15, max_threads=4, max_result_bytes=16777216, output_format_json_quote_64bit_integers=0 FORMAT JSONCompact")
+    .Some(HogPlan { sql, columns:p.aliases, limit, offset, explicit })
+}
+
+priv fn hog_response(plan: HogPlan, raw: str) -> str {
+    let response = std.json.Value.parse(raw) ?? return ""
+    let meta = trend_field(response,"meta")
+    let data = trend_field(response,"data")
+    if meta.len() != plan.columns.len() || !data.is_array() { return "" }
+    let types: Vec<Vec<str>> = []
+    for i in 0..meta.len() {
+        types.push([plan.columns[i].clone(),trend_text(meta.at(i) ?? .Null,"type")])
+    }
+    let results: Vec<str> = []
+    for i in 0..data.len() {
+        if i >= plan.limit { break }
+        results.push((data.at(i) ?? return "").encode())
+    }
+    let page = if plan.explicit { "" } else { ",\"limit\":${plan.limit},\"offset\":${plan.offset},\"hasMore\":${data.len()>plan.limit}" }
+    "{\"columns\":${std.json.encode(plan.columns)},\"types\":${std.json.encode(types)},\"results\":[${std.text.join(results,",")}]$page}"
+}
+
+test "HogQLQuery rejects unknown syntax and never splices a value into SQL" {
+    let query = std.json.Value.parse(r#"{"query":"select count(event) from events where event={e}","values":{"e":"clicky-3"}}"#)?
+    let plan = hog_plan(query,"demo",1,0) ?? fail std.Malformed { at: 0 }
+    assert plan.sql.contains("team_id=unhex('64656d6f')")
+    assert !plan.sql.contains("clicky-3")
+    assert plan.sql.contains("LIMIT 101")
+    for unsupported in ["select * from events","select count() from other","select count() from events; select 1","select event from events join events","select event from events settings max_threads=8"] {
+        let obj = std.json.object()
+        obj.push("query",.Str {value:unsupported.clone()})
+        assert hog_plan(obj.finish(),"demo",1,0) is .None
+    }
+}

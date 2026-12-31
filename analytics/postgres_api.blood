@@ -1,0 +1,165 @@
+namespace dashhog
+
+priv struct PgResponse {
+    priv status: u64
+    priv body: str
+}
+
+priv fn pg_response(status: u64, body: str) -> Option<PgResponse> {
+    .Some(PgResponse { status, body: body.clone() })
+}
+
+priv fn pg_filter(query: str, name: str) -> str {
+    for pair in query.split("&") {
+        if pair.starts_with("$name=") {
+            let value = ""
+            std.enc.push_percent_decode(mut value, pair[name.len()+1..].clone().replace("+"," ")) ?? return ""
+            return value
+        }
+    }
+    ""
+}
+
+// The public SDK reads only active definitions via postgres_flags. All routes
+// here run after bearer authentication, including flag list and detail.
+priv fn postgres_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    if path=="/api/personal_api_keys" || path.starts_with("/api/personal_api_keys/") { return pg_keys(server,req,path)? }
+    if pg_directory(server,req,path)? is .Some(entry) { return .Some(entry) }
+    let parts = path.split("/")
+    if parts.len() < 4 || parts[1] != "api" { return .None }
+    let project = (parts[2] == "projects" || parts[2] == "environments") && parts[3] == "1"
+    let flags = project && parts.len() >= 5 && parts[4] == "feature_flags"
+    let team = server.instance.team
+    let bad = PgResponse { status: 400, body: r#"{"detail":"Invalid request."}"# }
+    let missing = PgResponse { status: 404, body: r#"{"detail":"Not found."}"# }
+    let target = ""
+    if parts.len() == 4 {
+        if project { target = "team" }
+        if parts[2] == "users" && parts[3] == "@me" { target = "user" }
+        if parts[2] == "organizations" && (parts[3] == server.instance.org || parts[3] == "@current") { target = "organization" }
+    }
+    if !flags && target.is_empty() { return .None }
+    let id: u64 = 0
+    if flags && parts.len() > 5 {
+        id = std.text.parse_u64(parts[5]) ?? return .Some(missing)
+        if id == 0 || id > 9223372036854775807 || parts.len() > 7 { return .Some(missing) }
+    }
+    if req.method == "GET" {
+        if !flags {
+            if target != "organization" { return .None }
+            let context = pg_context(server, false, false)?
+            return pg_response(200, trend_field(context, target).encode())
+        }
+        if parts.len() > 6 { return .Some(missing) }
+        let result = pg_flag_read(server.pg, team, id, req.query)?
+        if result.is_empty() { return .Some(missing) }
+        return pg_response(200, result)
+    }
+    let method = req.method
+    let payload = req.body
+    if flags && id != 0 && parts.len() == 7 {
+        if method != "POST" { return .Some(missing) }
+        let action = parts[6]
+        if action == "archive" { payload = r#"{"active":false,"archived":true}"# }
+        else if action == "unarchive" { payload = r#"{"archived":false}"# }
+        else if action == "enable" { payload = r#"{"active":true}"# }
+        else if action == "disable" { payload = r#"{"active":false}"# }
+        else { return .Some(missing) }
+        method = "PATCH"
+    }
+    let creating = flags && id == 0
+    let deleting = flags && id > 0 && method == "DELETE"
+    if deleting { payload = r#"{"deleted":true}"# }
+    if (creating && method != "POST") || (!creating && !deleting && method != "PATCH" && method != "PUT") {
+        return pg_response(405, r#"{"detail":"Method not allowed."}"#)
+    }
+    let changes = std.json.Value.parse(payload) ?? return .Some(bad)
+    if !changes.is_object() || payload.contains("\\u0000") { return .Some(bad) }
+    if flags {
+        if changes.get_view("filters") is .Some(filters) {
+            if !valid_flag_filters(filters) { return .Some(bad) }
+        }
+    }
+    let answer = if flags {
+        pg_query(server.pg, "SELECT dashhog.write_flag($$1,$$2,$$3)", [team.clone(),"$id",payload.clone()])?
+    } else {
+        pg_query(server.pg, "SELECT dashhog.edit_workspace($$1,$$2,$$3)", [team.clone(),target.clone(),payload.clone()])?
+    }
+    let row = std.json.Value.parse(answer) ?? fail std.Malformed { at: 0 }
+    if row.get_view("detail") is .Some(_) {
+        return pg_response(trend_field(row,"status").as_u64() ?? 400, answer)
+    }
+    if deleting { return pg_response(204,"") }
+    pg_response(if creating { 201 } else { 200 },answer)
+}
+
+priv fn pg_flag_read(pg: Postgres, team: str, id: u64, query: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    if id != 0 {
+        return pg_query(pg, """
+            SELECT to_jsonb(f) FROM dashhog.posthog_featureflag f
+            JOIN dashhog.posthog_team t ON f.team_id=t.id
+            WHERE t.uuid=$$1 AND f.id=$$2 AND NOT f.deleted
+        """, [team.clone(),"$id"])?
+    }
+    let deleted = pg_filter(query,"deleted") == "true"
+    let archived = pg_filter(query,"archived")
+    if archived.is_empty() && !deleted { archived = "false" }
+    let active = pg_filter(query,"active")
+    let search = pg_filter(query,"search")
+    let key = pg_filter(query,"key")
+    pg_query(pg, """
+        SELECT jsonb_build_object('count',count(*),'next',null,'previous',null,
+            'results',coalesce(jsonb_agg(f ORDER BY f.created_at DESC,f.id DESC),'[]'::jsonb))
+        FROM dashhog.posthog_featureflag f JOIN dashhog.posthog_team t ON f.team_id=t.id
+        WHERE t.uuid=$$1 AND f.deleted=$$2 AND ($$3='' OR f.archived::text=$$3)
+          AND ($$4='' OR f.active::text=$$4) AND ($$5='' OR strpos(lower(f.key || ' ' || f.name),lower($$5))>0)
+          AND ($$6='' OR f.key=$$6)
+    """, [team.clone(),"$deleted",archived,active,search,key])?
+}
+
+// FeatureFlagSerializer structural checks at the pinned revision. Reject bad
+// definitions before an SDK request loads the project's active flags.
+priv fn valid_flag_filters(filters: std.json.Value) -> bool {
+    if !filters.is_object() { return false }
+    for key in ["early_exit", "feature_enrollment"] {
+        let v = trend_field(filters,key)
+        if !v.is_null() && v.as_bool() is .None { return false }
+    }
+    if filters.get_view("groups") is .Some(groups) {
+        if !groups.is_array() { return false }
+        for i in 0..groups.len() {
+            let group = groups.at(i) ?? return false
+            if !group.is_object() { return false }
+            let variant = trend_field(group,"variant")
+            if !variant.is_null() && variant.as_str() is .None { return false }
+            let pct = trend_field(group,"rollout_percentage")
+            if !pct.is_null() && !valid_rollout(pct) { return false }
+            let properties = trend_field(group,"properties")
+            if properties.is_null() { continue }
+            if !properties.is_array() { return false }
+            for j in 0..properties.len() {
+                let prop = properties.at(j) ?? return false
+                if !prop.is_object() { return false }
+                let negation = trend_field(prop,"negation")
+                if !negation.is_null() && negation.as_bool() is .None { return false }
+            }
+        }
+    }
+    let multi = trend_field(filters, "multivariate")
+    if multi.is_null() { return true }
+    let variants = trend_field(multi, "variants")
+    if !variants.is_array() { return false }
+    for i in 0..variants.len() {
+        let v = variants.at(i) ?? return false
+        if trend_field(v,"key").as_str() is .None || !valid_rollout(trend_field(v,"rollout_percentage")) { return false }
+        let name = trend_field(v,"name")
+        if !name.is_null() && name.as_str() is .None { return false }
+    }
+    true
+}
+
+priv fn valid_rollout(value: std.json.Value) -> bool {
+    let n = value.as_f64() ?? return false
+    n >= 0.0 && n <= 100.0
+}

@@ -1,0 +1,189 @@
+namespace dashhog
+
+priv fn person_ref(value: str) -> str {
+    if (try std.Uuid.parse(value)) is .Ok(id) { return id.text() }
+    let id = std.text.parse_u64(value) ?? return ""
+    if id > 9223372036854775807 { return "" }
+    "$id"
+}
+
+priv fn person_strings(items: std.json.Value, uuids: bool) -> bool {
+    if !items.is_array() || items.len() == 0 || items.len() > 1000 { return false }
+    for i in 0..items.len() {
+        let v = (items.at(i) ?? return false).as_str() ?? return false
+        if v.trim().is_empty() || (uuids && (try std.Uuid.parse(v)) is .Err(_)) { return false }
+    }
+    true
+}
+
+priv fn person_batch(server: Server, action: str, data: std.json.Value) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let by_uuid = action == "batch_by_uuids"
+    let items = trend_field(data,if by_uuid { "uuids" } else { "distinct_ids" })
+    if !items.is_array() || items.len() == 0 { return pg_response(200,r#"{"results":{}}"#) }
+    let keys: Vec<str> = []
+    for i in 0..items.len() {
+        if i >= 200 { break }
+        let item = (items.at(i) ?? .Null).as_str() ?? return pg_response(400,"{}")
+        if by_uuid {
+            let uuid = std.Uuid.parse(item) ?? return pg_response(400,r#"{"detail":"One or more UUIDs are invalid."}"#)
+            keys.push(uuid.text())
+        } else { keys.push(item) }
+    }
+    let join = if by_uuid { "JOIN dashhog.posthog_person p ON p.team_id=t.id AND p.uuid=k::uuid" }
+        else { """
+            JOIN dashhog.posthog_persondistinctid d ON d.team_id=t.id AND d.distinct_id=k
+            JOIN dashhog.posthog_person p ON p.team_id=t.id AND p.id=d.person_id
+            """ }
+    let result = pg_query(server.pg, """
+        SELECT jsonb_build_object('results',coalesce(jsonb_object_agg(k,dashhog.person_record(p,'batch')),'{}'::jsonb))
+        FROM dashhog.posthog_team t CROSS JOIN jsonb_array_elements_text($$2) k
+        $join WHERE t.uuid=$$1
+        """,[server.instance.team.clone(),std.json.encode(keys)])?
+    pg_response(200,result)
+}
+
+priv fn person_required(attr: str) -> Option<PgResponse> {
+    pg_response(400,"{\"attr\":\"$attr\",\"code\":\"This field is required.\",\"detail\":\"required\",\"type\":\"validation_error\"}")
+}
+
+priv fn person_write(server: Server, req: Request, id: str, action: str, data: std.json.Value) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let bad = pg_response(400,r#"{"detail":"Invalid person request."}"#)
+    let payload = data.encode()
+    let op = action
+    if op == "delete" || op == "bulk_delete" {
+        for key in ["delete_events","delete_recordings","keep_person"] {
+            if person_has(req.query,key) || (data.get_view(key) is .Some(_) && !(trend_field(data,key).as_bool() is .Some(false))) {
+                return pg_response(400,r#"{"detail":"Only person profile deletion is supported."}"#)
+            }
+        }
+        if op == "bulk_delete" {
+            let uuids = data.get_view("ids") is .Some(_)
+            if uuids == (data.get_view("distinct_ids") is .Some(_)) { return bad }
+            if !person_strings(trend_field(data,if uuids { "ids" } else { "distinct_ids" }),uuids) { return bad }
+        }
+    } else if op == "split" {
+        if data.get_view("distinct_ids_to_split") is .Some(items) {
+            if !person_strings(items,false) || data.get_view("main_distinct_id") is .Some(_) { return bad }
+        } else if data.get_view("main_distinct_id") is .Some(main) {
+            if !main.is_str() { return bad }
+        }
+    } else if op == "delete_property" {
+        let unset = trend_field(data,"$$unset")
+        if unset.is_str() {
+            if (unset.as_str() ?? "").trim().is_empty() { return bad }
+            payload = "[${unset.encode()}]"
+        } else {
+            if !person_strings(unset,false) { return bad }
+            payload = unset.encode()
+        }
+    } else if op == "update" || op == "update_property" {
+        let props = trend_field(data,"properties")
+        if props.is_null() {
+            if op == "update" { return person_required("properties") }
+            let value = data.get("value") ?? return person_required("value")
+            let key = field(data,"key")
+            if key.is_empty() { return person_required("key") }
+            payload = "{${std.json.encode(key)}:${value.encode()}}"
+        } else {
+            if !props.is_object() || props.len() > 1000 || (op == "update_property" && props.len() == 0) { return bad }
+            payload = props.encode()
+        }
+        op = "update_property"
+    } else { return pg_response(404,"{}") }
+    let result = pg_query(server.pg,"SELECT dashhog.person_edit($$1,$$2,$$3,$$4)",
+        [server.instance.team.clone(),id.clone(),op.clone(),payload])?
+    let response = std.json.Value.parse(result) ?? fail std.Malformed { at: 0 }
+    if trend_field(response,"status").as_u64() is .Some(status) { return pg_response(status,result) }
+    if op == "split" || op == "delete_property" { return pg_response(201,result) }
+    pg_response(202,if op == "bulk_delete" { result } else { "" })
+}
+
+// The caller authenticates and normalizes project paths. Rebuild pagination
+// links with the actual team number, and use only the authenticated UUID in SQL.
+priv fn person_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len() < 3 || parts[1] != "api" { return .None }
+    let legacy = parts[2] == "person"
+    if !legacy && (parts.len() < 5 || (parts[2] != "projects" && parts[2] != "environments") ||
+        parts[3] != "1" || parts[4] != "persons") { return .None }
+    let start: u64 = if legacy { 3 } else { 5 }
+    let missing = pg_response(404,r#"{"detail":"Person not found."}"#)
+    let denied = pg_response(405,r#"{"detail":"Method not allowed."}"#)
+    let bad = pg_response(400,r#"{"detail":"Invalid person request."}"#)
+    if req.query.contains("%00") { return bad }
+    if parts.len() == start {
+        if req.method != "GET" { return denied }
+        let base = if legacy { "/api/person" } else { "/api/${parts[2]}/${server.team_id}/persons" }
+        return person_list(server,req,base)?
+    }
+    if parts.len() > start+2 { return missing }
+    let key = parts[start]
+    let detail = parts.len() == start+1
+    let team = server.instance.team
+    if detail && key == "cohorts" {
+        if req.method != "GET" { return denied }
+        let ref = person_ref(pg_filter(req.query,"person_id"))
+        if ref.is_empty() { return bad }
+        if !server.key_hash.is_empty() {
+            let grant = pg_query(server.pg,"""
+                SELECT 1 FROM dashhog.posthog_personalapikey
+                WHERE hash_value=$$1 AND (settings->'scopes' ?| ARRAY['*','cohort:read'])
+                """,[server.key_hash.clone()])?
+            if grant.is_empty() { return pg_response(403,"{}") }
+        }
+        let predicate = if ref.contains("-") { "p.uuid=$$2" } else { "p.id=$$2" }
+        let result = pg_query(server.pg, """
+            SELECT jsonb_build_object('results',coalesce((
+                SELECT jsonb_agg(jsonb_build_object('id',c.id,'name',c.name,
+                    'count',dashhog.cohort_record(c,$$3)->'count') ORDER BY c.id)
+                FROM dashhog.posthog_cohort c WHERE c.team_id=p.team_id AND NOT c.deleted AND
+                    CASE WHEN c.is_static THEN p.uuid=ANY(c.members)
+                    ELSE dashhog.cohort_match(c.team_id,p.uuid,p.properties,c.filters->'properties',$$3,ARRAY[c.id]) END
+            ),'[]'::jsonb))
+            FROM dashhog.posthog_person p JOIN dashhog.posthog_team t ON p.team_id=t.id
+            WHERE t.uuid=$$1 AND $predicate
+            """,[team.clone(),ref,cohort_events(server)?])?
+        if result.is_empty() { return missing }
+        return pg_response(200,result)
+    }
+    if detail && key == "values" {
+        if req.method != "GET" { return denied }
+        let result = pg_query(server.pg, """
+            SELECT jsonb_build_object('refreshing',false,'results',coalesce(jsonb_agg(v),'[]'::jsonb)) FROM (
+                SELECT p.properties->>$$2 AS name,count(*) AS count
+                FROM dashhog.posthog_person p JOIN dashhog.posthog_team t ON p.team_id=t.id
+                WHERE t.uuid=$$1 AND $$2::text<>'' AND $$2 NOT LIKE '$$virt%'
+                    AND strpos(lower(p.properties->>$$2),lower($$3))>0
+                GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 100
+            ) v
+            """,[team.clone(),pg_filter(req.query,"key"),pg_filter(req.query,"value")])?
+        return pg_response(200,result)
+    }
+    let collection = detail && (key == "batch_by_distinct_ids" || key == "batch_by_uuids" || key == "bulk_delete")
+    let id = if collection { "" } else { person_ref(key) }
+    if !collection && id.is_empty() {
+        let message = "The ID provided does not look like a personID. If you are using a distinctId, please use /persons?distinct_id=$key instead."
+        return pg_response(400,"{\"detail\":${std.json.encode(message)}}")
+    }
+    if detail && !collection && req.method == "GET" {
+        let predicate = if id.contains("-") { "p.uuid=$$2" } else { "p.id=$$2" }
+        let result = pg_query(server.pg, """
+            SELECT dashhog.person_record(p,'detail') FROM dashhog.posthog_person p
+            JOIN dashhog.posthog_team t ON p.team_id=t.id WHERE t.uuid=$$1 AND $predicate
+            """,[team.clone(),id])?
+        if result.is_empty() { return missing }
+        return pg_response(200,result)
+    }
+    let op = if collection && req.method == "POST" { key.clone() }
+        else if !detail && req.method == "POST" { parts[start+1].clone() }
+        else if detail && !collection && req.method == "DELETE" { "delete" }
+        else if detail && !collection && (req.method == "PATCH" || req.method == "PUT") { "update" }
+        else { return denied }
+    if !detail && op != "split" && op != "update_property" && op != "delete_property" { return missing }
+    let raw = if req.body.is_empty() { "{}" } else { req.body.clone() }
+    let data = std.json.Value.parse(raw) ?? return bad
+    if !data.is_object() || raw.contains("\\u0000") { return bad }
+    if collection && op != "bulk_delete" { return person_batch(server,op,data)? }
+    person_write(server,req,id,op,data)?
+}

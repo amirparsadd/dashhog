@@ -1,0 +1,19 @@
+{
+  "name": "dashhog-docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "check:examples": "node scripts/check-examples.mjs",
+    "check:links": "node scripts/check-links.mjs"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.43.4",
+    "astro": "^7.5.4"
+  },
+  "devDependencies": {
+    "parse5": "^8.0.0"
+  }
+}

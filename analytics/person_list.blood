@@ -1,0 +1,98 @@
+namespace dashhog
+
+priv fn person_has(query: str, key: str) -> bool {
+    for pair in query.split("&") {
+        if pair == key || pair.starts_with("$key=") { return true }
+    }
+    false
+}
+
+priv fn person_filters(filters: std.json.Value) -> bool {
+    if !filters.is_array() { return false }
+    let ops: Vec<str> = ["","exact","is_not","is_set","is_not_set","icontains","not_icontains","gt","gte","lt","lte"]
+    for i in 0..filters.len() {
+        let f = filters.at(i) ?? return false
+        let kind = field(f,"type")
+        let op = field(f,"operator")
+        if field(f,"key").is_empty() || (!kind.is_empty() && kind != "person") || !ops.contains(op) { return false }
+        if op != "is_set" && op != "is_not_set" && f.get_view("value") is .None { return false }
+    }
+    true
+}
+
+priv fn person_list(server: Server, req: Request, base: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let bad = pg_response(400,r#"{"detail":"Invalid person filter or pagination."}"#)
+    let query = req.query
+    let client_len: u64 = 0
+    for _ in pg_filter(query,"client_query_id").chars() { client_len += 1 }
+    if client_len > 128 { return bad }
+    let limit: u64 = 100
+    let offset: u64 = 0
+    if person_has(query,"limit") { limit = std.text.parse_u64(pg_filter(query,"limit")) ?? return bad }
+    if person_has(query,"offset") { offset = std.text.parse_u64(pg_filter(query,"offset")) ?? return bad }
+    if offset > 9223372036854774807 { return bad }
+    if limit == 0 { limit = 100 }
+    if limit > 1000 { limit = 1000 }
+    let raw = pg_filter(query,"properties")
+    if raw.is_empty() { raw = "[]" }
+    if !person_filters(std.json.Value.parse(raw) ?? return bad) || raw.contains("\\u0000") { return bad }
+    let search = pg_filter(query,"search").trim().clone()
+    let truth: Vec<str> = ["true","1","yes"]
+    let tags = !search.is_empty() && truth.contains(pg_filter(query,"include_matched_fields"))
+    let count = person_has(query,"include_total")
+    let url = "$base/?"
+    for pair in query.split("&") {
+        if !pair.is_empty() && pair != "offset" && !pair.starts_with("offset=") { url.push("$pair&") }
+    }
+    url.push("offset=")
+    // Only hydrate the requested page. An exact identifier leads a tagged
+    // search. A plain complete identifier resolves directly when possible.
+    let result = pg_query(server.pg, """
+        WITH exact_ids AS (
+            SELECT id FROM dashhog.posthog_person WHERE team_id=(SELECT id FROM dashhog.posthog_team WHERE uuid=$$1)
+                AND uuid=CASE WHEN $$4 ~* '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$$' THEN $$4::text::uuid END
+            UNION
+            SELECT d.person_id FROM dashhog.posthog_persondistinctid d
+                JOIN dashhog.posthog_team t ON t.id=d.team_id
+                WHERE t.uuid=$$1 AND d.distinct_id=$$4
+                AND ($$4 ~ '^[^@ ]+@[^@ ]+[.][^@ ]+$$' OR $$4 ~* '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$$')
+        ), exact_hits AS (
+            SELECT id FROM exact_ids WHERE $$2='' AND $$3='' AND $$5::jsonb='[]'
+        ), candidates AS (
+            SELECT p.id,p.created_at,
+                CASE WHEN $$4='' THEN '{}'::text[] ELSE array_remove(ARRAY[
+                    CASE WHEN EXISTS(SELECT 1 FROM dashhog.posthog_persondistinctid d
+                        WHERE (d.team_id,d.person_id)=(p.team_id,p.id) AND strpos(lower(d.distinct_id),lower($$4))>0)
+                        THEN 'distinct_id' END,
+                    CASE WHEN strpos(lower(p.properties->>'email'),lower($$4))>0
+                        OR strpos(lower(p.properties->>'Email'),lower($$4))>0
+                        OR strpos(lower(p.properties->>'$$email'),lower($$4))>0 THEN 'email' END,
+                    CASE WHEN strpos(lower(p.properties->>'name'),lower($$4))>0 THEN 'name' END,
+                    CASE WHEN strpos(p.uuid::text,lower($$4))>0 THEN 'id' END],null) END AS matches,
+                p.id IN (SELECT id FROM exact_hits) exact_hit
+            FROM dashhog.posthog_person p JOIN dashhog.posthog_team t ON p.team_id=t.id
+            WHERE t.uuid=$$1 AND ($$2='' OR p.id=(SELECT person_id FROM dashhog.posthog_persondistinctid
+                WHERE team_id=t.id AND distinct_id=$$2)) AND ($$3='' OR p.properties->>'email'=$$3)
+                AND ($$5::jsonb='[]' OR dashhog.person_matches(p.properties,$$5))
+        ), hits AS (
+            SELECT * FROM candidates WHERE ($$4='' OR cardinality(matches)>0)
+                AND (exact_hit OR NOT EXISTS(SELECT 1 FROM exact_hits)
+                    OR ($$6::boolean AND strpos($$4,'@')>0 AND matches && ARRAY['email','name']))
+        ), page AS (
+            SELECT * FROM hits ORDER BY exact_hit DESC,created_at DESC,id DESC LIMIT $$7 OFFSET $$8
+        ), summary AS (
+            SELECT count(*) n FROM hits
+        )
+        SELECT jsonb_build_object('results',coalesce((
+            SELECT jsonb_agg(dashhog.person_record(p,'list') ||
+                CASE WHEN $$6 THEN jsonb_build_object('matched_fields',page.matches) ELSE '{}'::jsonb END
+                ORDER BY page.exact_hit DESC,page.created_at DESC,page.id DESC)
+            FROM page JOIN dashhog.posthog_person p ON p.id=page.id
+            JOIN dashhog.posthog_team t ON t.id=p.team_id AND t.uuid=$$1),'[]'::jsonb),
+            'next',CASE WHEN n>$$8::bigint+$$7::bigint THEN $$9::text || ($$8+$$7) END,
+            'previous',CASE WHEN $$8>=$$7 THEN $$9 || ($$8-$$7) END)
+            || CASE WHEN $$10::boolean THEN jsonb_build_object('count',n) ELSE '{}'::jsonb END FROM summary
+        """,[server.instance.team.clone(),pg_filter(query,"distinct_id"),pg_filter(query,"email"),
+            search,raw,"$tags","$limit","$offset",url,"$count"])?
+    pg_response(200,result)
+}

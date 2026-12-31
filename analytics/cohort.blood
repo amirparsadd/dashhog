@@ -1,0 +1,153 @@
+namespace dashhog
+
+// posthog/api/cohort.py CohortSerializer and CohortViewSet. Resolve aliases
+// through the same scoped person rows used for ingestion and person edits.
+priv fn cohort_migrations() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS dashhog.posthog_cohort (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        team_id bigint NOT NULL REFERENCES dashhog.posthog_team ON DELETE CASCADE,
+        name text NOT NULL, description text, created_at timestamptz NOT NULL DEFAULT now(),
+        filters jsonb NOT NULL, is_static boolean NOT NULL, deleted boolean NOT NULL DEFAULT false,
+        version bigint NOT NULL DEFAULT 1, members uuid[] NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS cohort_team ON dashhog.posthog_cohort(team_id,id);
+    CREATE OR REPLACE FUNCTION dashhog.cohort_refs_valid(tid bigint, f jsonb, seen bigint[])
+    RETURNS boolean LANGUAGE plpgsql STABLE SET search_path=dashhog AS $$refs$$
+    DECLARE child jsonb; c posthog_cohort;
+    BEGIN
+        IF cardinality(seen)>20 THEN RETURN false; END IF;
+        IF f->>'type'='cohort' THEN
+            SELECT * INTO c FROM posthog_cohort WHERE team_id=tid AND id::text=f->>'value' AND NOT deleted;
+            IF NOT FOUND OR c.id=ANY(seen) THEN RETURN false; END IF;
+            RETURN c.is_static OR cohort_refs_valid(tid,c.filters->'properties',seen||c.id);
+        END IF;
+        IF f->>'type' IN ('AND','OR') THEN
+            FOR child IN SELECT value FROM jsonb_array_elements(f->'values') LOOP
+                IF NOT cohort_refs_valid(tid,child,seen) THEN RETURN false; END IF;
+            END LOOP;
+        END IF;
+        RETURN true;
+    END $$refs$$;
+    CREATE OR REPLACE FUNCTION dashhog.cohort_match(tid bigint, uid uuid, props jsonb, f jsonb, events jsonb, seen bigint[])
+    RETURNS boolean LANGUAGE plpgsql STABLE SET search_path=dashhog AS $$match$$
+    DECLARE
+        kind text := f->>'type'; child jsonb; hit boolean; c posthog_cohort; n bigint;
+    BEGIN
+        IF f->'negation'='true'::jsonb THEN
+            RETURN NOT cohort_match(tid,uid,props,f-'negation',events,seen);
+        END IF;
+        IF cardinality(seen)>20 THEN RETURN NULL; END IF;
+        IF kind IN ('AND','OR') THEN
+            IF jsonb_array_length(f->'values')=0 THEN RETURN false; END IF;
+            FOR child IN SELECT value FROM jsonb_array_elements(f->'values') LOOP
+                hit := cohort_match(tid,uid,props,child,events,seen);
+                IF hit IS NULL THEN RETURN NULL; END IF;
+                IF hit=(kind='OR') THEN RETURN hit; END IF;
+            END LOOP;
+            RETURN kind='AND';
+        ELSIF kind='cohort' THEN
+            SELECT * INTO c FROM posthog_cohort WHERE team_id=tid AND id::text=f->>'value' AND NOT deleted;
+            IF NOT FOUND OR c.id=ANY(seen) THEN RETURN NULL; END IF;
+            hit := CASE WHEN c.is_static THEN coalesce(uid=ANY(c.members),false)
+                ELSE cohort_match(tid,uid,props,c.filters->'properties',events,seen||c.id) END;
+            RETURN hit <> coalesce(f->>'operator' IN ('not_in','is_not'),false);
+        ELSIF kind='behavioral' THEN
+            SELECT count(*) INTO n FROM posthog_person p JOIN posthog_persondistinctid d
+              ON (p.team_id,p.id)=(d.team_id,d.person_id)
+              CROSS JOIN LATERAL jsonb_array_elements_text(events->d.distinct_id->(f->>'key')) stamp
+              WHERE p.team_id=tid AND p.uuid=uid AND (NOT f?'time_value' OR
+                stamp::timestamptz >= now() - ((f->>'time_value')||' '||(f->>'time_interval'))::interval);
+            IF f->>'value'='performed_event_multiple' THEN
+                RETURN CASE f->>'operator' WHEN 'exact' THEN n=(f->>'operator_value')::bigint
+                    WHEN 'gte' THEN n>=(f->>'operator_value')::bigint
+                    WHEN 'lte' THEN n<=(f->>'operator_value')::bigint
+                    WHEN 'lt' THEN n<(f->>'operator_value')::bigint ELSE n>(f->>'operator_value')::bigint END;
+            END IF;
+            RETURN (n>0) <> (f->>'value'='not_performed_event');
+        END IF;
+        RETURN person_matches(props,jsonb_build_array(f));
+    END $$match$$;
+
+    CREATE OR REPLACE FUNCTION dashhog.cohort_record(c posthog_cohort, events jsonb) RETURNS jsonb
+    LANGUAGE sql STABLE SET search_path=dashhog AS $$rec$$
+        SELECT (to_jsonb(c)-'team_id'-'members') || jsonb_build_object(
+            'condition_type',jsonb_build_object(
+                'person_properties',jsonb_path_exists(c.filters,'$$.** ? (@.type == "person")'),
+                'behavioral',jsonb_path_exists(c.filters,'$$.** ? (@.type == "behavioral")'),
+                'cohorts',jsonb_path_exists(c.filters,'$$.** ? (@.type == "cohort")'),'lifecycle',false),
+            'groups','[]'::jsonb,'is_calculating',false,'errors_calculating',0,'pending_version',null,
+            'last_calculation',null,'last_error_message',null,'realtime_enabled',false,
+            'cohort_type',CASE WHEN c.is_static THEN 'static' WHEN jsonb_path_exists(c.filters,'$$.** ? (@.type == "behavioral")') THEN 'behavioral' ELSE 'realtime' END,
+            'count',(SELECT count(*) FROM posthog_person p WHERE p.team_id=c.team_id AND
+                CASE WHEN c.is_static THEN p.uuid=ANY(c.members)
+                ELSE cohort_match(c.team_id,p.uuid,p.properties,c.filters->'properties',events,ARRAY[c.id]) END))
+    $$rec$$;
+    """
+}
+
+priv fn cohort_events(server: Server, extra: str = "{}", actor: str = "") -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let team = sql_team(server)?
+    let raw = pg_query(server.pg,"""
+        WITH RECURSIVE criteria(f) AS (
+            (SELECT filters->'properties' FROM dashhog.posthog_cohort
+                WHERE team_id=$$1 AND NOT deleted AND NOT is_static
+             UNION ALL SELECT $$2::jsonb->'properties')
+            UNION ALL SELECT child FROM criteria CROSS JOIN LATERAL
+                jsonb_array_elements(CASE WHEN f->>'type' IN ('AND','OR') THEN f->'values' ELSE '[]' END) child)
+        SELECT coalesce(jsonb_agg(DISTINCT f->>'key'),'[]') FROM criteria WHERE f->>'type'='behavioral'
+    """,["${server.team_id}",extra.clone()])?
+    let names = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+    if names.len()==0 { return "{}" }
+    let clause = " AND ev IN ("
+    for i in 0..names.len() {
+        if i>0 { clause.push(",") }
+        clause.push(sql_text((names.at(i) ?? .Null).as_str() ?? ""))
+    }
+    clause.push(")")
+    if !actor.is_empty() {
+        let aliases = pg_query(server.pg,"""
+            SELECT coalesce(jsonb_agg(d.distinct_id),'[]') FROM dashhog.posthog_persondistinctid d
+            JOIN dashhog.posthog_persondistinctid a ON (a.team_id,a.person_id)=(d.team_id,d.person_id)
+            WHERE a.team_id=$$1 AND a.distinct_id=$$2
+        """,["${server.team_id}",actor.clone()])?
+        let ids = std.json.Value.parse(aliases) ?? fail std.Malformed { at: 0 }
+        if ids.len()==0 { return "{}" }
+        clause.push(" AND did IN (")
+        for i in 0..ids.len() {
+            if i>0 { clause.push(",") }
+            clause.push(sql_text((ids.at(i) ?? .Null).as_str() ?? ""))
+        }
+        clause.push(")")
+    }
+    sql(server.db,"""
+        SELECT toJSONString(mapFromArrays(groupArray(did),groupArray(history))) FROM
+        (SELECT did,mapFromArrays(groupArray(ev),groupArray(stamps)) AS history FROM
+        (SELECT JSONExtractString(payload,'distinct_id') AS did, JSONExtractString(payload,'event') AS ev,
+        groupArray(JSONExtractString(payload,'timestamp')) AS stamps FROM events WHERE team_id='$team'$clause
+        GROUP BY did,ev) GROUP BY did) FORMAT TabSeparatedRaw
+    """) ?? fail std.Malformed { at: 0 }
+}
+
+priv fn cohort_flags(server: Server, flags: std.json.Value, id: str, props: std.json.Value) -> std.json.Value needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let raw = flags.encode()
+    if !raw.contains("\"cohort\"") { return flags.clone() }
+    let overrides = if props.is_object() { props.encode() } else { "{}" }
+    let events = cohort_events(server,"{}",id)?
+    let result = pg_query(server.pg,"""
+        WITH actor AS (SELECT p.uuid,coalesce(p.properties,'{}')||$$4::jsonb AS properties
+            FROM (SELECT $$1::bigint tid) t LEFT JOIN dashhog.posthog_persondistinctid d
+            ON d.team_id=t.tid AND d.distinct_id=$$2 LEFT JOIN dashhog.posthog_person p
+            ON p.team_id=t.tid AND p.id=d.person_id)
+        SELECT jsonb_agg(CASE WHEN jsonb_typeof(flag#>'{filters,groups}') IS DISTINCT FROM 'array' THEN flag ELSE
+            jsonb_set(flag,'{filters,groups}',coalesce((SELECT jsonb_agg(CASE WHEN jsonb_typeof(g->'properties') IS DISTINCT FROM 'array' THEN g ELSE
+                jsonb_set(g,'{properties}',coalesce((SELECT jsonb_agg(CASE WHEN f->>'type'='cohort' THEN
+                    jsonb_build_object('type','person','key','','operator',CASE WHEN
+                    coalesce(dashhog.cohort_match($$1,actor.uuid,actor.properties,f,$$5,'{}'),false)
+                    = ($$4::jsonb ? '') THEN 'is_set' ELSE 'is_not_set' END)
+                    ELSE f END) FROM jsonb_array_elements(g->'properties') f),'[]')) END)
+                FROM jsonb_array_elements(flag#>'{filters,groups}') g),'[]')) END)
+        FROM actor,jsonb_array_elements($$3) flag
+    """,["${server.team_id}",id.clone(),raw,overrides,events])?
+    std.json.Value.parse(result) ?? fail std.Malformed { at: 0 }
+}

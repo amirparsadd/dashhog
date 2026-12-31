@@ -1,0 +1,230 @@
+namespace dashhog
+
+// products/dashboards/backend/{models/dashboard*,presentation/views/dashboard}.py
+// and products/product_analytics/backend/{models,presentation}/insight.py at
+// verify/posthog.rev. Keep placement identity across removal and re-addition.
+// Composite FKs also enforce scope for writes outside the HTTP handler.
+priv fn dashboard_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+    BEGIN;
+    SET LOCAL search_path = dashhog;
+    DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+    CREATE TABLE IF NOT EXISTS posthog_dashboard (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        team_id bigint NOT NULL REFERENCES posthog_team,
+        name varchar(400), description text NOT NULL DEFAULT '',
+        pinned boolean NOT NULL DEFAULT false, deleted boolean NOT NULL DEFAULT false,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        filters jsonb NOT NULL DEFAULT '{}', variables jsonb DEFAULT '{}',
+        customization jsonb NOT NULL DEFAULT '{}', breakdown_colors jsonb DEFAULT '[]',
+        quick_filter_ids jsonb DEFAULT '[]', tags jsonb NOT NULL DEFAULT '[]',
+        creation_mode varchar(16) NOT NULL DEFAULT 'default',
+        UNIQUE(team_id,id)
+    );
+    CREATE TABLE IF NOT EXISTS posthog_insight (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        team_id bigint NOT NULL REFERENCES posthog_team,
+        short_id varchar(12) NOT NULL DEFAULT translate(substr(encode(uuid_send(gen_random_uuid()),'base64'),1,8),'+/','-_'),
+        name varchar(400), derived_name varchar(400), description varchar(400),
+        query jsonb, filters jsonb NOT NULL DEFAULT '{}', tags jsonb NOT NULL DEFAULT '[]',
+        deleted boolean NOT NULL DEFAULT false, saved boolean NOT NULL DEFAULT true,
+        favorited boolean NOT NULL DEFAULT false, "order" integer,
+        created_at timestamptz NOT NULL DEFAULT now(), last_modified_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE(team_id,short_id), UNIQUE(team_id,id)
+    );
+    CREATE TABLE IF NOT EXISTS posthog_text (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        team_id bigint NOT NULL REFERENCES posthog_team,
+        body varchar(4000), agent_context varchar(10000), modified boolean NOT NULL DEFAULT false, last_modified_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE(team_id,id)
+    );
+    CREATE TABLE IF NOT EXISTS posthog_dashboardtile (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        team_id bigint NOT NULL, dashboard_id bigint NOT NULL, insight_id bigint, text_id bigint,
+        layouts jsonb NOT NULL DEFAULT '{}', color varchar(400), filters_overrides jsonb DEFAULT '{}',
+        show_description boolean, transparent_background boolean, group_key varchar(100),
+        badge varchar(20) CHECK (badge IN ('winner','cheeky-hog')),
+        deleted boolean,
+        CHECK (num_nonnulls(insight_id,text_id)=1),
+        FOREIGN KEY(team_id,dashboard_id) REFERENCES posthog_dashboard(team_id,id),
+        FOREIGN KEY(team_id,insight_id) REFERENCES posthog_insight(team_id,id),
+        FOREIGN KEY(team_id,text_id) REFERENCES posthog_text(team_id,id),
+        UNIQUE(dashboard_id,insight_id), UNIQUE(dashboard_id,text_id)
+    );
+    CREATE INDEX IF NOT EXISTS dashboardtile_insight ON posthog_dashboardtile(team_id,insight_id);
+    CREATE OR REPLACE VIEW dashboard_author AS
+        SELECT jsonb_build_object('id',id,'uuid',uuid,'first_name',first_name,'last_name',last_name,'email',email) AS author
+        FROM posthog_user WHERE id=1;
+    ${saved_insight_sql()}
+    CREATE OR REPLACE VIEW dashboard_tiles AS
+      SELECT t.team_id,t.dashboard_id,t.id,
+        (to_jsonb(t)-ARRAY['team_id','dashboard_id','insight_id','text_id','deleted'])
+        || jsonb_build_object('insight',i.doc,'text',CASE WHEN x.id IS NOT NULL THEN
+            (to_jsonb(x)-ARRAY['team_id','modified'])||jsonb_build_object('team',x.team_id,
+              'created_by',author,'last_modified_by',CASE WHEN x.modified THEN author END) END,
+            'button_tile',null,'widget',null,'is_cached',false,'last_refresh',null,'order',null) doc
+      FROM posthog_dashboardtile t CROSS JOIN dashboard_author
+      LEFT JOIN saved_insights i ON (i.team_id,i.id)=(t.team_id,t.insight_id)
+      LEFT JOIN posthog_text x ON (x.team_id,x.id)=(t.team_id,t.text_id)
+      WHERE t.deleted IS NOT TRUE AND (t.insight_id IS NULL OR NOT i.deleted);
+    CREATE OR REPLACE VIEW dashboard_records AS
+      SELECT d.team_id,d.id,d.deleted,to_jsonb(d) ||
+        jsonb_build_object('created_by',author,'user_access_level','admin','is_shared',false,
+            'last_refresh',null,'last_accessed_at',null,'last_viewed_at',null,
+            'folder',null,'file_system_id',null,'file_system_path',null) doc
+      FROM posthog_dashboard d CROSS JOIN dashboard_author;
+    CREATE OR REPLACE VIEW dashboard_details AS
+      SELECT d.team_id,d.id,d.deleted,d.doc || jsonb_build_object('tiles',coalesce(tiles.items,'[]')) doc
+      FROM dashboard_records d LEFT JOIN LATERAL (
+          SELECT jsonb_agg(t.doc || jsonb_build_object('order',t.pos) ORDER BY t.pos) items FROM (
+              SELECT doc,row_number() OVER (ORDER BY coalesce((doc#>>'{layouts,sm,y}')::bigint,100),
+                  coalesce((doc#>>'{layouts,sm,x}')::bigint,100),id)-1 pos
+              FROM dashboard_tiles WHERE team_id=d.team_id AND dashboard_id=d.id AND NOT d.deleted
+          ) t
+      ) tiles ON true;
+    ${dashboard_tile_sql()}
+    ${dashboard_write_sql()}
+    COMMIT;
+    """, [])?
+}
+
+// A single statement covers the resource, its placements and any text edits.
+// Serialize competing membership replacements and moves for the same team
+// across API processes. Catch validation errors outside the mutation block
+// so PostgreSQL rolls back every earlier change in a rejected request.
+priv fn dashboard_write_sql() -> str {
+    """
+    CREATE OR REPLACE FUNCTION write_dashboard(tid bigint, scope uuid, org uuid,
+        resource text, lookup text, op text, patch jsonb)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog AS $$write$$
+    DECLARE
+        d posthog_dashboard;
+        source posthog_dashboard;
+        placement posthog_dashboardtile;
+        item_id bigint := 0;
+        edit jsonb;
+        changed jsonb := '[]';
+        skipped jsonb := '[]';
+        removing boolean := lookup='bulk_delete';
+        restoring boolean := patch->'deleted'='false'::jsonb;
+    BEGIN
+        PERFORM FROM posthog_team WHERE id=tid AND uuid=scope AND organization_id=org FOR UPDATE;
+        IF NOT FOUND THEN RAISE no_data_found; END IF;
+        IF lookup IN ('bulk_delete','bulk_restore') THEN
+            FOR item_id IN SELECT value::bigint FROM jsonb_array_elements_text(patch->'ids') WITH ORDINALITY
+                GROUP BY value::bigint ORDER BY min(ordinality) LOOP
+                IF resource='insights' THEN
+                    UPDATE posthog_insight SET deleted=removing,last_modified_at=now()
+                      WHERE team_id=tid AND id=item_id AND deleted<>removing
+                      RETURNING jsonb_build_object('id',id,'name',coalesce(nullif(name,''),derived_name)) INTO edit;
+                    IF FOUND THEN
+                        changed := changed || edit;
+                        UPDATE posthog_dashboardtile t SET deleted=removing FROM posthog_dashboard p
+                          WHERE t.team_id=tid AND t.insight_id=item_id AND (p.team_id,p.id)=(t.team_id,t.dashboard_id)
+                            AND (removing OR NOT p.deleted);
+                    ELSE
+                        skipped := skipped || jsonb_build_object('id',item_id,'reason','Insight not found');
+                    END IF;
+                ELSIF EXISTS (SELECT FROM posthog_dashboard WHERE team_id=tid AND id=item_id AND NOT deleted) THEN
+                    edit := write_dashboard(tid,scope,org,resource,item_id::text,'',jsonb_build_object(
+                        'deleted',true,'delete_insights',(patch->>'delete_insights')::boolean));
+                    IF edit ? 'detail' THEN RAISE invalid_parameter_value; END IF;
+                    changed := changed || to_jsonb(item_id);
+                ELSE
+                    skipped := skipped || jsonb_build_object('id',item_id,'reason','Dashboard not found');
+                END IF;
+            END LOOP;
+            IF resource='dashboards' THEN
+                RETURN jsonb_build_object('deleted',changed,'skipped',skipped,'skipped_insights','[]'::jsonb);
+            END IF;
+            RETURN jsonb_build_object(CASE WHEN removing THEN 'deleted' ELSE 'restored' END,changed,'skipped',skipped);
+        END IF;
+        IF resource='insights' THEN
+            IF lookup<>'' THEN
+                SELECT id INTO STRICT item_id FROM posthog_insight WHERE team_id=tid
+                  AND (id::text=lookup OR short_id=lookup) AND (NOT deleted OR restoring)
+                  ORDER BY (id::text=lookup) DESC LIMIT 1;
+            END IF;
+            RETURN save_insight(tid,item_id,patch);
+        END IF;
+        IF resource='dashboard_tiles' THEN
+            SELECT t.* INTO STRICT placement FROM posthog_dashboardtile t
+                JOIN posthog_dashboard p ON (p.team_id,p.id)=(t.team_id,t.dashboard_id)
+                WHERE t.team_id=tid AND t.id::text=lookup AND NOT p.deleted AND (t.deleted IS NOT TRUE OR restoring);
+            PERFORM patch_tile(tid,placement.dashboard_id,patch || jsonb_build_object('id',placement.id));
+            RETURN coalesce((SELECT doc FROM dashboard_tiles WHERE team_id=tid AND id=placement.id),
+                jsonb_build_object('id',placement.id,'dashboard_id',placement.dashboard_id,'deleted',true));
+        END IF;
+        IF lookup='' THEN
+            IF patch->>'use_template' IS NOT NULL THEN RAISE invalid_parameter_value; END IF;
+            INSERT INTO posthog_dashboard(team_id) VALUES(tid) RETURNING * INTO d;
+            IF patch->>'use_dashboard' IS NOT NULL THEN
+                SELECT * INTO source FROM posthog_dashboard WHERE team_id=tid AND NOT deleted
+                    AND id=(patch->>'use_dashboard')::bigint AND id<>d.id;
+                IF NOT FOUND THEN RAISE invalid_parameter_value; END IF;
+                d.filters := source.filters;
+                d.variables := source.variables;
+                d.customization := source.customization;
+                d.breakdown_colors := source.breakdown_colors;
+                d.quick_filter_ids := source.quick_filter_ids;
+                d.creation_mode := 'duplicate';
+                FOR placement IN SELECT * FROM posthog_dashboardtile WHERE team_id=tid
+                    AND dashboard_id=source.id AND deleted IS NOT TRUE LOOP
+                    IF (patch->>'duplicate_tiles')::boolean THEN
+                        IF placement.insight_id IS NOT NULL THEN
+                            INSERT INTO posthog_insight(team_id,name,derived_name,description,query,filters,tags,saved)
+                                SELECT tid,name,derived_name,description,query,filters,tags,saved FROM posthog_insight
+                                WHERE team_id=tid AND id=placement.insight_id AND NOT deleted RETURNING id INTO placement.insight_id;
+                            IF NOT FOUND THEN CONTINUE; END IF;
+                        ELSE
+                            INSERT INTO posthog_text(team_id,body,agent_context)
+                                SELECT tid,body,agent_context FROM posthog_text WHERE team_id=tid AND id=placement.text_id
+                                RETURNING id INTO placement.text_id;
+                        END IF;
+                    END IF;
+                    INSERT INTO posthog_dashboardtile(team_id,dashboard_id,insight_id,text_id,layouts,color,
+                        filters_overrides,show_description,transparent_background,group_key,badge)
+                    VALUES(tid,d.id,placement.insight_id,placement.text_id,placement.layouts,placement.color,
+                        placement.filters_overrides,placement.show_description,placement.transparent_background,
+                        placement.group_key,placement.badge);
+                END LOOP;
+            END IF;
+        ELSE
+            SELECT * INTO STRICT d FROM posthog_dashboard WHERE team_id=tid AND id::text=lookup
+              AND (NOT deleted OR (op='' AND restoring)) FOR UPDATE;
+            IF op<>'' THEN RETURN dashboard_action(tid,d.id,op,patch); END IF;
+            IF d.deleted AND restoring THEN
+                UPDATE posthog_insight SET deleted=false WHERE team_id=tid AND deleted AND id IN (
+                    SELECT insight_id FROM posthog_dashboardtile WHERE team_id=tid AND dashboard_id=d.id);
+                UPDATE posthog_dashboardtile SET deleted=false WHERE team_id=tid AND dashboard_id=d.id;
+            END IF;
+        END IF;
+        SELECT * INTO d FROM jsonb_populate_record(d,patch-ARRAY['id','team_id','created_at','creation_mode']);
+        IF jsonb_typeof(d.filters)<>'object' OR jsonb_typeof(d.variables)<>'object'
+            OR jsonb_typeof(d.customization)<>'object' OR jsonb_typeof(d.breakdown_colors)<>'array'
+            OR jsonb_typeof(d.quick_filter_ids)<>'array' THEN RAISE invalid_parameter_value; END IF;
+        IF patch ? 'grid_spacing' THEN d.customization := d.customization || jsonb_build_object('tile_spacing',patch->'grid_spacing'); END IF;
+        IF patch ? 'layout_compaction' THEN d.customization := d.customization || jsonb_build_object('layout_compaction',patch->'layout_compaction'); END IF;
+        UPDATE posthog_dashboard SET name=d.name,description=d.description,pinned=d.pinned,deleted=d.deleted,
+            filters=d.filters,variables=d.variables,customization=d.customization,creation_mode=d.creation_mode,
+            breakdown_colors=d.breakdown_colors,quick_filter_ids=d.quick_filter_ids,tags=d.tags
+            WHERE team_id=tid AND id=d.id;
+        FOR edit IN SELECT value FROM jsonb_array_elements(patch->'tiles') LOOP
+            PERFORM patch_tile(tid,d.id,edit);
+        END LOOP;
+        IF d.deleted THEN
+            IF (patch->>'delete_insights')::boolean THEN
+                UPDATE posthog_insight SET deleted=true WHERE team_id=tid AND id IN (
+                    SELECT insight_id FROM posthog_dashboardtile WHERE team_id=tid AND deleted IS NOT TRUE
+                    GROUP BY insight_id HAVING count(*)=1 AND min(dashboard_id)=d.id);
+            END IF;
+            UPDATE posthog_dashboardtile SET deleted=true WHERE team_id=tid AND dashboard_id=d.id;
+        END IF;
+        RETURN (SELECT doc FROM dashboard_details WHERE team_id=tid AND id=d.id);
+    EXCEPTION
+        WHEN no_data_found THEN RETURN '{"detail":"Not found.","status":404}';
+        WHEN data_exception OR integrity_constraint_violation THEN
+            RETURN '{"detail":"Invalid dashboard, tile or insight data.","status":400}';
+    END $$write$$;
+    """
+}

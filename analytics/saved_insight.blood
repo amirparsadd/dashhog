@@ -1,0 +1,211 @@
+namespace dashhog
+
+// InsightSerializer.validate_query wraps bare chart sources. Only expose live
+// placements in DashboardTileBasicSerializer, including their stable tile IDs.
+priv fn saved_insight_sql() -> str {
+    """
+    CREATE OR REPLACE VIEW saved_insights AS
+      SELECT i.team_id,i.id,i.deleted,(to_jsonb(i)-'team_id') ||
+        jsonb_build_object('created_by',author,'last_modified_by',author,'updated_at',i.last_modified_at,
+          'user_access_level','admin','timezone',p.timezone,'is_cached',false,'is_sample',false,
+          'last_refresh',null,'result',null,'alerts','[]'::jsonb,
+          'dashboard_tiles',coalesce(links.tiles,'[]'),'dashboards',coalesce(links.ids,'[]')) doc
+      FROM posthog_insight i JOIN posthog_team p ON p.id=i.team_id CROSS JOIN dashboard_author
+      LEFT JOIN LATERAL (
+          SELECT jsonb_agg(jsonb_build_object('id',t.id,'dashboard_id',t.dashboard_id,'deleted',t.deleted)
+                   ORDER BY t.id) tiles,jsonb_agg(t.dashboard_id ORDER BY t.id) ids
+          FROM posthog_dashboardtile t JOIN posthog_dashboard d ON (d.team_id,d.id)=(t.team_id,t.dashboard_id)
+          WHERE t.team_id=i.team_id AND t.insight_id=i.id AND t.deleted IS NOT TRUE AND NOT d.deleted
+      ) links ON true;
+    CREATE OR REPLACE FUNCTION save_insight(tid bigint, rid bigint, patch jsonb)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog AS $$save$$
+    DECLARE
+        item posthog_insight;
+        target bigint;
+        source jsonb := patch->'query';
+    BEGIN
+        IF rid=0 THEN
+            INSERT INTO posthog_insight(team_id) VALUES(tid) RETURNING * INTO item;
+        ELSE
+            SELECT * INTO STRICT item FROM posthog_insight WHERE team_id=tid AND id=rid FOR UPDATE;
+        END IF;
+        IF rid<>0 AND NOT patch ? 'saved' THEN item.saved := true; END IF;
+        IF source->>'kind' IN ('TrendsQuery','FunnelsQuery','RetentionQuery','PathsQuery','PathsV2Query','WebStatsTableQuery','StickinessQuery','LifecycleQuery','HogQLQuery') THEN
+            patch := patch || jsonb_build_object('query',jsonb_build_object('kind',
+                CASE WHEN source->>'kind'='HogQLQuery' THEN 'DataVisualizationNode' ELSE 'InsightVizNode' END,
+                'source',source));
+        END IF;
+        SELECT * INTO item FROM jsonb_populate_record(item,patch-ARRAY['id','team_id','short_id','created_at','last_modified_at','filters']);
+        UPDATE posthog_insight SET name=item.name,derived_name=item.derived_name,description=item.description,
+           query=item.query,filters=item.filters,tags=item.tags,deleted=item.deleted,saved=item.saved,
+           favorited=item.favorited,"order"=item."order",last_modified_at=CASE
+             WHEN patch ?| ARRAY['name','description','query'] THEN now() ELSE item.last_modified_at END
+        WHERE team_id=tid AND id=item.id;
+        IF item.deleted THEN
+            UPDATE posthog_dashboardtile SET deleted=true WHERE team_id=tid AND insight_id=item.id;
+        ELSIF patch ? 'dashboards' THEN
+            UPDATE posthog_dashboardtile SET deleted=true WHERE team_id=tid AND insight_id=item.id
+                AND deleted IS NOT TRUE AND dashboard_id NOT IN (
+                    SELECT value::bigint FROM jsonb_array_elements_text(patch->'dashboards'));
+            FOR target IN SELECT value::bigint FROM jsonb_array_elements_text(patch->'dashboards') LOOP
+                IF NOT EXISTS(SELECT FROM posthog_dashboard WHERE team_id=tid AND id=target AND NOT deleted) THEN
+                    RAISE invalid_parameter_value;
+                END IF;
+                INSERT INTO posthog_dashboardtile(team_id,dashboard_id,insight_id) VALUES(tid,target,item.id)
+                ON CONFLICT(dashboard_id,insight_id) DO UPDATE SET deleted=false WHERE posthog_dashboardtile.deleted;
+            END LOOP;
+        END IF;
+        RETURN (SELECT doc FROM saved_insights WHERE team_id=tid AND id=item.id);
+    END $$save$$;
+    """
+}
+
+// DashboardsViewSet.run_insights, raw JSON branch. Select only tiles already
+// resolved by the scoped dashboard query. Validate every requested id before
+// running anything and preserve order across text tiles and filtered subsets.
+priv fn dashboard_run(server: Server, query: str, body: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.Malformed } {
+    let board = std.json.Value.parse(body) ?? fail std.Malformed { at: 0 }
+    let tiles = trend_field(board,"tiles")
+    let filters = dashboard_filters(query,trend_field(board,"filters")) ?? return pg_response(400,"{}")
+    let wanted: Vec<u64> = []
+    let selection = pg_filter(query,"tile_ids")
+    let bad = PgResponse { status: 400, body: r#"{"detail":"Invalid tile selection or unsupported dashboard query."}"# }
+    if !selection.is_empty() {
+        for token in selection.split(",") {
+            let id = std.text.parse_u64(token.trim()) ?? return .Some(bad)
+            let found = false
+            for i in 0..tiles.len() {
+                if trend_field(tiles.at(i) ?? .Null,"id").as_u64() == .Some(id) { found = true; break }
+            }
+            if !found { return .Some(bad) }
+            wanted.push(id)
+        }
+    }
+    let results = "{\"results\":["
+    let separator = ""
+    for i in 0..tiles.len() {
+        let tile = tiles.at(i) ?? .Null
+        let id = trend_field(tile,"id").as_u64() ?? return .Some(bad)
+        if !wanted.is_empty() && !wanted.contains(id) { continue }
+        let insight = trend_field(tile,"insight")
+        if insight.is_null() { continue }
+        let source = insight_source(insight.encode())
+        let input = dashboard_query(source,filters,trend_field(tile,"filters_overrides")) ?? return .Some(bad)
+        let raw = run_insight(server,"{\"query\":${input.encode()}}") ?? fail std.Malformed { at: 0 }
+        if raw.is_empty() { return .Some(bad) }
+        let response = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+        let item = std.json.object()
+        for key in ["id","short_id","name","derived_name","user_access_level"] {
+            item.push(key.clone(),trend_field(insight,key))
+        }
+        item.push("result",trend_field(response,"results"))
+        item.push("warnings",trend_field(response,"warnings"))
+        let data = item.finish().encode()
+        results.push("$separator{\"id\":$id,\"order\":$i,\"insight\":$data,\"last_refresh\":null,\"is_cached\":false}")
+        separator = ","
+    }
+    results.push("]}")
+    pg_response(200,results)
+}
+
+priv fn dashboard_filters(query: str, stored: std.json.Value) -> Option<std.json.Value> {
+    let raw = pg_filter(query,"filters_override")
+    if raw.is_empty() { return .Some(stored.clone()) }
+    let filters = std.json.Value.parse(raw) ?? return .None
+    if !filters.is_object() { return .None }
+    .Some(filters)
+}
+
+// InsightSerializer._calculation_inputs. A more specific layer replaces all
+// matches for the same property, while retaining unrelated filters.
+priv fn dashboard_query(source: std.json.Value, filters: std.json.Value, overrides: std.json.Value) -> Option<std.json.Value> {
+    let ignore = trend_field(overrides,"ignoreDashboardFilters").as_bool() == .Some(true)
+    let board = if ignore { std.json.Value.Null } else { filters.clone() }
+    let changes = std.json.object()
+    let props: Vec<std.json.Value> = []
+    let layers = [source.clone(),board.clone(),overrides.clone()]
+    for i in 0..layers.len() {
+        let properties = trend_field(layers[i],"properties")
+        if !properties.is_null() && !properties.is_array() { return .None }
+        if trend_field(layers[i],"filterTestAccounts").as_bool() == .Some(true) ||
+            trend_field(layers[i],"filter_test_accounts").as_bool() == .Some(true) { return .None }
+        for j in 0..properties.len() {
+            let item = properties.at(j) ?? .Null
+            let replaced = false
+            for k in i+1..layers.len() {
+                let higher = trend_field(layers[k],"properties")
+                for n in 0..higher.len() {
+                    let other = higher.at(n) ?? .Null
+                    if trend_text(item,"type") == trend_text(other,"type") && trend_text(item,"key") == trend_text(other,"key") {
+                        replaced = true
+                        break
+                    }
+                }
+            }
+            if !replaced { props.push(item) }
+        }
+    }
+    if !props.is_empty() { changes.push("properties",std.json.Value.parse(std.json.encode(props)) ?? return .None) }
+    let dates = std.json.object()
+    let events = trend_text(source,"kind") == "EventsQuery"
+    let has_dates = false
+    for key in ["date_from","date_to"] {
+        let value = overrides.get(key) ?? trend_field(board,key)
+        if value.is_null() { continue }
+        if events {
+            changes.push(if key == "date_from" { "after" } else { "before" },value)
+        } else {
+            dates.push(key.clone(),value)
+            has_dates = true
+        }
+    }
+    if has_dates { changes.push("dateRange",capture_overlay(trend_field(source,"dateRange"),dates.finish(),[])) }
+    .Some(capture_overlay(source,changes.finish(),[]))
+}
+
+priv fn saved_insight_detail(server: Server, query: str, body: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let insight = std.json.Value.parse(body) ?? fail std.Malformed { at: 0 }
+    let dashboard = pg_filter(query,"from_dashboard")
+    let refresh = pg_filter(query,"refresh")
+    let execute = refresh == "true" || refresh == "1" || refresh == "blocking" || refresh == "force_blocking"
+    let fields = std.json.object()
+    let node = trend_field(insight,"query")
+    let input = node.clone()
+    if !dashboard.is_empty() {
+        let tile = pg_query(server.pg,"""
+            SELECT jsonb_build_object('filters',d.filters,'overrides',t.filters_overrides,'layouts',t.layouts,'color',t.color)
+            FROM dashhog.posthog_dashboardtile t JOIN dashhog.posthog_dashboard d
+              ON (d.team_id,d.id)=(t.team_id,t.dashboard_id)
+            WHERE t.team_id=$$1 AND t.insight_id=$$2 AND d.id::text=$$3 AND NOT d.deleted AND t.deleted IS NOT TRUE
+        """,["${server.team_id}",trend_field(insight,"id").encode(),dashboard])?
+        if !tile.is_empty() {
+            let context = std.json.Value.parse(tile) ?? fail std.Malformed { at: 0 }
+            let filters = dashboard_filters(query,trend_field(context,"filters")) ?? return pg_response(400,"{}")
+            let source = dashboard_query(insight_source(body),filters,trend_field(context,"overrides")) ?? return pg_response(400,"{}")
+            if node.get_view("source") is .Some(_) {
+                let wrapped = std.json.object()
+                wrapped.push("source",source)
+                input = capture_overlay(node,wrapped.finish(),[])
+            } else { input = source.clone() }
+            fields.push("query",input.clone())
+            fields.push("color",trend_field(context,"color"))
+            fields.push("layouts",trend_field(context,"layouts"))
+        }
+    }
+    if execute {
+        if !server.key_hash.is_empty() {
+            let permitted = pg_query(server.pg,"""
+                SELECT 1 FROM dashhog.posthog_personalapikey WHERE hash_value=$$1 AND (expires_at IS NULL OR expires_at>now())
+                  AND settings->'scopes' ?| ARRAY['*','query:read']
+            """,[server.key_hash.clone()])?
+            if permitted.is_empty() { return pg_response(403,"{}") }
+        }
+        let raw = run_insight(server,"{\"query\":${input.encode()}}") ?? fail std.Malformed { at: 0 }
+        if raw.is_empty() { return pg_response(400,r#"{"detail":"Unsupported insight query."}"#) }
+        let data = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+        fields.push("result",trend_field(data,"results"))
+        fields.push("columns",trend_field(data,"columns"))
+        fields.push("hasMore",trend_field(data,"hasMore"))
+    }
+    pg_response(200,capture_overlay(insight,fields.finish(),[]).encode())
+}

@@ -1,0 +1,111 @@
+namespace dashhog
+
+// nodejs/src/common/utils/event.ts sanitizeEvent: explicit top-level values
+// win individual keys without discarding the rest of the nested object.
+priv fn capture_overlay(base: std.json.Value, changes: std.json.Value, omit: Vec<str>) -> std.json.Value {
+    let output = std.json.object()
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !omit.contains(keys[i]) && changes.get_view(keys[i]) is .None {
+                output.push(keys[i].clone(), values[i].clone())
+            }
+        }
+    }
+    if changes is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !omit.contains(keys[i]) { output.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    output.finish()
+}
+
+priv fn valid_person_fields(raw: std.json.Value) -> bool {
+    for name in ["$$set", "$$set_once"] {
+        let v = raw.get(name) ?? .Null
+        if !v.is_null() && !v.is_object() { return false }
+    }
+    let unset = raw.get("$$unset") ?? .Null
+    unset.is_null() || unset.is_array() || unset.is_object()
+}
+
+// nodejs/src/common/persons/person-property-utils.ts eventToPersonProperties.
+priv fn person_event_keys() -> Vec<str> {
+    [
+        "$$app_build", "$$app_name", "$$app_namespace", "$$app_version",
+        "$$browser", "$$browser_version", "$$device_type", "$$current_url", "$$pathname",
+        "$$os", "$$os_name", "$$os_version", "$$referring_domain", "$$referrer",
+        "$$screen_height", "$$screen_width", "$$viewport_height", "$$viewport_width", "$$raw_user_agent",
+        "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_name", "utm_term",
+        "gclid", "gad_source", "gclsrc", "dclid", "gbraid", "wbraid", "fbclid", "msclkid",
+        "twclid", "li_fat_id", "mc_cid", "igshid", "ttclid", "rdt_cid", "irclid", "_kx",
+        "epik", "qclid", "sccid", "oppref", "bfcid"
+    ]
+}
+
+// normalizeOsAlias and personInitialAndUTMProperties at verify/posthog.rev.
+// Null campaign values clear the latest visit but must not claim first touch.
+priv fn capture_properties(raw: std.json.Value, props: std.json.Value, event: str) -> std.json.Value {
+    let disabled = (props.get("$$process_person_profile") ?? .Null).as_bool() == .Some(false)
+    let server = (props.get("$$is_server") ?? .Null).as_bool() == .Some(true)
+    let normalize = event != "$$snapshot" && event != "$$performance_event"
+    let alias = normalize && !server && props.get_view("$$os_name") is .Some(_)
+    let patch = std.json.object()
+    if alias && props.get_view("$$os") is .None { patch.push("$$os", props.get("$$os_name") ?? .Null) }
+    if disabled || event == "$$groupidentify" {
+        return capture_overlay(props, patch.finish(), ["$$set", "$$set_once", "$$unset"])
+    }
+    let set = raw.get("$$set") ?? .Null
+    let once = raw.get("$$set_once") ?? .Null
+    let unset = raw.get("$$unset") ?? .Null
+    if !unset.is_null() { patch.push("$$unset", unset) }
+    let latest = std.json.object()
+    let initial = std.json.object()
+    let lifted = false
+    if normalize {
+        for key in person_event_keys() {
+            if server && (key == "$$os" || key == "$$os_version") { continue }
+            if alias && key == "$$os_name" { continue }
+            let value = if key == "$$os" && alias { props.get(key) ?? props.get("$$os_name") ?? .Null }
+                else { props.get(key) ?? continue }
+            lifted = true
+            latest.push(key, value)
+            if key == "$$os" && alias && value.is_null() { value = props.get("$$os_name") ?? .Null }
+            if !value.is_null() { initial.push("$$initial_${key.replace("$$", "")}", value) }
+        }
+    }
+    if lifted || !set.is_null() {
+        let explicit = capture_overlay(props.get("$$set") ?? .Null, set, [])
+        let omit: Vec<str> = if alias { ["$$os_name"] } else { [] }
+        patch.push("$$set", capture_overlay(latest.finish(), explicit, omit))
+    }
+    if lifted || !once.is_null() {
+        let explicit = capture_overlay(props.get("$$set_once") ?? .Null, once, [])
+        let omit: Vec<str> = if alias { ["$$initial_os_name"] } else { [] }
+        patch.push("$$set_once", capture_overlay(initial.finish(), explicit, omit))
+    }
+    capture_overlay(props, patch.finish(), ["$$process_person_profile"])
+}
+
+test "person updates merge by key, protect first touch, and normalize client OS" {
+    let raw = std.json.Value.parse(r#"{"$set":{"plan":"paid"},"$set_once":{"origin":"sdk"},"$unset":["old"]}"#)?
+    let props = std.json.Value.parse(r#"{"$set":{"plan":"free","keep":1},"$set_once":{"origin":"ad","x":2},"$os_name":"iOS","utm_source":null,"gclid":"abc"}"#)?
+    let merged = capture_properties(raw, props, "view")
+    let set = merged.get("$$set") ?? .Null
+    let once = merged.get("$$set_once") ?? .Null
+    assert field(set, "plan") == "paid" && (set.get("keep") ?? .Null).encode() == "1"
+    assert field(once, "origin") == "sdk" && (once.get("x") ?? .Null).encode() == "2"
+    assert field(merged, "$$os") == "iOS" && field(once, "$$initial_os") == "iOS"
+    assert set.get_view("$$os_name") is .None && once.get_view("$$initial_os_name") is .None
+    assert field(once, "$$initial_gclid") == "abc" && once.get_view("$$initial_utm_source") is .None
+    assert (merged.get("$$unset") ?? .Null).encode() == r#"["old"]"#
+}
+
+test "disabled person updates and server OS follow upstream normalization" {
+    let raw = std.json.Value.parse(r#"{"$set":{"v":1},"$set_once":{"x":2},"$unset":["old"]}"#)?
+    let props = std.json.Value.parse(r#"{"$process_person_profile":false,"$set":{"s":3},"$browser":"Chrome"}"#)?
+    let disabled = capture_properties(raw, props, "view")
+    for key in ["$$set", "$$set_once", "$$unset"] { assert disabled.get_view(key) is .None }
+    assert (disabled.get("$$process_person_profile") ?? .Null).as_bool() == .Some(false)
+    let server = std.json.Value.parse(r#"{"$is_server":true,"$os":"Linux","$os_version":"9"}"#)?
+    assert capture_properties(.Null, server, "view").get_view("$$set") is .None
+}

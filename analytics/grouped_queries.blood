@@ -1,0 +1,188 @@
+namespace dashhog
+
+// Pinned products/product_analytics/backend/hogql_queries/{trends,stickiness}.
+// Counters are indexed by series then day (or number of active intervals - 1).
+// Only these grouped rows cross the ClickHouse HTTP boundary.
+priv struct DailyPlan {
+    priv first: i64
+    priv last: i64
+    priv width: u64
+    priv series: Vec<std.json.Value>
+    priv filters: std.json.Value
+    priv weekdays: Vec<u64>
+    priv sticky: bool
+    priv cumulative: bool
+}
+
+priv fn daily_plan(query: std.json.Value, today: i64) -> Option<DailyPlan> {
+    let kind = trend_text(query, "kind")
+    let sticky = kind == "StickinessQuery"
+    if !sticky && kind != "TrendsQuery" { return .None }
+    let interval = trend_text(query, "interval")
+    if !interval.is_empty() && interval != "day" { return .None }
+    let filters = trend_field(query, "properties")
+    if !supports_event_filters(filters) || !trend_field(query, "samplingFactor").is_null() { return .None }
+    if trend_field(trend_field(query, "compareFilter"), "compare") == (.Bool { value: true }) { return .None }
+    let range = trend_field(query, "dateRange")
+    if trend_field(range, "explicitDate") == (.Bool { value: true }) { return .None }
+    let start = trend_text(range, "date_from")
+    let end = trend_text(range, "date_to")
+    let .Some(first) = trend_day(if start.is_empty() { "-7d" } else { start }, today) else { return .None }
+    let .Some(last) = trend_day(if end.is_empty() { "-0d" } else { end }, today) else { return .None }
+    if last < first || last - first > 3660 { return .None }
+    let width = trend_field(query, "intervalCount").as_u64() ?? 1
+    if width == 0 || width > 3661 || (!sticky && width != 1) { return .None }
+    let weekdays = std.json.decode<Vec<u64>>(trend_field(range, "daysOfWeek").encode()) ?? []
+    let cumulative = false
+    if sticky {
+        let filter = trend_field(query, "stickinessFilter")
+        cumulative = trend_text(filter, "computedAs") == "cumulative"
+        if !weekdays.is_empty() || !trend_field(filter, "stickinessCriteria").is_null() { return .None }
+    } else {
+        let filter = trend_field(query, "trendsFilter")
+        let display = trend_text(filter, "display")
+        cumulative = display == "ActionsLineGraphCumulative"
+        if !display.is_empty() && !cumulative && display != "ActionsLineGraph" && display != "ActionsBar" { return .None }
+        if !trend_empty(trend_field(filter, "formulaNodes")) || !trend_empty(trend_field(filter, "formulas")) || !trend_text(filter, "formula").is_empty() { return .None }
+        let breakdown = trend_field(query, "breakdownFilter")
+        if !trend_empty(trend_field(breakdown, "breakdown")) || !trend_empty(trend_field(breakdown, "breakdowns")) { return .None }
+    }
+    let items = std.json.decode<Vec<std.json.Value>>(trend_field(query, "series").encode()) ?? return .None
+    if items.is_empty() || items.len() > 100 { return .None }
+    for series in items {
+        if trend_text(series, "kind") != "EventsNode" || !supports_event_filters(trend_field(series, "properties")) { return .None }
+        let math = trend_text(series, "math")
+        if math == "unique_group" && trend_field(series, "math_group_type_index").as_u64() is .None { return .None }
+        if sticky && math == "hogql" { return .None }
+        if !sticky && !math.is_empty() && math != "total" && math != "dau" && math != "weekly_active" && math != "monthly_active" && math != "unique_session" && math != "unique_group" { return .None }
+    }
+    .Some(DailyPlan { first, last, width, series: items, filters, weekdays, sticky, cumulative })
+}
+
+priv fn day_slots(plan: DailyPlan) -> u64 {
+    (plan.last - plan.first).to_u64() / plan.width + 1
+}
+
+// Only fixed operators and typed integers are interpolated as syntax.
+// All request strings, including keys, become byte literals, even with NUL or apostrophes.
+priv fn sql_text(value: str) -> str {
+    "unhex('${std.enc.hex_str(value)}')"
+}
+
+// posthog/hogql/property.py scalar property_to_expr. Compare JSON tokens,
+// keeping false, 0, the empty string, and the absence of a value separate.
+priv fn sql_properties(filters: std.json.Value) -> str {
+    let clause = ""
+    if filters.is_null() { return clause }
+    for i in 0..filters.len() {
+        let filter = filters.at(i) ?? .Null
+        let key = sql_text(trend_text(filter, "key"))
+        let raw = "JSONExtractRaw(payload,'properties',$key)"
+        let op = trend_text(filter, "operator")
+        if op == "is_set" {
+            clause.push(" AND $raw NOT IN ('','null')")
+        } else if op == "is_not_set" {
+            clause.push(" AND $raw IN ('','null')")
+        } else {
+            let expected = trend_field(filter, "value")
+            let values: Vec<std.json.Value> = if expected.is_array() { std.json.decode<Vec<std.json.Value>>(expected.encode()) ?? [] } else { [expected.clone()] }
+            if values.is_empty() { clause.push(" AND 0"); continue }
+            let options: Vec<str> = []
+            for v in values {
+                if v.is_null() { options.push("''") }
+                options.push(sql_text(v.encode()))
+            }
+            clause.push(" AND $raw IN (${std.text.join(options,",")})")
+        }
+    }
+    clause
+}
+
+priv fn sql_event(event: str, filters: std.json.Value) -> str {
+    let clause = sql_properties(filters)
+    if !event.is_empty() { clause.push(" AND JSONExtractString(payload,'event') = ${sql_text(event)}") }
+    clause
+}
+
+// Capture normalizes timestamps to RFC3339 UTC. Use calendar days independently
+// of the ClickHouse host timezone. 40587 is the Unix epoch's modified Julian day.
+priv fn sql_day() -> str {
+    "toInt64(toModifiedJulianDay(substring(JSONExtractString(payload,'timestamp'),1,10))) - 40587"
+}
+
+priv fn sql_actor() -> str {
+    "resolved_person_id"
+}
+
+priv fn daily_sql(plan: DailyPlan, team: str, index: u64) -> str {
+    let series = plan.series[index]
+    let math = trend_text(series, "math")
+    let first = plan.first
+    let last = plan.last
+    let width = plan.width
+    let actor = sql_actor()
+    if math == "unique_session" && !plan.sticky {
+        actor = "JSONExtractString(payload,'properties','$$session_id')"
+    } else if math == "unique_group" {
+        let group = trend_field(series, "math_group_type_index").as_u64() ?? 0
+        actor = "JSONExtractString(payload,'properties','$$group_$group')"
+    }
+    let predicate = "team_id = '$team'"
+    predicate.push(sql_properties(plan.filters))
+    predicate.push(sql_event(trend_text(series, "event"), trend_field(series, "properties")))
+    let day = sql_day()
+    if plan.sticky {
+        // StickinessQueryRunner._events_query: distinct actor/interval pairs,
+        // intervals per actor, then the actor histogram. Intervals align to date_to.
+        let pairs = "SELECT $actor AS actor, intDiv($last - ($day), $width) AS slot FROM events_with_people WHERE $predicate AND ($day) BETWEEN $first AND $last AND actor != '' GROUP BY actor, slot"
+        let active = "SELECT actor, count() AS n FROM ($pairs) GROUP BY actor"
+        return "SELECT $index, n - 1 AS bucket, count() FROM ($active) GROUP BY bucket"
+    }
+    // TrendsQueryBuilder._base_events_query and _inner_select_query. Rolling
+    // active users contribute to the day of the event and the next 6 or 29 days.
+    let window: i64 = if math == "weekly_active" { 7 } else if math == "monthly_active" { 30 } else { 1 }
+    let earliest = first - window + 1
+    predicate.push(" AND ($day) BETWEEN $earliest AND $last")
+    let bucket = "($day) - ($first)"
+    if math.is_empty() || math == "total" {
+        return "SELECT $index, $bucket AS bucket, count() FROM events WHERE $predicate GROUP BY bucket"
+    }
+    predicate.push(" AND $actor != ''")
+    if plan.cumulative && (math == "dau" || math == "unique_group") {
+        let actors = "SELECT min($bucket) AS bucket FROM events_with_people WHERE $predicate GROUP BY $actor"
+        return "SELECT $index, bucket, count() FROM ($actors) GROUP BY bucket"
+    }
+    if window > 1 {
+        bucket.push(" + toInt64(delta)")
+        return "SELECT $index, $bucket AS bucket, uniqExact($actor) FROM events_with_people ARRAY JOIN range($window) AS delta WHERE $predicate AND bucket BETWEEN 0 AND ${last - first} GROUP BY bucket"
+    }
+    "SELECT $index, $bucket AS bucket, uniqExact($actor) FROM events_with_people WHERE $predicate GROUP BY bucket"
+}
+
+priv fn grouped_counts(server: Server, plan: DailyPlan) -> Vec<u64> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let team = sql_team(server)?
+    let parts: Vec<str> = []
+    for index in 0..plan.series.len() { parts.push(daily_sql(plan, team, index)) }
+    let statement = std.text.join(parts, " UNION ALL ")
+    let rows = sql(server.db, "$statement FORMAT TabSeparatedRaw")?
+    decode_counts(rows, plan.series.len(), day_slots(plan))?
+}
+
+priv fn decode_counts(rows: str, size: u64, n: u64) -> Vec<u64> fails { std.Malformed } {
+    let counts = Vec.filled<u64>(size * n, 0)
+    for row in rows.lines() {
+        if row.is_empty() { continue }
+        let fields = row.split("\t")
+        if fields.len() != 3 { fail std.Malformed { at: 0 } }
+        let series = std.num.parse_u64(fields[0]) ?? fail std.Malformed { at: 0 }
+        let bucket = std.num.parse_u64(fields[1]) ?? fail std.Malformed { at: 0 }
+        if series >= size || bucket >= n { fail std.Malformed { at: 0 } }
+        counts[series * n + bucket] = std.num.parse_u64(fields[2]) ?? fail std.Malformed { at: 0 }
+    }
+    counts
+}
+
+priv fn daily_response(plan: DailyPlan, counts: Vec<u64>) -> str {
+    if plan.sticky { return stickiness_response(plan, counts) }
+    trends_response(plan, counts)
+}

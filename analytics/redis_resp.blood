@@ -1,0 +1,96 @@
+namespace dashhog
+
+// RESP2 subset for AUTH, SELECT, GET and SET. Confirm AUTH and SELECT before
+// issuing commands so a failed SELECT can never write to the default DB.
+priv fn redis_connect(redis: Redis, deadline: u64) -> std.os.Fd from {} needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let addr = std.sys.SocketAddr.parse_ip(redis.host, redis.port) ?? {
+        let ips = std.sys.Dns.resolve(redis.host) ?? fail std.Malformed { at: 0 }
+        let ip = ""
+        for candidate in ips {
+            ip = candidate.clone()
+            if !candidate.contains(":") { break }
+        }
+        std.sys.SocketAddr.parse_ip(ip, redis.port)?
+    }
+    if std.sys.Clock.now() >= deadline { fail std.Malformed { at: 0 } }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0, nsec: 75000000 }))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    if !redis.auth.is_empty() && redis_exchange(fd, redis.auth, deadline)? != "OK" { fail std.Malformed { at: 0 } }
+    let db = redis.db
+    if db != 0 && redis_exchange(fd, ["SELECT", "$db"], deadline)? != "OK" { fail std.Malformed { at: 0 } }
+    move fd
+}
+
+priv fn redis_frame(args: Vec<str>) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("*${args.len()}\r\n")
+    for arg in args {
+        bytes.push_str("$$${arg.len()}\r\n")
+        bytes.push_str(arg)
+        bytes.push_str("\r\n")
+    }
+    bytes
+}
+
+// None means incomplete. Distinguish nil from a protocol error, which must
+// abort the lookup (including any subsequent cache fill).
+priv fn redis_reply(buf: std.bytes.Bytes, get: bool) -> Option<str> fails { std.Malformed } {
+    let n = buf.len()
+    let end = std.bytes.find(buf.view_of(), 0, n, "\r\n")
+    if end > 12 { fail std.Malformed { at: 0 } }
+    if end == n { return .None }
+    let line = std.bytes.to_str_ascii(buf.view_range(0, end))?
+    if line == "$$-1" && n == end + 2 { return .Some("") }
+    if !get && line == "+OK" && n == end + 2 { return .Some("OK") }
+    if !get || !line.starts_with("$$") { fail std.Malformed { at: 0 } }
+    let size = std.text.parse_u64(line[1..]) ?? fail std.Malformed { at: 0 }
+    if size > 263168 { fail std.Malformed { at: 0 } }
+    let last = end + 2 + size
+    if n < last + 2 { return .None }
+    if n != last + 2 || !std.bytes.eq(buf.view_range(last, n), "\r\n") { fail std.Malformed { at: 0 } }
+    .Some(std.text.from_utf8_slice(buf.view_range(end + 2, last))?)
+}
+
+priv fn redis_wait(mut poll: std.sys.Poller, deadline: u64) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let now = std.sys.Clock.now()
+    let ready: Vec<std.sys.PollEvent> = []
+    if now >= deadline || std.sys.Poll.wait(mut poll, mut ready, .Some(deadline - now))? == 0 { fail std.Malformed { at: 0 } }
+}
+
+priv fn redis_exchange(fd: std.os.Fd, args: Vec<str>, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let bytes = redis_frame(args)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let token = std.sys.Token { raw: 1 }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Writable))?
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        redis_wait(mut poll, deadline)?
+        let count = std.sys.Net.send_from(fd, bytes, sent)?
+        if count == 0 { fail std.Malformed { at: 0 } }
+        sent += count
+    }
+    std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+    let buf = std.bytes.Bytes.new()
+    loop {
+        redis_wait(mut poll, deadline)?
+        if std.sys.Net.recv_upto(fd, mut buf, 16384)? == 0 { fail std.Malformed { at: 0 } }
+        if redis_reply(buf, args[0] == "GET")? is .Some(value) { return value }
+    }
+}
+
+test "RESP bounds and binary safe framing across partial reads" {
+    let frame = redis_frame(["GET", "é\r\n"])
+    assert std.bytes.eq(frame.view_of(), "*2\r\n$$3\r\nGET\r\n$$4\r\né\r\n\r\n")
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("$$4\r\né\r\n\r")
+    assert redis_reply(buf, true)? is .None
+    buf.push_str("\n")
+    assert redis_reply(buf, true)? == .Some("é\r\n")
+    for bad in ["-ERR access denied\r\n", "$$9999999\r\n", "$$2\r\nabXX", "+OK\r\n"] {
+        let reply = std.bytes.Bytes.new()
+        reply.push_str(bad)
+        assert (try redis_reply(reply, true)) is .Err(_)
+    }
+}

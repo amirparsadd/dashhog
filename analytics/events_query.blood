@@ -1,0 +1,158 @@
+namespace dashhog
+
+// posthog/hogql_queries/events_query_runner.py at verify/posthog.rev.
+// Raw local event columns only. No person joins, arbitrary HogQL or action resolution.
+priv struct EventBoundary {
+    priv ns: i64
+    priv uuid: str
+}
+
+priv struct EventsPlan {
+    priv statement: str
+    priv columns: Vec<str>
+    priv limit: u64
+    priv offset: u64
+    priv timestamp: bool
+}
+
+// split_pagination_cursor, _timestamp_boundary_expr, _timestamp_where_exprs.
+priv fn event_boundary(raw: str, now: i64, before: bool) -> Option<EventBoundary> {
+    let parts = raw.split("|")
+    if parts.len() > 2 { return .None }
+    let uuid = if parts.len() == 2 { parts[1].clone() } else { "" }
+    let date = if raw.is_empty() { "" } else { parts[0].clone() }
+    if before && date.is_empty() { return .Some(EventBoundary { ns: std.i64.saturating_add(now, 5_000_000_000), uuid }) }
+    if !before && date == "all" { return .Some(EventBoundary { ns: std.i64.MIN, uuid }) }
+    if date.is_empty() { date = "-24h" }
+    if date.starts_with("-") && date.len() > 2 && (date.ends_with("h") || date.ends_with("d")) {
+        let n = std.num.parse_i64(date[1..date.len() - 1]) ?? return .None
+        if n < 0 || n > 100000 { return .None }
+        let hours = if date.ends_with("d") { n * 24 } else { n }
+        return .Some(EventBoundary { ns: std.i64.saturating_sub(now, hours * 3_600_000_000_000), uuid })
+    }
+    if date.len() == 10 { date.push("T00:00:00Z") }
+    if date.len() == 19 { date.push("Z") }
+    let parsed = std.time.parse_rfc3339(date) ?? return .None
+    .Some(EventBoundary { ns: parsed.ns, uuid })
+}
+
+priv fn boundary_sql(bound: EventBoundary, before: bool) -> str {
+    let op = if before { "<" } else { ">" }
+    let ns = bound.ns
+    if bound.uuid.is_empty() { return "stamp $op $ns" }
+    "(stamp $op $ns OR (stamp = $ns AND event_uuid $op ${sql_text(bound.uuid)}))"
+}
+
+priv fn event_column(row: std.json.Value, col: str, team_id: u64) -> std.json.Value {
+    if col == "team_id" { return std.json.Value.from_u64(team_id) }
+    if col.starts_with("properties.") { return trend_field(trend_field(row, "properties"), col[11..col.len()]) }
+    if col != "*" { return trend_field(row, col) }
+    let result = std.json.object()
+    for key in ["uuid", "event", "properties", "timestamp", "team_id", "distinct_id", "elements_chain", "created_at", "person_mode"] {
+        result.push(key, event_column(row, key, team_id))
+    }
+    result.finish()
+}
+
+priv fn events_plan(query: std.json.Value, now: i64, team: str) -> Option<EventsPlan> {
+    for key in ["where", "source", "actionId", "actionSteps", "personId", "having"] {
+        if !trend_empty(trend_field(query, key)) { return .None }
+    }
+    let filters = trend_field(query, "properties")
+    let fixed = trend_field(query, "fixedProperties")
+    if !supports_event_filters(filters) || !supports_event_filters(fixed) { return .None }
+    let names = std.json.decode<Vec<str>>(trend_field(query, "events").encode()) ?? []
+    let single = trend_text(query, "event")
+    if !single.is_empty() { names.push(single) }
+    let .Some(before) = event_boundary(trend_text(query, "before"), now, true) else { return .None }
+    let .Some(after) = event_boundary(trend_text(query, "after"), now, false) else { return .None }
+    let columns = std.json.decode<Vec<str>>(trend_field(query, "select").encode()) ?? []
+    if columns.is_empty() { columns.push("*") }
+    let allowed: Vec<str> = ["*", "uuid", "event", "properties", "timestamp", "team_id", "distinct_id"]
+    for col in columns { if !allowed.contains(col) && !col.starts_with("properties.") { return .None } }
+    // _default_order_by, _order_by_exprs: timestamp ties use UUID in the same direction.
+    let sort = if columns.contains("timestamp") { "timestamp" } else { columns[0].clone() }
+    let desc = sort == "timestamp"
+    let order = std.json.decode<Vec<str>>(trend_field(query, "orderBy").encode()) ?? []
+    if order.len() > 1 { return .None }
+    if order.len() == 1 {
+        let parts = order[0].trim().split(" ")
+        if parts.is_empty() || parts.len() > 2 || !allowed.contains(parts[0]) { return .None }
+        sort = parts[0].clone()
+        desc = parts.len() == 2 && (parts[1] == "DESC" || parts[1] == "desc")
+    }
+    if sort == "*" || sort == "properties" { sort = "uuid" }
+    let timestamp = sort == "timestamp"
+    let limit = trend_field(query, "limit").as_u64() ?? 100
+    if limit == 0 { limit = 100 }
+    let offset = trend_field(query, "offset").as_u64() ?? 0
+    let fetch = std.u64.checked_add(limit, 1) ?? return .None
+    let predicate = "team_id = '$team'"
+    if !names.is_empty() {
+        let literals: Vec<str> = []
+        for name in names { literals.push(sql_text(name)) }
+        predicate.push(" AND JSONExtractString(payload,'event') IN (${std.text.join(literals, ",")})")
+    }
+    predicate.push(sql_properties(filters))
+    predicate.push(sql_properties(fixed))
+    predicate.push(" AND ${boundary_sql(before, true)}")
+    if after.ns != std.i64.MIN { predicate.push(" AND ${boundary_sql(after, false)}") }
+    let direction = if desc { "DESC" } else { "ASC" }
+    let ordering = if timestamp { "stamp $direction, event_uuid $direction" }
+        else if sort == "uuid" || sort == "team_id" { "event_uuid $direction" }
+        else if sort.starts_with("properties.") { "JSONExtractString(payload,'properties',${sql_text(sort[11..])}) $direction" }
+        else { "JSONExtractString(payload,${sql_text(sort)}) $direction" }
+    // HogQLHasMorePaginator fetches one extra row. Apply both cursor bounds
+    // and offset in ClickHouse so even the last page transfers only one page.
+    let stamp = "toUnixTimestamp64Nano(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),9,'UTC'))"
+    let statement = "WITH $stamp AS stamp, JSONExtractString(payload,'uuid') AS event_uuid SELECT payload FROM events WHERE $predicate ORDER BY $ordering LIMIT $fetch OFFSET $offset FORMAT TabSeparatedRaw"
+    .Some(EventsPlan { statement, columns, limit, offset, timestamp })
+}
+
+priv fn event_page(plan: EventsPlan, events: str, team_id: u64) -> str {
+    let columns = plan.columns
+    let limit = plan.limit
+    let offset = plan.offset
+    let more = false
+    let results: Vec<Vec<std.json.Value>> = []
+    let cursor: Option<str> = .None
+    for line in events.lines() {
+        if line.is_empty() { continue }
+        if results.len() == limit { more = true; break }
+        let row = std.json.Value.parse(line) ?? return ""
+        let values: Vec<std.json.Value> = []
+        for col in columns { values.push(event_column(row, col, team_id)) }
+        results.push(values)
+        if results.len() == limit && plan.timestamp && (columns.contains("timestamp") || columns.contains("*")) {
+            let value = trend_text(row, "timestamp")
+            let uuid = trend_text(row, "uuid")
+            if !uuid.is_empty() && (columns.contains("uuid") || columns.contains("*")) { value.push("|$uuid") }
+            cursor = .Some(value)
+        }
+    }
+    if !more { cursor = .None }
+    "{\"results\":${std.json.encode(results)},\"columns\":${std.json.encode(columns)},\"hasMore\":$more,\"limit\":$limit,\"offset\":$offset,\"nextCursor\":${std.json.encode(cursor)}}"
+}
+
+// posthog/hogql_queries/test/test_events_query_runner.py::test_absolute_date_range
+test "PostHog EventsQuery absolute date range" {
+    let query = std.json.Value.parse(r#"{"kind":"EventsQuery","after":"2020-01-12","before":"2020-01-12T23:59:59","event":"$pageview","orderBy":["timestamp ASC"],"select":["*"]}"#)?
+    let plan = events_plan(query, 0, "team") ?? fail std.Malformed { at: 0 }
+    assert plan.statement.contains("stamp < 1578873599000000000")
+    assert plan.statement.contains("stamp > 1578787200000000000")
+    assert plan.statement.contains("ORDER BY stamp ASC, event_uuid ASC LIMIT 101 OFFSET 0")
+}
+
+test "PostHog cursor paginates equal timestamps without skipping events" {
+    let rows = ""
+    for i in 1..=3 {
+        rows.push("{\"uuid\":\"00000000-0000-0000-0000-00000000000$i\",\"timestamp\":\"2020-01-11T12:00:00Z\"}\n")
+    }
+    let request = std.json.Value.parse(r#"{"kind":"EventsQuery","select":["uuid","timestamp"],"after":"all","orderBy":["timestamp ASC"],"limit":2}"#)?
+    let plan = events_plan(request, 0, "team") ?? fail std.Malformed { at: 0 }
+    let response = std.json.Value.parse(event_page(plan, rows, 1))?
+    let cursor = trend_text(response, "nextCursor")
+    assert cursor == "2020-01-11T12:00:00Z|00000000-0000-0000-0000-000000000002"
+    let .Some(boundary) = event_boundary(cursor, 0, false) else { fail std.Malformed { at: 0 } }
+    assert boundary_sql(boundary, false).contains("event_uuid >")
+}

@@ -1,0 +1,118 @@
+namespace dashhog
+
+// Blood port of PostHog rust/common/types/src/event.rs RawEvent and
+// rust/capture/src/v0_request.rs RawRequest at ../verify/posthog.rev.
+// Normalized NDJSON feeds both direct storage and the private Kafka topic.
+@derive(std.Json)
+priv struct Captured {
+    priv event: str
+    priv distinct_id: str
+    priv timestamp: str
+    priv properties: std.json.Value
+    priv uuid: str
+}
+
+priv fn field(obj: std.json.Value, key: str) -> str {
+    let v = obj.get(key) ?? .Null
+    v.as_str() ?? ""
+}
+
+priv fn extract_distinct_id(raw: std.json.Value, properties: std.json.Value) -> str {
+    let value = raw.get("distinct_id") ?? raw.get("$$distinct_id") ?? .Null
+    if value.is_null() { value = properties.get("distinct_id") ?? .Null }
+    if value.is_null() { return "" }
+    let id = (value.as_str() ?? value.encode()).replace("\u{0}", "�")
+    if id.trim().is_empty() { return "" }
+    if id.len() <= 200 { return id }
+    let result = ""
+    let count: u64 = 0
+    for c in id.chars() {
+        if count == 200 { break }
+        std.text.push_char(mut result, c)
+        count += 1
+    }
+    result
+}
+
+// rust/common/types/src/timestamp.rs handle_timestamp and parse_event_timestamp.
+// Only RFC3339 timestamps are parsed. Invalid dates fall back to receipt time.
+priv fn event_time(raw: std.json.Value, sent: str, now: std.time.Timestamp) -> str {
+    let t = now
+    if (try std.time.parse_rfc3339(field(raw, "timestamp"))) is .Ok(client) {
+        t = client
+        if (try std.time.parse_rfc3339(sent)) is .Ok(sent_at) {
+            let skew = std.i64.saturating_sub(sent_at.ns, now.ns)
+            t.ns = std.i64.checked_sub(t.ns, skew) ?? now.ns
+        }
+    }
+    let offset = raw.get("offset") ?? .Null
+    if offset.as_i64() is .Some(ms) {
+        if ms >= -9223372036854 && ms <= 9223372036854 {
+            t.ns = std.i64.checked_sub(now.ns, ms * 1_000_000) ?? t.ns
+        }
+    }
+    if std.i64.saturating_sub(t.ns, now.ns) / 1_000_000 > 82_800_000 { t = now }
+    std.time.format_rfc3339(t)
+}
+
+priv fn event_token(raw: std.json.Value) -> Option<str> {
+    let token = raw.get("token") ?? raw.get("api_key") ?? raw.get("$$token") ?? .Null
+    if !token.is_null() { return .Some(token.as_str() ?? "") }
+    let nested = (raw.get("properties") ?? .Null).get("token") ?? .Null
+    nested.as_str()
+}
+
+// rust/capture/src/utils.rs extract_and_verify_token. Batch envelopes
+// take precedence; bare arrays may omit a token but cannot mix projects.
+priv fn token_of(raw: std.json.Value) -> str {
+    if !raw.is_array() { return event_token(raw) ?? "" }
+    let token = ""
+    for i in 0..raw.len() {
+        let value = event_token(raw.at(i) ?? .Null) ?? continue
+        if value.is_empty() || (!token.is_empty() && token != value) { return "" }
+        token = value
+    }
+    token
+}
+
+priv fn capture(body: str, token: str, engage: bool, mut events: str) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let request = std.json.Value.parse(body) ?? return 400
+    let batched = request.get_view("batch") is .Some(_)
+    let payload = request.get("batch") ?? request
+    if batched && !payload.is_array() { return 400 }
+    let count = if payload.is_array() { payload.len() } else { 1 }
+    if count == 0 { return 400 }
+    if token.is_empty() || token_of(request) != token { return 401 }
+    let now = std.sys.Clock.wall()
+    let sent = field(request, "sent_at")
+    let staged = ""
+    for i in 0..count {
+        let raw = if payload.is_array() { payload.at(i) ?? .Null } else { payload }
+        let event = field(raw, "event")
+        if event == "$$performance_event" { continue }
+        if event.is_empty() && engage { event = "$$identify" }
+        if event.is_empty() { return 400 }
+        let properties = raw.get("properties") ?? std.json.Value.parse("{}") ?? .Null
+        if !properties.is_object() || !valid_person_fields(raw) { return 400 }
+        properties = capture_properties(raw, properties, event)
+        let distinct_id = extract_distinct_id(raw, properties)
+        if distinct_id.is_empty() { return 400 }
+        let id = field(raw, "uuid")
+        let uuid = if id.is_empty() {
+            (std.Uuid.v7() ?? return 500).text()
+        } else {
+            (std.Uuid.parse(id) ?? return 400).text()
+        }
+        let timestamp = event_time(raw, sent, now)
+        staged.push(std.json.encode(Captured { event, distinct_id, timestamp, properties, uuid }))
+        staged.push("\n")
+    }
+    events.push(staged)
+    200
+}
+
+test "capture scopes bare arrays by all supplied tokens and honors batch envelopes" {
+    assert token_of(std.json.Value.parse(r#"[{},{"properties":{"token":"one"}},{"$token":"one"}]"#)?) == "one"
+    assert token_of(std.json.Value.parse(r#"[{"token":"one"},{"api_key":"two"}]"#)?).is_empty()
+    assert token_of(std.json.Value.parse(r#"{"api_key":"one","batch":[{"token":"two"}]}"#)?) == "one"
+}

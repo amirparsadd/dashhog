@@ -1,0 +1,110 @@
+namespace dashhog
+
+// posthog/hogql_queries/query_runner.py:get_query_runner at verify/posthog.rev.
+// Resolve visualization nodes before selecting the concrete runner.
+priv fn insight_source(body: str) -> std.json.Value {
+    let request = std.json.Value.parse(body) ?? return .Null
+    let query = request.get("query") ?? request.clone()
+    for _ in 0..32 {
+        let kind = trend_text(query, "kind")
+        if kind != "InsightVizNode" && kind != "DataTableNode" && kind != "DataVisualizationNode" && kind != "BIVisualizationNode" { return query }
+        query = trend_field(query, "source")
+    }
+    .Null
+}
+
+priv fn run_insight(server: Server, body: str) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let query = insight_source(body)
+    let kind = trend_text(query, "kind")
+    let now = std.sys.Clock.wall()
+    let today = std.time.days_from_civil(std.time.utc(now).date)
+    if kind == "HogQLQuery" {
+        let .Some(plan) = hog_plan(query,sql_team(server)?,server.team_id,today) else { return "" }
+        return hog_response(plan,sql(server.db,plan.sql)?)
+    }
+    if kind == "LifecycleQuery" || kind == "PathsQuery" || kind == "FunnelsQuery" {
+        let .Some(range) = insight_days(query, today) else { return "" }
+        if kind == "FunnelsQuery" {
+            let statement = funnel_statement(query, sql_team(server)?, range)
+            if statement.is_empty() { return "" }
+            return funnel_response(query, sql(server.db, statement)?, range)?
+        }
+        if kind == "PathsQuery" {
+            let statement = path_statement(query, sql_team(server)?, range)
+            if statement.is_empty() { return "" }
+            return path_response(sql(server.db, statement)?, range)?
+        }
+        return lifecycle(server, query, range)?
+    }
+    if kind == "RetentionQuery" {
+        let .Some(plan) = retention_plan(query, sql_team(server)?, today) else { return "" }
+        let rows = sql(server.db, plan.statement)?
+        return retention_response(plan, decode_counts(rows, (plan.last + 1 - plan.first).to_u64(), plan.lookahead)?)
+    }
+    if kind == "EventsQuery" {
+        let .Some(plan) = events_plan(query, now.ns, sql_team(server)?) else { return "" }
+        return event_page(plan, sql(server.db, plan.statement)?,server.team_id)
+    }
+    let .Some(plan) = daily_plan(query, today) else { return "" }
+    let counts = grouped_counts(server, plan)?
+    daily_response(plan, counts)
+}
+
+@derive(std.Json)
+priv struct StickySeries {
+    priv count: u64
+    priv data: Vec<u64>
+    priv days: Vec<u64>
+    priv order: u64
+    priv custom_name: Option<str>
+    priv label: str
+    priv labels: Vec<str>
+}
+
+// products/product_analytics/backend/hogql_queries/stickiness/stickiness_query_runner.py
+// StickinessQueryRunner._events_query, to_queries, _calculate. Daily UTC EventsNode branch.
+priv fn stickiness_response(plan: DailyPlan, counts: Vec<u64>) -> str {
+    let n = day_slots(plan)
+    let first = plan.first
+    let last = plan.last
+    let cumulative = plan.cumulative
+    let results: Vec<StickySeries> = []
+    for order in 0..plan.series.len() {
+        let series = plan.series[order]
+        let event = trend_text(series, "event")
+        let data = Vec.filled<u64>(n, 0)
+        let count: u64 = 0
+        for i in 0..n {
+            data[i] = counts[order * n + i]
+            count += data[i]
+        }
+        let days: Vec<u64> = []
+        let labels: Vec<str> = []
+        for day in 1..=n {
+            days.push(day)
+            let suffix = if day == 1 { "day" } else { "days" }
+            let extra = if cumulative { " or more" } else { "" }
+            labels.push("$day $suffix$extra")
+        }
+        if cumulative {
+            for i in 1..n { data[n - i - 1] += data[n - i] }
+        }
+        let label = if event.is_empty() { "All events" } else { event.clone() }
+        let custom_name = trend_field(series, "custom_name").as_str()
+        results.push(StickySeries { count, data, days, order, custom_name, label, labels })
+    }
+    let from = std.time.format_date(std.time.civil_from_days(first))
+    let to = std.time.format_date(std.time.civil_from_days(last))
+    "{\"results\":${std.json.encode(results)},\"resolved_date_range\":{\"date_from\":\"${from}T00:00:00Z\",\"date_to\":\"${to}T23:59:59.999999Z\"}}"
+}
+
+// stickiness/test/test_stickiness_query_runner.py::test_cumulative_stickiness
+test "PostHog cumulative stickiness counts actors once" {
+    let request = r#"{"query":{"kind":"InsightVizNode","source":{"kind":"StickinessQuery","series":[{"kind":"EventsNode","event":"$pageview"}],"dateRange":{"date_from":"2020-01-11","date_to":"2020-01-13"},"stickinessFilter":{"computedAs":"cumulative"}}}}"#
+    let plan = daily_plan(insight_source(request), 0) ?? fail std.Malformed { at: 0 }
+    let response = std.json.Value.parse(daily_response(plan, [1,1,1]))?
+    let series = trend_field(response, "results").at(0)?
+    assert trend_field(series, "data").encode() == "[3,2,1]"
+    assert trend_field(series, "count").encode() == "3"
+    assert trend_field(series, "labels").encode() == r#"["1 day or more","2 days or more","3 days or more"]"#
+}

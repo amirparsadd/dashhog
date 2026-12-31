@@ -1,0 +1,106 @@
+namespace dashhog
+
+// posthog/utils.py get_default_event_info. The local store has no separate
+// event-definition table, so compute the same existence checks from capture.
+priv struct EventInfo {
+    priv pageview: bool
+    priv screen: bool
+    priv default_name: Option<str>
+}
+
+priv fn default_event_info(events: str) -> EventInfo {
+    let pageview = false
+    let screen = false
+    for line in events.lines() {
+        let row = std.json.Value.parse(line) ?? continue
+        let name = field(row, "event")
+        if name == "$$pageview" { pageview = true }
+        if name == "$$screen" { screen = true }
+        if pageview && screen { break }
+    }
+    let default_name: Option<str> = if pageview || events.is_empty() {
+        .Some("$$pageview")
+    } else if screen { .Some("$$screen") } else { .None }
+    EventInfo { pageview, screen, default_name }
+}
+
+// posthog/utils.py render_template + add_user_app_context. Read the user,
+// membership, organization, project and environment in one database snapshot.
+// Only facts about events come from the ClickHouse existence query.
+priv fn pg_context(server: Server, ingested: bool, pageview: bool) -> std.json.Value needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    let query = """
+        WITH base AS (
+            SELECT jsonb_build_object(
+                'id',u.id,'uuid',u.uuid,'email',u.email,'is_email_verified',u.is_email_verified,
+                'distinct_id',u.distinct_id,'type','human','first_name',u.first_name,'last_name',u.last_name,
+                'date_joined',u.date_joined,'notification_settings',u.notification_settings,
+                'ui_configuration',u.ui_configuration) AS actor,
+              to_jsonb(p) AS project,
+              to_jsonb(o) || jsonb_build_object('membership_level',m.level,'available_product_features','[]'::jsonb) AS org,
+              (to_jsonb(t)-'organization_id') || jsonb_build_object(
+                'organization',o.id,'effective_membership_level',m.level,'user_access_level','admin',
+                'group_types','[]'::jsonb,'has_pageview',$$3::boolean,
+                'ingested_event',t.ingested_event OR $$2::boolean,
+                'completed_snippet_onboarding',t.completed_snippet_onboarding OR $$2::boolean,
+                'has_completed_onboarding_for',jsonb_build_object('product_analytics',$$2::boolean) || t.has_completed_onboarding_for
+              ) AS team
+            ${pg_access()} AND dashhog.key_access($$5,t.id,o.id) AND t.uuid=$$1 AND t.api_token=$$4
+        ), directory AS (
+            SELECT o.id, to_jsonb(o) || jsonb_build_object(
+                'membership_level',m.level,'available_product_features','[]'::jsonb,
+                'teams',jsonb_agg(jsonb_build_object(
+                    'id',t.id,'uuid',t.uuid,'name',t.name,'organization',o.id,
+                    'project_id',t.project_id,'timezone',t.timezone) ORDER BY t.id),
+                'projects',jsonb_agg(to_jsonb(p) ORDER BY p.id)
+            ) AS summary
+            ${pg_access()} AND dashhog.key_access($$5,t.id,o.id) GROUP BY o.id,m.level
+        )
+        SELECT jsonb_build_object('project',project,'team',team,'organization',d.summary,
+            'user',actor || jsonb_build_object('team',team,'organization',d.summary,
+                'organizations',(SELECT jsonb_agg(summary ORDER BY id) FROM directory)))
+        FROM base JOIN directory d ON d.id::text=base.org->>'id'
+    """
+    let data = pg_query(server.pg, query, [server.instance.team.clone(),"$ingested","$pageview",server.token.clone(),server.key_hash.clone()])?
+    std.json.Value.parse(data) ?? fail std.Malformed { at: 0 }
+}
+
+priv fn app_context(server: Server, events: str, path: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    let info = default_event_info(events)
+    let pageview = info.pageview
+    let screen = info.screen
+    let default_name = std.json.encode(info.default_name)
+    let context = pg_context(server, !events.is_empty(), pageview)?
+    let team = (context.get("team") ?? fail std.Malformed { at: 0 }).encode()
+    let project = (context.get("project") ?? fail std.Malformed { at: 0 }).encode()
+    let user = (context.get("user") ?? fail std.Malformed { at: 0 }).encode()
+    if path == "/api/environments/1/" || path == "/api/projects/1/" { return team }
+    if path == "/api/users/@me/" { return user }
+    let redis = !server.redis.host.is_empty()
+    let kafka = !server.kafka.host.is_empty()
+    let port = server.port
+    let preflight = """
+        {"initiated":true,"realm":"hosted","cloud":false,"demo":false,"region":null,"is_debug":false,
+         "site_url":"http://127.0.0.1:$port","is_test":false,"opt_out_capture":true,"batch_exports_enabled":false,
+         "can_create_org":true,"email_service_available":false,"slack_service":{"available":false},
+         "data_warehouse_integrations":{"hubspot":{},"salesforce":{}},"available_social_auth_providers":{},
+         "available_timezones":{"UTC":0},"instance_preferences":{},"django":false,"plugins":false,
+         "db":true,"redis":$redis,"clickhouse":true,"kafka":$kafka,"celery":false}
+    """
+    if path == "/_preflight" || path == "/api/preflight/" { return preflight }
+    let grants = r#"{"insight":"editor"}"#
+    """
+        {"anonymous":false,"run_mode":"HOBBY","current_user":$user,
+        "current_team":$team,"current_project":$project,"preflight":$preflight,"persisted_feature_flags":[],
+        "resource_access_control":$grants,"effective_resource_access_control":$grants,
+        "default_event_name":$default_name,"has_pageview":$pageview,"has_screen":$screen,
+        "has_person_email":false,"homepage":null,"posthog_ai_access":false,"switched_team":null,"project_access_denied":null}
+    """
+}
+
+test "default event precedence follows get_default_event_info" {
+    let screen = "{\"event\":\"$$screen\"}\n"
+    assert default_event_info("").default_name == .Some("$$pageview")
+    assert default_event_info("{\"event\":\"signup\"}").default_name is .None
+    assert default_event_info(screen).default_name == .Some("$$screen")
+    assert default_event_info("$screen{\"event\":\"$$pageview\"}").default_name == .Some("$$pageview")
+}

@@ -1,0 +1,66 @@
+namespace dashhog
+
+// posthog/utils.py at 91bf421c, verified by tooling/blood-anything.
+// Use Server.team_id's unsigned type for PostgreSQL's positive IDs.
+priv fn utils_default_event_info_cache_key(team_id: u64) -> str {
+    "default_event_info:${team_id}"
+}
+
+priv fn default_event_key(team: str, team_id: u64) -> str {
+    let prefix = redis_prefix(team)
+    if prefix.is_empty() || team_id == 0 { return "" }
+    "$prefix:${utils_default_event_info_cache_key(team_id)}"
+}
+
+priv fn default_event_hit(redis: Redis, key: str) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 150_000_000
+    let fd = redis_connect(redis, deadline) ?? return false
+    defer std.sys.Net.close_quiet(move fd)
+    let marker = redis_exchange(fd, ["GET", key.clone()], deadline) ?? return false
+    marker == "$key\nboth"
+}
+
+priv fn default_event_rows() -> str {
+    "{\"event\":\"$$pageview\"}\n{\"event\":\"$$screen\"}\n"
+}
+
+priv fn default_event_complete(rows: str) -> bool {
+    let info = default_event_info(rows)
+    info.pageview && info.screen
+}
+
+// Only both positives are monotonic in the append-only events table.
+// Partial answers must see the next capture, including Kafka ingestion.
+priv fn cached_context_events(server: Server) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    if server.redis.host.is_empty() { return context_events(server)? }
+    let key = default_event_key(server.instance.team, server.team_id)
+    if key.is_empty() { return context_events(server)? }
+    if default_event_hit(server.redis, key) {
+        return default_event_rows()
+    }
+    let rows = context_events(server)?
+    if default_event_complete(rows) {
+        redis_set_ex(server.redis, key, "$key\nboth", 86400)
+    }
+    rows
+}
+
+test "default event cache isolates team UUIDs and numeric IDs" {
+    let team = "550e8400-e29b-41d4-a716-446655440000"
+    let key = default_event_key(team, 4294967297)
+    assert key == "dashhog:v1:$team:default_event_info:4294967297"
+    assert key != default_event_key(team, 1)
+    assert key != default_event_key("550e8400-e29b-41d4-a716-446655440001", 4294967297)
+    assert default_event_key("", 1).is_empty()
+    assert default_event_key(team, 0).is_empty()
+}
+
+test "default event cache requires both surfaces and preserves bootstrap precedence" {
+    assert !default_event_complete("")
+    assert !default_event_complete("{\"event\":\"signup\"}")
+    assert !default_event_complete("{\"event\":\"$$screen\"}")
+    assert !default_event_complete("{\"event\":\"$$pageview\"}")
+    let rows = default_event_rows()
+    assert default_event_complete(rows)
+    assert default_event_info(rows).default_name == .Some("$$pageview")
+}

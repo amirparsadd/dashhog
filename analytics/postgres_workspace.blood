@@ -1,0 +1,75 @@
+namespace dashhog
+
+@derive(std.Json)
+priv struct Workspace {
+    priv created: str
+    priv user: str
+    priv team: str
+    priv org: str
+}
+
+// Consume the legacy file once, before creating any rows. ClickHouse still
+// keys historical events by team UUID. PostgreSQL owns all subsequent reads.
+priv fn pg_initial_identity() -> Workspace needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.os.env("DASHHOG_DATA") ?? "build/events.ndjson"
+    let legacy = "$path.workspace.json"
+    if std.sys.Fs.exists(legacy)? {
+        let old = std.json.decode<Workspace>(std.sys.Fs.read_text(legacy)?)?
+        let _ = std.time.parse_rfc3339(old.created)?
+        for id in [old.team.clone(), old.user.clone(), old.org.clone()] {
+            let _ = std.Uuid.parse(id) ?? fail std.Malformed { at: 0 }
+        }
+        return old
+    }
+    Workspace {
+        created: std.time.format_rfc3339(std.sys.Clock.wall())
+        user: (std.Uuid.v7() ?? fail std.Malformed { at: 0 }).text()
+        team: (std.Uuid.v7() ?? fail std.Malformed { at: 0 }).text()
+        org: (std.Uuid.v7() ?? fail std.Malformed { at: 0 }).text()
+    }
+}
+
+priv fn pg_membership() -> str {
+    """
+    FROM dashhog.posthog_user u
+    JOIN dashhog.posthog_team t ON t.id=1
+    JOIN dashhog.posthog_project p ON p.id=t.project_id
+    JOIN dashhog.posthog_organization o ON o.id=t.organization_id
+    JOIN dashhog.posthog_organizationmembership m ON m.organization_id=o.id AND m.user_id=u.id
+    WHERE u.id=1 AND t.id=1 AND p.id=1 AND u.is_active AND o.is_active AND m.level >= 8 AND NOT p.is_pending_deletion
+    """
+}
+
+priv fn postgres_bootstrap(pg: Postgres, token: str) -> Workspace needs { std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let _ = pg_query(pg, pg_migrations(), [])?
+    let installed = pg_query(pg, "SELECT EXISTS(SELECT 1 FROM dashhog.posthog_team)", [])?
+    if installed == "f" {
+        let seed = pg_initial_identity()?
+        let email = std.os.env("DASHHOG_OWNER_EMAIL") ?? "owner@dashhog.invalid"
+        let name = std.os.env("DASHHOG_OWNER_NAME") ?? "Owner"
+        if !email.contains("@") || name.trim().is_empty() { fail std.Malformed { at: 0 } }
+        let _ = pg_query(pg, """
+            SELECT dashhog.install_owner($$1::jsonb || jsonb_build_object('token',$$2::text,'email',$$3::text,'name',$$4::text))
+            """, [std.json.encode(seed),token.clone(),email,name])?
+    }
+    let sql = """
+        SELECT jsonb_build_object('created',t.created_at,'team',t.uuid,'org',o.id,'user',u.uuid)
+        ${pg_membership()} AND t.api_token=$$1
+    """
+    let identity = pg_query(pg, sql, [token.clone()])?
+    if identity.is_empty() { fail std.Malformed { at: 0 } }
+    std.json.decode<Workspace>(identity)?
+}
+
+priv fn postgres_ready(pg: Postgres) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let query = "SELECT 1 ${pg_membership()} AND EXISTS (SELECT 1 FROM dashhog.schema_migrations WHERE version=3)"
+    (pg_query(pg, query, []) ?? "") == "1"
+}
+
+priv fn postgres_flags(pg: Postgres, team: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    pg_query(pg, """
+        SELECT coalesce(jsonb_agg(f ORDER BY f.id),'[]'::jsonb)
+        FROM dashhog.posthog_featureflag f JOIN dashhog.posthog_team t ON f.team_id=t.id
+        WHERE t.uuid=$$1 AND f.active AND NOT f.archived AND NOT f.deleted
+    """, [team.clone()])?
+}

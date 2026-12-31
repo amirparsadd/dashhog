@@ -1,0 +1,127 @@
+namespace dashhog
+
+priv fn experiment_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" { return .None }
+    if parts.len()==5 && parts[4]=="query" && req.method=="POST" {
+        let query = insight_source(req.body)
+        if trend_text(query,"kind")!="ExperimentQuery" { return .None }
+        let eid = trend_field(query,"experiment_id").as_u64() ?? return pg_response(400,"{}")
+        let doc = pg_query(server.pg,"SELECT d.doc FROM dashhog.experiment_details d JOIN dashhog.posthog_team t ON d.team_id=t.id WHERE t.uuid=$$1 AND d.id=$$2",[server.instance.team.clone(),"$eid"])?
+        if doc.is_empty() { return pg_response(400,"{}") }
+        let exp = std.json.Value.parse(doc) ?? fail std.Malformed { at: 0 }
+        return experiment_results(server,exp,trend_field(query,"metric"))?
+    }
+    if parts[4]!="experiments" { return .None }
+    let id = if parts.len()>5 { parts[5].clone() } else { "" }
+    let action = if parts.len()>6 { parts[6].clone() } else { "" }
+    let missing = PgResponse { status: 404, body: r#"{"detail":"Not found."}"# }
+    let actions: Vec<str> = ["launch","pause","resume","end","archive","unarchive","reset","ship_variant","results"]
+    if parts.len()>7 || (parts.len()>5 && id.is_empty()) || (parts.len()==7 && !actions.contains(action)) { return .Some(missing) }
+    let scope = server.instance.team
+    if req.method=="GET" && (action.is_empty() || action=="results") {
+        if id.is_empty() { return experiment_list(server,req,parts[2])? }
+        let doc = pg_query(server.pg,"SELECT d.doc FROM dashhog.experiment_details d JOIN dashhog.posthog_team t ON d.team_id=t.id WHERE t.uuid=$$1 AND d.id::text=$$2",[scope.clone(),id])?
+        if doc.is_empty() { return .Some(missing) }
+        if action=="results" { return experiment_results(server,std.json.Value.parse(doc) ?? fail std.Malformed { at: 0 },.Null)? }
+        return pg_response(200,doc)
+    }
+    let op = if req.method=="POST" && id.is_empty() { "create" }
+        else if req.method=="POST" && !action.is_empty() && action!="results" { action.clone() }
+        else if !id.is_empty() && action.is_empty() && req.method=="DELETE" { "delete" }
+        else if !id.is_empty() && action.is_empty() && (req.method=="PATCH" || req.method=="PUT") { "edit" }
+        else { return pg_response(405,"{}") }
+    let data = if req.body.is_empty() { "{}" } else { req.body.clone() }
+    let input = std.json.Value.parse(data) ?? return pg_response(400,"{}")
+    if !input.is_object() || data.contains("\\u0000") { return pg_response(400,"{}") }
+    let result = pg_query(server.pg,"SELECT dashhog.write_experiment($$1,$$2,$$3,$$4)",[scope.clone(),id,op.clone(),data])?
+    let parsed = std.json.Value.parse(result) ?? fail std.Malformed { at: 0 }
+    if parsed.get_view("detail") is .Some(_) { return pg_response(trend_field(parsed,"status").as_u64() ?? 400,result) }
+    if op=="delete" { return pg_response(204,"") }
+    pg_response(if op=="create" { 201 } else { 200 },result)
+}
+
+priv fn experiment_results(server: Server, doc: std.json.Value, requested: std.json.Value) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let team = sql_team(server)?
+    let key = sql_text(trend_text(doc,"feature_flag_key"))
+    let start = sql_text(trend_text(doc,"start_date"))
+    let end = sql_text(trend_text(doc,"end_date"))
+    let metrics = trend_field(doc,"metrics")
+    let direct = !requested.is_null()
+    let metric = if direct { requested.clone() } else { metrics.at(0) ?? return pg_response(400,"{}") }
+    let source = trend_field(metric,"source")
+    let event = trend_text(source,"event")
+    let math = trend_text(source,"math")
+    let kind = trend_text(metric,"metric_type")
+    if (!math.is_empty() && math!="total" && math!="dau") || (kind!="mean" && !kind.is_empty()) || !trend_field(metric,"breakdownFilter").is_null() || !trend_field(metric,"lower_bound_percentile").is_null() || !trend_field(metric,"upper_bound_percentile").is_null() { return pg_response(400,"{}") }
+    let window = trend_field(metric,"conversion_window")
+    let bound = ""
+    if !window.is_null() {
+        let n = window.as_u64() ?? return pg_response(400,"{}")
+        let unit = trend_text(metric,"conversion_window_unit")
+        let seconds = if unit=="minute" { 60 } else if unit=="hour" { 3600 } else if unit=="day" { 86400 } else if unit=="week" { 604800 } else { return pg_response(400,"{}") }
+        if n==0 || n>315360000 / seconds { return pg_response(400,"{}") }
+        bound.push(" AND t<=addSeconds(first_seen,${n*seconds})")
+    }
+    let count = "arrayCount(t -> t>=first_seen$bound, conversions)"
+    let threshold = trend_field(metric,"threshold")
+    let value = if math=="dau" { "toUInt64($count>0)" } else if !threshold.is_null() {
+        let minimum = threshold.as_u64() ?? return pg_response(400,"{}")
+        "toUInt64($count>=$minimum)"
+    } else { count.clone() }
+    let keep = if trend_field(metric,"ignore_zeros").as_bool() ?? false { "WHERE $count>0" } else { "" }
+    if event.is_empty() || (!direct && metrics.len()!=1) || !supports_event_filters(trend_field(source,"properties")) || trend_text(doc,"start_date").is_empty() { return pg_response(400,"{}") }
+    let query = """
+      WITH hits AS (SELECT ${sql_actor()} AS actor, JSONExtractString(payload,'event') AS ev,
+        (ev=${sql_text(event)} ${sql_properties(trend_field(source,"properties"))}) AS goal,
+        parseDateTime64BestEffortOrNull(JSONExtractString(payload,'timestamp'),6) AS ts,
+        JSONExtractString(payload,'properties','$$feature_flag_response') AS variant,
+        ev='$$feature_flag_called' AND JSONExtractString(payload,'properties','$$feature_flag')=$key AND variant!='' AS exposed
+        FROM events WHERE team_id='$team' AND actor!='' AND ts>=parseDateTime64BestEffort($start,6)
+          AND ts<=coalesce(parseDateTime64BestEffortOrNull($end,6),now64(6))),
+      actors AS (SELECT actor, anyIf(variant,exposed) AS arm,minIf(ts,exposed) AS first_seen,
+        groupArrayIf(ts,goal) AS conversions FROM hits GROUP BY actor HAVING uniqExactIf(variant,exposed)=1)
+      SELECT arm AS key,count() AS number_of_samples,sum($value) AS sum,sum(($value)*($value)) AS sum_squares
+      FROM actors $keep GROUP BY arm ORDER BY arm SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSON
+    """
+    let raw = sql(server.db,query) ?? fail std.Malformed { at: 0 }
+    let rows = trend_field(std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 },"data")
+    let answer = pg_query(server.pg,"""
+        WITH config AS (SELECT $$1::jsonb AS d), arms AS (
+          SELECT v->>'key' AS k,n,d FROM config,jsonb_array_elements(d#>'{feature_flag,filters,multivariate,variants}') WITH ORDINALITY a(v,n)
+          WHERE NOT (coalesce(d->'excluded_variants','[]') ? (v->>'key'))),
+        totals AS (SELECT n,coalesce(r,jsonb_build_object('key',k,'sum',0,'sum_squares',0,'number_of_samples',0)) AS item,
+          row_number() OVER(ORDER BY (k=coalesce(d#>>'{stats_config,baseline_variant_key}','control')) DESC,n) AS pos
+          FROM arms LEFT JOIN jsonb_array_elements($$2::jsonb) r ON r->>'key'=k)
+        SELECT CASE WHEN $$3::boolean THEN jsonb_build_object('kind','ExperimentQuery','is_precomputed',false,
+          'baseline',(jsonb_agg(item ORDER BY pos))->0,'variant_results',coalesce(jsonb_agg(item ORDER BY pos) FILTER(WHERE pos>1),'[]'))
+          ELSE jsonb_build_object('variants',coalesce(jsonb_agg(item ORDER BY n),'[]')) END FROM totals
+    """,[doc.encode(),rows.encode(),"$direct"])?
+    pg_response(200,answer)
+}
+
+priv fn experiment_list(server: Server, req: Request, family: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let query = req.query
+    let limit = std.text.parse_u64(pg_filter(query,"limit")) ?? 100
+    let offset = std.text.parse_u64(pg_filter(query,"offset")) ?? 0
+    if limit==0 || limit>1000 || offset>2147483647 { return pg_response(400,"{}") }
+    let url = "/api/$family/${server.team_id}/experiments/?"
+    for pair in query.split("&") {
+        if !pair.is_empty() && !pair.starts_with("offset=") && !pair.starts_with("limit=") { url.push("$pair&") }
+    }
+    url.push("limit=$limit&offset=")
+    let status = pg_filter(query,"status")
+    let body = pg_query(server.pg,"""
+        WITH filtered AS (
+          SELECT d.id,d.doc FROM dashhog.experiment_details d JOIN dashhog.posthog_team t ON d.team_id=t.id
+          WHERE t.uuid=$$1 AND (strpos(lower(d.doc->>'name'),lower($$2))>0 OR strpos(lower(d.doc->>'feature_flag_key'),lower($$2))>0)
+          AND ($$3 IN ('','all') OR d.doc->>'status'=$$3)),
+        page AS (SELECT * FROM filtered ORDER BY id DESC LIMIT $$4::bigint OFFSET $$5::bigint)
+        SELECT jsonb_build_object('count',count(*),
+          'next',CASE WHEN count(*)>$$4+$$5 THEN $$6::text||($$4+$$5) END,
+          'previous',CASE WHEN $$5>0 THEN $$6||greatest(0,$$5-$$4) END,
+          'results',coalesce((SELECT jsonb_agg(doc ORDER BY id DESC) FROM page),'[]')) FROM filtered
+    """,[server.instance.team.clone(),pg_filter(query,"search"),if status=="complete" { "stopped" } else { status.clone() },"$limit","$offset",url])?
+    pg_response(200,body)
+}

@@ -1,0 +1,146 @@
+namespace dashhog
+
+// products/experiments/backend/{experiment_service,presentation/serializers}.py
+priv fn experiment_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+    BEGIN;
+    SET LOCAL search_path=dashhog;
+    DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,6); END $$lock$$;
+    CREATE TABLE IF NOT EXISTS posthog_experiment(
+      id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+      team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+      flag_id bigint NOT NULL REFERENCES posthog_featureflag,
+      doc jsonb NOT NULL, created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now(),
+      version integer DEFAULT 1, deleted boolean DEFAULT false, archived boolean DEFAULT false,
+      auto_archive boolean DEFAULT false, start_date timestamptz, end_date timestamptz);
+    CREATE INDEX IF NOT EXISTS experiment_team ON posthog_experiment(team_id,id);
+    CREATE OR REPLACE VIEW experiment_details AS
+      SELECT e.id,e.team_id,e.doc || jsonb_build_object('id',e.id,'team_id',e.team_id,
+        'created_at',e.created_at,'updated_at',e.updated_at,'version',e.version,
+        'start_date',e.start_date,'end_date',e.end_date,'archived',e.archived,'deleted',e.deleted,
+        'feature_flag',to_jsonb(f),'feature_flag_key',f.key,
+        'status',CASE WHEN e.archived THEN 'archived' WHEN e.start_date IS NULL THEN 'draft'
+          WHEN e.end_date<=now() THEN 'stopped' WHEN NOT f.active THEN 'paused' ELSE 'running' END,
+        'parameters',coalesce(e.doc->'parameters','{}') || jsonb_build_object('feature_flag_variants',
+          (SELECT jsonb_agg(v || jsonb_build_object('split_percent',v->'rollout_percentage'))
+           FROM jsonb_array_elements(f.filters#>'{multivariate,variants}') v))) AS doc
+      FROM posthog_experiment e JOIN posthog_featureflag f ON f.id=e.flag_id AND f.team_id=e.team_id
+      WHERE NOT e.deleted;
+    CREATE OR REPLACE FUNCTION write_experiment(scope uuid, lookup text, op text, p jsonb)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog AS $$exp$$
+    DECLARE
+      e posthog_experiment; f posthog_featureflag; config jsonb; variants jsonb; filters_in jsonb;
+      bad jsonb := '{"detail":"Invalid experiment or lifecycle transition.","status":400}';
+      missing jsonb := '{"detail":"Not found.","status":404}';
+      fresh boolean := op='create'; change_flag boolean := false;
+    BEGIN
+      SELECT id INTO STRICT e.team_id FROM posthog_team WHERE uuid=scope;
+      IF fresh THEN
+        e.doc := '{"metrics":[],"metrics_secondary":[],"parameters":{},"tags":[],"excluded_variants":[]}';
+        IF coalesce(trim(p->>'name'),'')='' OR length(p->>'feature_flag_key')>400 OR coalesce(p->>'feature_flag_key','') !~ '^[a-zA-Z0-9._-]+$$' THEN RETURN bad; END IF;
+        SELECT * INTO f FROM posthog_featureflag WHERE team_id=e.team_id AND key=p->>'feature_flag_key' FOR UPDATE;
+      ELSE
+        SELECT x.* INTO e FROM posthog_experiment x WHERE x.team_id=e.team_id AND x.id::text=lookup AND NOT x.deleted FOR UPDATE;
+        IF NOT FOUND THEN RETURN missing; END IF;
+        SELECT * INTO STRICT f FROM posthog_featureflag WHERE id=e.flag_id AND team_id=e.team_id FOR UPDATE;
+      END IF;
+      IF fresh OR op='edit' THEN
+        IF p ? 'name' AND coalesce(trim(p->>'name'),'')='' OR
+           jsonb_typeof(p->'parameters')<>'object' OR jsonb_typeof(p->'metrics')<>'array' OR
+           jsonb_typeof(p->'metrics_secondary')<>'array' THEN RETURN bad; END IF;
+        SELECT e.doc || coalesce(jsonb_object_agg(k,v),'{}') INTO e.doc FROM jsonb_each(p) a(k,v)
+          WHERE k IN ('name','description','parameters','metrics','metrics_secondary','tags','excluded_variants',
+            'exposure_criteria','stats_config','conclusion','conclusion_comment','type','baseline_variant_key');
+        IF p ? 'start_date' THEN e.start_date := (p->>'start_date')::timestamptz; END IF;
+        IF p ? 'end_date' THEN e.end_date := (p->>'end_date')::timestamptz; END IF;
+        IF e.end_date IS NOT NULL AND (e.start_date IS NULL OR e.end_date<e.start_date) THEN RETURN bad; END IF;
+        IF p#>>'{feature_flag,id}' IS NULL THEN config := p->'feature_flag'; END IF;
+        filters_in := config->'filters';
+        variants := coalesce(filters_in#>'{multivariate,variants}',p#>'{parameters,feature_flag_variants}');
+        IF jsonb_typeof(filters_in)<>'object' OR jsonb_typeof(filters_in->'payloads')<>'object' THEN RETURN bad; END IF;
+        IF filters_in ? 'groups' AND (jsonb_array_length(filters_in->'groups')<>1 OR
+          coalesce(filters_in#>>'{groups,0,rollout_percentage}','') !~ '^[0-9]{1,3}$$' OR
+          (filters_in#>>'{groups,0,rollout_percentage}')::integer>100 OR
+          coalesce(filters_in#>'{groups,0,properties}','[]')<>'[]'::jsonb) THEN RETURN bad; END IF;
+        IF f.id IS NOT NULL AND f.filters#>'{multivariate,variants}' IS NULL THEN RETURN bad; END IF;
+        IF f.deleted OR f.archived THEN RETURN bad; END IF;
+        IF variants IS NOT NULL OR filters_in IS NOT NULL OR config ? 'ensure_experience_continuity' THEN
+          IF fresh AND f.id IS NOT NULL OR NOT fresh AND e.start_date IS NOT NULL AND
+             coalesce(p->>'update_feature_flag_params','false')<>'true' THEN RETURN bad; END IF;
+          change_flag := true;
+        END IF;
+        variants := coalesce(variants,f.filters#>'{multivariate,variants}',
+          '[{"key":"control","name":"Control Group","rollout_percentage":50},{"key":"test","name":"Test Variant","rollout_percentage":50}]');
+        IF jsonb_array_length(variants) NOT BETWEEN 2 AND 20 THEN RETURN bad; END IF;
+        IF EXISTS(SELECT FROM jsonb_array_elements(variants) v WHERE jsonb_typeof(v->'key')<>'string' OR
+          jsonb_typeof(coalesce(v->'split_percent',v->'rollout_percentage'))<>'number') THEN RETURN bad; END IF;
+        WITH items AS (SELECT v,n,min(n) FILTER(WHERE lower(v->>'key')='control') OVER() first_control,
+          bool_or(v->>'key'='control') OVER() exact FROM jsonb_array_elements(variants) WITH ORDINALITY a(v,n))
+        SELECT jsonb_agg((v-'split_percent') || jsonb_build_object('key',CASE WHEN NOT exact AND n=first_control THEN 'control' ELSE v->>'key' END,
+          'rollout_percentage',coalesce(v->'split_percent',v->'rollout_percentage')) ORDER BY n) INTO variants FROM items;
+        IF (SELECT count(DISTINCT v->>'key')<>count(*) OR sum((v->>'rollout_percentage')::numeric)<>100
+            OR bool_or(coalesce(v->>'key','')='' OR coalesce(v->>'rollout_percentage','') !~ '^[0-9]{1,3}$$')
+            FROM jsonb_array_elements(variants) v) THEN RETURN bad; END IF;
+        IF f.id IS NULL OR change_flag THEN
+          f.filters := coalesce(f.filters,'{"groups":[{"properties":[],"rollout_percentage":100}]}') ||
+            coalesce(filters_in,'{}') || jsonb_build_object('multivariate',jsonb_build_object('variants',variants));
+          f.ensure_experience_continuity := coalesce((config->>'ensure_experience_continuity')::boolean,f.ensure_experience_continuity,false);
+          IF f.id IS NULL THEN
+            INSERT INTO posthog_featureflag(team_id,key,name,filters,active,ensure_experience_continuity)
+              VALUES(e.team_id,p->>'feature_flag_key','Feature Flag for Experiment '||(p->>'name'),f.filters,e.start_date IS NOT NULL,f.ensure_experience_continuity)
+              RETURNING * INTO f;
+            change_flag := false;
+          END IF;
+        END IF;
+      ELSIF op='launch' AND e.start_date IS NULL AND NOT f.archived AND NOT f.deleted THEN
+        e.start_date:=now(); f.active:=true; change_flag:=true;
+      ELSIF op IN ('pause','resume') AND e.start_date IS NOT NULL AND e.end_date IS NULL AND
+          f.active=(op='pause') AND NOT f.archived AND NOT f.deleted THEN
+        f.active:=op='resume'; change_flag:=true;
+      ELSIF op='ship_variant' AND e.start_date IS NOT NULL AND NOT f.archived AND NOT f.deleted THEN
+        SELECT jsonb_agg(v || jsonb_build_object('rollout_percentage',
+          CASE WHEN v->>'key'=p->>'variant_key' THEN 100 ELSE 0 END)) INTO variants
+          FROM jsonb_array_elements(f.filters#>'{multivariate,variants}') v;
+        IF NOT EXISTS(SELECT FROM jsonb_array_elements(variants) v WHERE v->>'key'=p->>'variant_key') THEN RETURN bad; END IF;
+        f.filters:=jsonb_set(f.filters,'{multivariate,variants}',variants);
+        IF p->>'release_to_everyone'='true' THEN
+          f.filters:=jsonb_set(f.filters,'{groups}',jsonb_build_array(jsonb_build_object('properties','[]'::jsonb,
+            'rollout_percentage',100,'variant',p->>'variant_key')) || coalesce(f.filters->'groups','[]'));
+        END IF;
+        change_flag:=true;
+        IF e.end_date IS NULL THEN
+          e.end_date:=now();
+          e.doc:=e.doc || jsonb_build_object('conclusion',p->'conclusion','conclusion_comment',p->'conclusion_comment');
+        END IF;
+      ELSIF op='end' AND e.start_date IS NOT NULL AND e.end_date IS NULL THEN
+        e.end_date:=now(); e.doc:=e.doc || jsonb_build_object('conclusion',p->'conclusion','conclusion_comment',p->'conclusion_comment');
+      ELSIF op='archive' AND NOT e.archived AND e.end_date<=now() THEN
+        e.archived:=true;
+        IF NOT f.archived AND NOT f.deleted AND (NOT f.active OR p->>'disable_feature_flag'='true')
+           AND NOT EXISTS(SELECT FROM posthog_experiment WHERE flag_id=f.id AND id<>e.id AND NOT deleted AND NOT archived) THEN
+          f.active:=false; f.archived:=true; e.auto_archive:=true; change_flag:=true;
+        END IF;
+      ELSIF op='unarchive' AND e.archived THEN
+        e.archived:=false;
+        IF e.auto_archive THEN f.archived:=false; change_flag:=true; e.auto_archive:=false; END IF;
+      ELSIF op='reset' AND e.start_date IS NOT NULL THEN
+        e.start_date:=NULL; e.end_date:=NULL; e.archived:=false; e.doc:=e.doc-'conclusion'-'conclusion_comment';
+      ELSIF op='delete' THEN e.deleted:=true;
+      ELSE RETURN bad; END IF;
+      IF change_flag THEN
+        UPDATE posthog_featureflag SET active=f.active,archived=f.archived,filters=f.filters,
+          ensure_experience_continuity=f.ensure_experience_continuity,version=version+1,updated_at=now() WHERE id=f.id AND team_id=e.team_id;
+      END IF;
+      IF fresh THEN
+        INSERT INTO posthog_experiment(team_id,flag_id,doc,start_date,end_date)
+          VALUES(e.team_id,f.id,e.doc,e.start_date,e.end_date) RETURNING id INTO e.id;
+      ELSE
+        UPDATE posthog_experiment SET doc=e.doc,version=version+1,updated_at=now(),start_date=e.start_date,end_date=e.end_date,
+          archived=e.archived,auto_archive=e.auto_archive,deleted=e.deleted WHERE id=e.id AND team_id=e.team_id;
+      END IF;
+      RETURN coalesce((SELECT doc FROM experiment_details WHERE id=e.id AND team_id=e.team_id),'{}');
+    EXCEPTION WHEN data_exception OR integrity_constraint_violation THEN RETURN bad;
+    END $$exp$$;
+    COMMIT;
+    """, [])?
+}

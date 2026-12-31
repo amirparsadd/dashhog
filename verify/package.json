@@ -1,0 +1,10 @@
+{
+  "name": "dashhog-verification",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "posthog-node": "5.11.0",
+    "posthog-node-v6": "npm:posthog-node@6.13.6",
+    "tsx": "4.23.18"
+  }
+}

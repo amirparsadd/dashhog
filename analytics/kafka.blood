@@ -1,0 +1,137 @@
+namespace dashhog
+
+// Private single-broker, partitioned analytics lane. Kafka 3.9 wire
+// protocol, non-flexible requests, uncompressed RecordBatch v2.
+priv struct Kafka {
+    priv host: str = ""
+    priv port: str = ""
+    priv topic: str = ""
+    priv worker: bool = false
+}
+
+priv fn kafka_parse(broker: str, topic: str, worker: str) -> Kafka fails { std.Malformed } {
+    if broker.is_empty() && worker == "0" && topic.is_empty() { return Kafka {} }
+    let parts = broker.split(":")
+    if parts.len() != 2 || parts[0].is_empty() || broker.contains(",") || broker.contains("\u{0}") { fail std.Malformed { at: 0 } }
+    let port = std.text.parse_u64(parts[1]) ?? fail std.Malformed { at: 0 }
+    if port == 0 || port > 65535 || (worker != "0" && worker != "1") { fail std.Malformed { at: 0 } }
+    let name = if topic.is_empty() { "dashhog-events" } else { topic }
+    if name.len() > 249 || name == "." || name == ".." { fail std.Malformed { at: 0 } }
+    for ch in name.chars() {
+        if !(ch >= 65 && ch <= 90 || ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57 || ch == 46 || ch == 95 || ch == 45) {
+            fail std.Malformed { at: 0 }
+        }
+    }
+    Kafka { host: parts[0].clone(), port: parts[1].clone(), topic: name.clone(), worker: worker == "1" }
+}
+
+priv fn kafka_config() -> Kafka needs { std.sys.Env } fails { std.Malformed } {
+    kafka_parse(std.os.env("DASHHOG_KAFKA_BROKERS") ?? "", std.os.env("DASHHOG_KAFKA_TOPIC") ?? "", std.os.env("DASHHOG_KAFKA_WORKER") ?? "0")?
+}
+
+priv fn kafka_header(api: u16, version: u16) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.new()
+    packet.push_u32_be(0)
+    packet.push_u16_be(api)
+    packet.push_u16_be(version)
+    packet.push_u32_be(1)
+    packet.push_u16_be(7)
+    packet.push_str("dashhog")
+    packet
+}
+
+priv fn kafka_topic(mut packet: std.bytes.Bytes, topic: str, partitions: u32) {
+    packet.push_u32_be(1)
+    packet.push_u16_be(topic.len().to_u16())
+    packet.push_str(topic)
+    packet.push_u32_be(partitions)
+}
+
+priv fn kafka_rpc(k: Kafka, mut packet: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+    let host = k.host
+    let port = k.port
+    let address = std.sys.SocketAddr.parse("$host:$port") ?? {
+        let ips = std.sys.Dns.resolve(host) ?? fail std.Malformed { at: 0 }
+        let ip = ""
+        for candidate in ips {
+            if !candidate.contains(":") { ip = candidate.clone(); break }
+        }
+        std.sys.SocketAddr.parse("$ip:$port")?
+    }
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    packet.put_u32_be(0, (packet.len()-4).to_u32())
+    std.sys.Net.send(fd, packet.view_of())?
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 6_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline || std.sys.Poll.wait(mut poll, mut ready, .Some(deadline-now))? == 0 { fail std.Malformed { at: 0 } }
+        if std.sys.Net.recv_upto(fd, mut buf, 65536)? == 0 { fail std.Malformed { at: 0 } }
+        if buf.len() < 4 { continue }
+        let n = 4 + std.bytes.load_u32_be(buf.view_of(), 0).to_u64()
+        if n < 8 || n > 18_874_368 || buf.len() > n { fail std.Malformed { at: 0 } }
+        if buf.len() == n {
+            if std.bytes.load_u32_be(buf.view_of(), 4) != 1 { fail std.Malformed { at: 0 } }
+            buf.consume(8)
+            return buf
+        }
+    }
+}
+
+priv fn kafka_metadata(k: Kafka) -> u64 needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+    let packet = kafka_header(3, 0)
+    packet.push_u32_be(1)
+    packet.push_u16_be(k.topic.len().to_u16())
+    packet.push_str(k.topic)
+    let reply = kafka_rpc(k, mut packet)?
+    let r = std.bytes.Reader.new(reply.view_of())
+    if r.u32_be() != .Some(1) { return 0 }
+    let node = r.u32_be() ?? return 0
+    let n = r.u16_be() ?? return 0
+    if r.skip(n.to_u64()+4) is .None || r.u32_be() != .Some(1) || r.u16_be() != .Some(0) { return 0 }
+    if r.u16_be() != .Some(k.topic.len().to_u16()) { return 0 }
+    if std.text.from_utf8_slice(r.take(k.topic.len()) ?? return 0)? != k.topic { return 0 }
+    let count = (r.u32_be() ?? return 0).to_u64()
+    if count == 0 || count > 1024 { return 0 }
+    let ids: Vec<u32> = []
+    for _i in 0..count {
+        if r.u16_be() != .Some(0) { return 0 }
+        let id = r.u32_be() ?? return 0
+        if id.to_u64() >= count || ids.contains(id) || r.u32_be() != .Some(node) { return 0 }
+        ids.push(id)
+        // The private broker must be both the replica and the in-sync replica.
+        for _set in 0..2 {
+            if r.u32_be() != .Some(1) || r.u32_be() != .Some(node) { return 0 }
+        }
+    }
+    if r.remaining() != 0 { return 0 }
+    count
+}
+
+priv fn kafka_ready(k: Kafka) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if k.host.is_empty() { return true }
+    (kafka_metadata(k) ?? 0) > 0
+}
+
+priv fn ingest_events(server: Server, events: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed, std.sys.IoError } {
+    if events.is_empty() { return }
+    if server.kafka.host.is_empty() {
+        persist_events(server, server.instance.team, events, 0, 0)?
+        return
+    }
+    let project = KafkaProject { token: server.token.clone(), team: server.instance.team.clone() }
+    kafka_publish(server.kafka, project, events)?
+}
+
+test "Kafka requires a dedicated private topic and worker never defaults to direct ingestion" {
+    assert kafka_parse("", "", "0")?.host.is_empty()
+    assert kafka_parse("kafka:9092", "", "1")?.topic == "dashhog-events"
+    assert (try kafka_parse("", "", "1")) is .Err(_)
+    assert (try kafka_parse("broker:0", "events", "0")) is .Err(_)
+    assert (try kafka_parse("broker:9092", "unsafe'\n", "0")) is .Err(_)
+}

@@ -1,0 +1,229 @@
+namespace dashhog
+
+@derive(Copy)
+priv struct InsightDays {
+    priv first: i64
+    priv last: i64
+    priv start: Option<std.time.Timestamp>
+    priv end: Option<std.time.Timestamp>
+}
+
+// QueryDateRange parses absolute times in the project timezone (UTC here).
+priv fn insight_timestamp(raw: str) -> Option<std.time.Timestamp> {
+    if raw.len() < 16 { return .None }
+    let stamp = raw.replace(" ", "T")
+    if stamp.len() == 16 { stamp.push(":00") }
+    if !stamp.ends_with("Z") && !stamp[11..].contains("+") && !stamp[11..].contains("-") { stamp.push("Z") }
+    let parsed = std.time.parse_rfc3339(stamp) ?? return .None
+    .Some(parsed)
+}
+
+priv fn insight_days(query: std.json.Value, today: i64) -> Option<InsightDays> needs { std.sys.Clock } {
+    if !trend_field(query, "samplingFactor").is_null() || !supports_event_filters(trend_field(query, "properties")) { return .None }
+    if trend_text(query,"kind") != "FunnelsQuery" {
+        if !trend_field(query, "aggregation_group_type_index").is_null() || !trend_field(query, "breakdownFilter").is_null() { return .None }
+    }
+    if trend_field(trend_field(query, "compareFilter"), "compare") == (.Bool { value: true }) { return .None }
+    let range = trend_field(query, "dateRange")
+    let exact = trend_field(range,"explicitDate") == (.Bool { value: true })
+    let hourly = trend_text(query,"interval") == "hour" && trend_text(query,"kind") != "PathsQuery"
+    let start = trend_text(range, "date_from")
+    let end = trend_text(range, "date_to")
+    if exact {
+        // Absolute bounds only. QueryDateRange keeps date-only endpoints at midnight.
+        if start.len() == 10 { start.push("T00:00:00Z") }
+        if end.len() == 10 { end.push("T00:00:00Z") }
+        if insight_timestamp(start) is .None || insight_timestamp(end) is .None { return .None }
+    } else if hourly {
+        let hour = std.sys.Clock.wall().ns / 3600000000000
+        start = lifecycle_hour_date(start,hour,false) ?? return .None
+        end = lifecycle_hour_date(end,hour,true) ?? return .None
+    }
+    let lower = insight_timestamp(start)
+    let upper = insight_timestamp(end)
+    if hourly && end.len() == 10 { upper = insight_timestamp("${end}T00:00:00Z") }
+    let first = if lower is .Some(stamp) { std.time.days_from_civil(std.time.utc(stamp).date) }
+        else { trend_day(if start.is_empty() { "-7d" } else { start },today) ?? return .None }
+    let last = if upper is .Some(stamp) { std.time.days_from_civil(std.time.utc(stamp).date) }
+        else { trend_day(if end.is_empty() { "-0d" } else { end },today) ?? return .None }
+    if last < first || last - first > 3660 { return .None }
+    if !exact && !hourly { upper = .None }
+    .Some(InsightDays { first, last, start: lower, end: upper })
+}
+
+priv fn insight_lower(range: InsightDays) -> str {
+    if range.start is .Some(stamp) { return std.time.format_rfc3339(stamp) }
+    "${std.time.format_date(std.time.civil_from_days(range.first))}T00:00:00Z"
+}
+
+priv fn insight_upper(range: InsightDays) -> str {
+    if range.end is .Some(stamp) { return std.time.format_rfc3339(stamp) }
+    "${std.time.format_date(std.time.civil_from_days(range.last))}T23:59:59.999999Z"
+}
+
+priv fn resolved_days(range: InsightDays) -> str {
+    "{\"date_from\":\"${insight_lower(range)}\",\"date_to\":\"${insight_upper(range)}\"}"
+}
+
+@derive(std.Json)
+priv struct LifecycleSeries {
+    priv data: Vec<i64>
+    priv labels: Vec<str>
+    priv days: Vec<str>
+    priv count: i64
+    priv label: str
+    priv status: str
+    priv order: u64
+    priv custom_name: Option<str>
+}
+
+// Consecutive integer period keys let the same adjacency calculation handle
+// leap days, calendar months, and weeks starting on PostHog's default Sunday.
+priv fn lifecycle_period(day: i64, interval: str) -> i64 {
+    let date = std.time.civil_from_days(day)
+    if interval == "month" { return date.year.to_i64() * 12 + date.month.to_i64() - 1 }
+    if interval == "week" { return (day + 4 - ((day + 4) % 7 + 7) % 7) / 7 }
+    if interval == "hour" { return 24 * day }
+    day
+}
+
+priv fn lifecycle_start(period: i64, interval: str) -> str {
+    if interval == "month" {
+        let month = period % 12 + 1
+        let prefix = if month < 10 { "0" } else { "" }
+        return "${period / 12}-$prefix$month-01"
+    }
+    if interval == "week" { return std.time.format_date(std.time.civil_from_days(period * 7 - 4)) }
+    if interval == "hour" {
+        let hour = (period % 24 + 24) % 24
+        let prefix = if hour < 10 { "0" } else { "" }
+        let date = std.time.format_date(std.time.civil_from_days((period-hour)/24))
+        return "$date $prefix$hour:00:00"
+    }
+    std.time.format_date(std.time.civil_from_days(period))
+}
+
+// QueryDateRange._date_from_unclipped / date_to. Relative bounds align
+// with the hour, while absolute bounds keep their minutes and seconds.
+priv fn lifecycle_hour_date(raw: str, now_hour: i64, end: bool) -> Option<str> {
+    if raw.is_empty() && !end { return .Some("-7d") }
+    let period = now_hour
+    if raw.starts_with("-") && (raw.ends_with("h") || raw.ends_with("d")) && raw.len() > 2 {
+        let n = std.num.parse_u64(raw[1..raw.len()-1]) ?? return .None
+        if n > 10000 { return .None }
+        if raw.ends_with("d") && !end { return .Some(raw.clone()) }
+        period -= n.to_i64() * (if raw.ends_with("d") { 24 } else { 1 })
+    } else if !raw.is_empty() { return .Some(raw.clone()) }
+    let prefix = lifecycle_start(period,"hour").replace(" ","T")
+    if end { return .Some("${prefix[..13]}:59:59.999999Z") }
+    .Some("${prefix}Z")
+}
+
+// posthog/hogql_queries/utils/timestamp_utils.py::format_label_date
+priv fn lifecycle_label(stamp: str, interval: str, range: InsightDays) -> str fails { std.Malformed } {
+    let date = std.time.parse_date(stamp[..10])?
+    let month = std.time.month_short(date.month)
+    if interval == "hour" { return "${date.day.to_u64()}-$month ${stamp[11..16]}" }
+    if interval == "month" { return "$month ${date.year}" }
+    if interval != "week" { return "${date.day.to_u64()}-$month-${date.year}" }
+    let day = std.time.days_from_civil(date)
+    let first = std.time.civil_from_days(if day < range.first { range.first } else { day })
+    let last = std.time.civil_from_days(if day+6 > range.last { range.last } else { day+6 })
+    let left = "${first.day.to_u64()}-${std.time.month_short(first.month)}"
+    let right = "${last.day.to_u64()}-${std.time.month_short(last.month)}"
+    if first.year != last.year { return "$left-${first.year} – $right-${last.year}" }
+    if first.month != last.month { return "$left – $right" }
+    if first.day == last.day { return "$left-${first.year}" }
+    "${first.day.to_u64()}–${last.day.to_u64()} ${std.time.month_short(last.month)}"
+}
+
+// products/product_analytics/backend/hogql_queries/lifecycle/lifecycle_query_runner.py
+// events_query and format_results. The capture schema has no person.created_at
+// yet, so use the first profile-enabled event across all names for each actor.
+priv fn lifecycle(server: Server, query: std.json.Value, range: InsightDays) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let interval = trend_text(query, "interval")
+    let tick = sql_day()
+    if interval == "hour" {
+        tick = "(${sql_day()}) * 24 + toInt64(substring(JSONExtractString(payload,'timestamp'),12,2))"
+    } else if interval == "week" {
+        tick = "intDiv((${sql_day()}) + 4 - positiveModulo((${sql_day()}) + 4,7),7)"
+    } else if interval == "month" {
+        tick = "toInt64(substring(JSONExtractString(payload,'timestamp'),1,4))*12 + toInt64(substring(JSONExtractString(payload,'timestamp'),6,2))-1"
+    } else if !interval.is_empty() && interval != "day" { return "" }
+    let items = trend_field(query, "series")
+    if !items.is_array() || items.len() != 1 { return "" }
+    let series = items.at(0) ?? return ""
+    if trend_text(series, "kind") != "EventsNode" || !supports_event_filters(trend_field(series, "properties")) { return "" }
+    let event = trend_text(series, "event")
+    let first = lifecycle_period(range.first, interval)
+    let last = lifecycle_period(range.last, interval)
+    let lower = insight_lower(range)
+    let upper = insight_upper(range)
+    if interval == "hour" {
+        first += std.num.parse_i64(lower[11..13]) ?? return ""
+        last += std.num.parse_i64(upper[11..13]) ?? return ""
+    }
+    if last < first || last - first > 10000 { return "" }
+    // LifecycleQueryRunner.event_filter always reads the preceding interval.
+    // With explicitDate, to_query then drops buckets starting before date_from.
+    let read = first - 1
+    if trend_field(trend_field(query,"dateRange"),"explicitDate") == (.Bool { value: true }) {
+        let start = lifecycle_start(first, interval).replace(" ", "T")
+        if interval != "hour" { start.push("T00:00:00") }
+        if lower != "${start}Z" { first += 1 }
+    }
+    let team = sql_team(server)?
+    let name = if event.is_empty() { "All events" } else { event.clone() }
+    let matching = sql_event(event, trend_field(series, "properties"))
+    let filters = sql_properties(trend_field(query, "properties"))
+    let events = "SELECT ${sql_actor()} AS actor, $tick AS tick, (1$matching$filters) AS matches FROM events_with_people WHERE team_id = '$team' AND tick <= $last AND JSONExtractRaw(payload,'properties','$$process_person_profile') NOT IN ('false','\"false\"')"
+    let actors = "SELECT min(tick) AS created, arraySort(groupUniqArrayIf(tick, matches AND tick >= $read)) AS active FROM ($events) GROUP BY actor"
+    // Preserve adjacency across the left boundary by reading the preceding
+    // period. A gap produces one dormant period, regardless of its duration.
+    let periods = "SELECT arrayPopBack(arrayPushFront(active,created)) AS prev, arrayPopFront(arrayPushBack(active,${last + 2})) AS following, arrayMap((p,c,i) -> if(p=c,0,if(c-1=p AND i!=1,1,2)),prev,active,arrayEnumerate(active)) AS status, arrayMap(x -> x+1,arrayFilter((c,n) -> c+1!=n,active,following)) AS inactive, arrayJoin(arrayConcat(arrayZip(active,status),arrayMap(x -> (x,3),inactive))) AS pair FROM ($actors)"
+    let rows = sql(server.db, "SELECT pair.2 AS state, pair.1 - ($first) AS bucket, count() FROM ($periods) WHERE pair.1 BETWEEN $first AND $last GROUP BY state,bucket FORMAT TabSeparatedRaw")?
+    let n = (last - first + 1).to_u64()
+    let counts = decode_counts(rows, 4, n)?
+    let results: Vec<LifecycleSeries> = []
+    let statuses: Vec<str> = ["new", "returning", "resurrecting", "dormant"]
+    let days: Vec<str> = []
+    let labels: Vec<str> = []
+    for j in 0..n {
+        let stamp = lifecycle_start(first + j.to_i64(), interval)
+        labels.push(lifecycle_label(stamp,interval,range)?)
+        days.push(stamp)
+    }
+    for i in 0..4 {
+        if n == 0 { break }
+        let data: Vec<i64> = []
+        let count: i64 = 0
+        let status = statuses[i].clone()
+        for j in 0..n {
+            let value = counts[i * n + j].to_i64()
+            if i == 3 { value = -value }
+            data.push(value)
+            count += value
+        }
+        let custom_name = trend_field(series, "custom_name").as_str()
+        results.push(LifecycleSeries { data, labels: labels.clone(), days: days.clone(), count, label: "$name - $status", status, order: 0, custom_name })
+    }
+    let previous = lifecycle_start(read, interval).replace(" ", "T")
+    if interval != "hour" { previous.push("T00:00:00") }
+    "{\"results\":${std.json.encode(results)},\"resolved_date_range\":{\"date_from\":\"$lower\",\"date_to\":\"$upper\",\"read_from\":\"${previous}Z\"}}"
+}
+
+test "PostHog Lifecycle uses calendar weeks and clips labels across years" {
+    let first = std.time.days_from_civil(std.time.parse_date("2020-12-29")?)
+    let range = InsightDays { first, last: first + 6, start: .None, end: .None }
+    let period = lifecycle_period(first, "week")
+    assert lifecycle_start(period, "week") == "2020-12-27"
+    assert lifecycle_label("2020-12-27","week",range)? == "29-Dec-2020 – 2-Jan-2021"
+    assert lifecycle_label("2021-01-03","week",range)? == "3–4 Jan"
+    assert lifecycle_start(lifecycle_period(first,"month")+1,"month") == "2021-01-01"
+}
+
+test "PostHog hourly relative dates span midnight" {
+    let hour = 24 * std.time.days_from_civil(std.time.parse_date("2020-03-01")?)
+    assert lifecycle_hour_date("-1h",hour,false) == .Some("2020-02-29T23:00:00Z")
+    assert lifecycle_hour_date("",hour,true) == .Some("2020-03-01T00:59:59.999999Z")
+}

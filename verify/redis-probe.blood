@@ -1,0 +1,18 @@
+namespace dashhog
+
+// Built in a temporary package by redis.py, without the HTTP server or DBs.
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let redis = redis_config()
+        let action = args[0]
+        let team = args[1]
+        if action == "invalidate" { return redis_invalidate(redis, team) }
+        let cache = redis_lookup(redis, team, args[2])
+        if action == "lookup" { return std.sys.Stdio.write_out(cache.value)? }
+        if action == "late" { redis_invalidate(redis, team) }
+        let result = std.sys.Stdio.read_all_bytes(524288)?
+        redis_store(redis, cache, std.text.from_utf8_slice(result.view_of())?)
+        std.sys.Stdio.write_out(cache.key)?
+    }
+}

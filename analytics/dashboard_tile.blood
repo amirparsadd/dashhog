@@ -1,0 +1,186 @@
+namespace dashhog
+
+// DashboardSerializer._update_tiles, DashboardsViewSet and DashboardTile at
+// verify/posthog.rev. All helpers run under write_dashboard's scoped team lock.
+priv fn dashboard_tile_sql() -> str {
+    """
+    CREATE OR REPLACE FUNCTION patch_tile(tid bigint, did bigint, patch jsonb)
+    RETURNS bigint LANGUAGE plpgsql SET search_path=dashhog AS $$tile$$
+    DECLARE
+        tile posthog_dashboardtile;
+        body_patch jsonb := patch->'text';
+        box jsonb;
+        card posthog_text;
+    BEGIN
+        IF jsonb_typeof(patch)<>'object' OR patch->>'widget' IS NOT NULL OR patch->>'button_tile' IS NOT NULL THEN
+            RAISE invalid_parameter_value;
+        END IF;
+        IF patch->>'id' IS NOT NULL THEN
+            SELECT * INTO tile FROM posthog_dashboardtile
+                WHERE team_id=tid AND dashboard_id=did AND id=(patch->>'id')::bigint;
+            IF NOT FOUND THEN RAISE invalid_parameter_value; END IF;
+        ELSIF jsonb_typeof(body_patch) IS DISTINCT FROM 'object' THEN
+            RAISE invalid_parameter_value;
+        END IF;
+        IF body_patch IS NOT NULL AND body_patch<>'null' THEN
+            IF jsonb_typeof(body_patch)<>'object' OR tile.insight_id IS NOT NULL
+               OR (body_patch->>'id')::bigint IS DISTINCT FROM tile.text_id
+               OR jsonb_typeof(body_patch->'body') NOT IN ('string','null')
+               OR jsonb_typeof(body_patch->'agent_context') NOT IN ('string','null') THEN
+                RAISE invalid_parameter_value;
+            END IF;
+            IF tile.text_id IS NOT NULL THEN
+                SELECT * INTO STRICT card FROM posthog_text WHERE team_id=tid AND id=tile.text_id;
+            END IF;
+            IF body_patch ? 'body' THEN card.body := body_patch->>'body'; END IF;
+            IF body_patch ? 'agent_context' THEN card.agent_context := body_patch->>'agent_context'; END IF;
+            -- Text shared by copy_tile is detached on the first edit.
+            IF tile.text_id IS NULL OR EXISTS (SELECT FROM posthog_dashboardtile
+                WHERE team_id=tid AND text_id=tile.text_id AND id<>tile.id) THEN
+                INSERT INTO posthog_text(team_id,body,agent_context,modified)
+                    VALUES(tid,card.body,card.agent_context,tile.id IS NOT NULL) RETURNING id INTO tile.text_id;
+            ELSE
+                UPDATE posthog_text SET body=card.body,agent_context=card.agent_context,
+                    modified=true,last_modified_at=now() WHERE team_id=tid AND id=tile.text_id;
+            END IF;
+        END IF;
+        IF tile.id IS NULL THEN
+            INSERT INTO posthog_dashboardtile(team_id,dashboard_id,text_id)
+                VALUES(tid,did,tile.text_id) RETURNING * INTO tile;
+        END IF;
+        IF patch ? 'layouts' THEN
+            IF jsonb_typeof(patch->'layouts')<>'object' THEN RAISE invalid_parameter_value; END IF;
+            FOR box IN SELECT value FROM jsonb_each(patch->'layouts') WHERE key IN ('sm','xs') LOOP
+                IF jsonb_typeof(box)<>'object' OR NOT (box ?& ARRAY['x','y','w','h'])
+                   OR box->>'x' IS NULL OR box->>'y' IS NULL OR box->>'w' IS NULL OR box->>'h' IS NULL
+                   OR (box->>'x')::int<0 OR (box->>'y')::int<0 OR (box->>'w')::int<1 OR (box->>'h')::int<1
+                   OR (box->>'x')::int+(box->>'w')::int>12 THEN RAISE invalid_parameter_value; END IF;
+            END LOOP;
+            SELECT tile.layouts || coalesce(jsonb_object_agg(key,jsonb_build_object(
+                'x',(value->>'x')::int,'y',(value->>'y')::int,'w',(value->>'w')::int,'h',(value->>'h')::int)),'{}')
+                INTO tile.layouts FROM jsonb_each(patch->'layouts') WHERE key IN ('sm','xs');
+            IF tile.layouts ? 'xs' AND NOT tile.layouts ? 'sm' THEN RAISE invalid_parameter_value; END IF;
+        END IF;
+        IF jsonb_typeof(patch->'filters_overrides') NOT IN ('object','null') THEN RAISE invalid_parameter_value; END IF;
+        SELECT * INTO tile FROM jsonb_populate_record(tile,patch-ARRAY[
+            'id','team_id','dashboard_id','insight_id','text_id','layouts']);
+        UPDATE posthog_dashboardtile SET text_id=tile.text_id,layouts=tile.layouts,color=tile.color,
+            filters_overrides=tile.filters_overrides,show_description=tile.show_description,
+            transparent_background=tile.transparent_background,group_key=tile.group_key,badge=tile.badge,deleted=tile.deleted
+            WHERE team_id=tid AND dashboard_id=did AND id=tile.id;
+        RETURN tile.id;
+    END $$tile$$;
+
+    -- _compact_tile_layouts: jump to the bottom of colliding rectangles, even
+    -- for very tall tiles. Each breakpoint has its own placement order.
+    CREATE OR REPLACE FUNCTION compact_tiles(tid bigint, did bigint)
+    RETURNS void LANGUAGE plpgsql SET search_path=dashhog AS $$compact$$
+    DECLARE
+        bp text;
+        rect record;
+        placed bigint[];
+        y0 bigint;
+        next_y bigint;
+    BEGIN
+        FOREACH bp IN ARRAY ARRAY['sm','xs'] LOOP
+            placed := '{}';
+            FOR rect IN SELECT id,(layouts->bp->>'x')::int x,(layouts->bp->>'y')::bigint y,
+                (layouts->bp->>'w')::int w,(layouts->bp->>'h')::bigint h
+                FROM posthog_dashboardtile WHERE team_id=tid AND dashboard_id=did
+                    AND deleted IS NOT TRUE AND layouts ? bp ORDER BY y,x,id LOOP
+                y0 := 0;
+                LOOP
+                    SELECT max((layouts->bp->>'y')::bigint+(layouts->bp->>'h')::bigint) INTO next_y
+                    FROM posthog_dashboardtile WHERE team_id=tid AND dashboard_id=did AND id=ANY(placed)
+                      AND (layouts->bp->>'x')::int < rect.x+rect.w
+                      AND (layouts->bp->>'x')::int+(layouts->bp->>'w')::int > rect.x
+                      AND (layouts->bp->>'y')::bigint < y0+rect.h
+                      AND (layouts->bp->>'y')::bigint+(layouts->bp->>'h')::bigint > y0;
+                    EXIT WHEN next_y IS NULL;
+                    y0 := next_y;
+                END LOOP;
+                IF y0<>rect.y THEN
+                    UPDATE posthog_dashboardtile SET layouts=jsonb_set(layouts,ARRAY[bp,'y'],to_jsonb(y0))
+                        WHERE team_id=tid AND dashboard_id=did AND id=rect.id;
+                END IF;
+                placed := array_append(placed,rect.id);
+            END LOOP;
+        END LOOP;
+    END $$compact$$;
+
+    CREATE OR REPLACE FUNCTION dashboard_action(tid bigint,did bigint,op text,patch jsonb)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog AS $$action$$
+    DECLARE
+        tile posthog_dashboardtile;
+        tile_id bigint := (patch->>'tile_id')::bigint;
+        iid bigint;
+        src bigint := did;
+        dest bigint := did;
+        edits jsonb;
+    BEGIN
+        IF op='add_insight' THEN
+            iid := (patch->>'insight_id')::bigint;
+            IF iid IS NULL THEN RAISE invalid_parameter_value; END IF;
+            PERFORM FROM posthog_insight WHERE team_id=tid AND id=iid AND NOT deleted;
+            IF NOT FOUND THEN RAISE no_data_found; END IF;
+            INSERT INTO posthog_dashboardtile(team_id,dashboard_id,insight_id) VALUES(tid,did,iid)
+                ON CONFLICT(dashboard_id,insight_id) DO UPDATE SET deleted=CASE
+                    WHEN posthog_dashboardtile.deleted THEN false ELSE posthog_dashboardtile.deleted END
+                RETURNING * INTO tile;
+            RETURN jsonb_build_object('id',tile.id,'dashboard_id',did,'deleted',tile.deleted);
+        END IF;
+        IF op='copy_tile' THEN
+            src := (patch->>'fromDashboardId')::bigint;
+            tile_id := (patch->>'tileId')::bigint;
+            IF src=did THEN RAISE invalid_parameter_value; END IF;
+        ELSIF op='move_tile' THEN
+            dest := (patch->>'to_dashboard')::bigint;
+            tile_id := (patch#>>'{tile,id}')::bigint;
+        END IF;
+        IF op<>'create_text_tile' THEN
+            IF tile_id IS NULL OR src IS NULL OR dest IS NULL THEN RAISE invalid_parameter_value; END IF;
+            SELECT t.* INTO STRICT tile FROM posthog_dashboardtile t
+                JOIN posthog_dashboard d ON (d.team_id,d.id)=(t.team_id,t.dashboard_id)
+                WHERE t.team_id=tid AND t.id=tile_id AND t.dashboard_id=src AND t.deleted IS NOT TRUE AND NOT d.deleted;
+        END IF;
+        IF op IN ('copy_tile','move_tile') THEN
+            PERFORM FROM posthog_dashboard WHERE team_id=tid AND id=dest AND NOT deleted;
+            IF NOT FOUND THEN RAISE no_data_found; END IF;
+            IF op='copy_tile' THEN
+                UPDATE posthog_dashboardtile SET deleted=false,layouts=tile.layouts,color=tile.color,
+                    filters_overrides=tile.filters_overrides,show_description=tile.show_description,
+                    transparent_background=tile.transparent_background,group_key=null,badge=tile.badge
+                    WHERE team_id=tid AND dashboard_id=dest AND deleted
+                    AND (insight_id=tile.insight_id OR text_id=tile.text_id);
+                IF FOUND THEN RETURN (SELECT doc FROM dashboard_details WHERE team_id=tid AND id=did); END IF;
+                INSERT INTO posthog_dashboardtile(team_id,dashboard_id,insight_id,text_id,layouts,color,
+                    filters_overrides,show_description,transparent_background,badge)
+                VALUES(tid,dest,tile.insight_id,tile.text_id,tile.layouts,tile.color,tile.filters_overrides,
+                    tile.show_description,tile.transparent_background,tile.badge);
+            ELSIF src<>dest THEN
+                DELETE FROM posthog_dashboardtile WHERE team_id=tid AND dashboard_id=dest AND deleted
+                    AND (insight_id=tile.insight_id OR text_id=tile.text_id);
+                UPDATE posthog_dashboardtile SET dashboard_id=dest,group_key=null
+                    WHERE team_id=tid AND dashboard_id=src AND id=tile_id;
+            END IF;
+            RETURN (SELECT doc FROM dashboard_details WHERE team_id=tid AND id=did);
+        ELSIF op='delete_tile' THEN
+            UPDATE posthog_dashboardtile SET deleted=true WHERE team_id=tid AND dashboard_id=did AND id=tile_id;
+            PERFORM compact_tiles(tid,did);
+            RETURN '{}';
+        END IF;
+        IF (op='update_text_tile' AND tile.text_id IS NULL)
+            OR ((op='create_text_tile' OR patch ? 'body') AND coalesce(trim(patch->>'body'),'')='')
+            OR coalesce(patch->>'type','text') NOT IN ('text','image') THEN RAISE invalid_parameter_value; END IF;
+        edits := jsonb_build_object('id',tile.id);
+        IF patch ? 'body' OR patch ? 'agent_context' THEN
+            edits := edits || jsonb_build_object('text',jsonb_build_object('id',tile.text_id)
+                || (SELECT jsonb_object_agg(key,value) FROM jsonb_each(patch) WHERE key IN ('body','agent_context')));
+        END IF;
+        IF patch ? 'layouts' THEN edits := edits || jsonb_build_object('layouts',patch->'layouts'); END IF;
+        IF patch ? 'color' THEN edits := edits || jsonb_build_object('color',patch->'color'); END IF;
+        tile_id := patch_tile(tid,did,edits);
+        RETURN (SELECT doc FROM dashboard_tiles WHERE team_id=tid AND dashboard_id=did AND id=tile_id);
+    END $$action$$;
+    """
+}

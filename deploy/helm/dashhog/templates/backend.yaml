@@ -1,0 +1,142 @@
+{{- $name := include "dashhog.name" . -}}
+{{- $image := printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "dashhog.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend
+spec:
+  clusterIP: None
+  selector:
+    {{- include "dashhog.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+{{- $roles := list "backend" }}
+{{- if .Values.kafka.brokers }}
+{{- $roles = append $roles "kafka-worker" }}
+{{- end }}
+{{- range $role := $roles }}
+{{- with $ }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}{{ if eq $role "kafka-worker" }}-worker{{ end }}
+  labels:
+    {{- include "dashhog.labels" . | nindent 4 }}
+    app.kubernetes.io/component: {{ $role }}
+spec:
+  strategy:
+    type: Recreate
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "dashhog.labels" . | nindent 6 }}
+      app.kubernetes.io/component: {{ $role }}
+  template:
+    metadata:
+      labels:
+        {{- include "dashhog.labels" . | nindent 8 }}
+        app.kubernetes.io/component: {{ $role }}
+    spec:
+      {{- include "dashhog.pod" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: wait-for-clickhouse
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["curl"]
+          args: ["--noproxy", "*", "-fsS", "--max-time", "5", "--retry", "30", "--retry-all-errors", "--retry-delay", "2", "http://{{ $name }}-clickhouse:8123/ping"]
+          securityContext:
+            {{- include "dashhog.restricted" . | nindent 12 }}
+            readOnlyRootFilesystem: true
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      containers:
+        - name: dashhog
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- include "dashhog.restricted" . | nindent 12 }}
+            readOnlyRootFilesystem: true
+          {{- if eq $role "backend" }}
+          ports:
+            - name: http
+              containerPort: 8000
+          {{- end }}
+          env:
+            {{- if eq $role "kafka-worker" }}
+            - name: DASHHOG_KAFKA_WORKER
+              value: "1"
+            {{- end }}
+            - name: DASHHOG_BIND
+              value: "0.0.0.0"
+            - name: DASHHOG_PORT
+              value: "8000"
+            - name: DASHHOG_WEB
+              value: /opt/dashhog/frontend
+            {{- if not .Values.postgres.external }}
+            - name: DASHHOG_POSTGRES_HOST
+              value: {{ $name }}-postgres
+            {{- end }}
+            {{- if .Values.kafka.brokers }}
+            - name: DASHHOG_KAFKA_BROKERS
+              value: {{ .Values.kafka.brokers | quote }}
+            - name: DASHHOG_KAFKA_TOPIC
+              value: {{ required "kafka.topic must be set with kafka.brokers" .Values.kafka.topic | quote }}
+            {{- end }}
+            - name: DASHHOG_CLICKHOUSE_HOST
+              value: {{ $name }}-clickhouse
+            - name: DASHHOG_CLICKHOUSE_PORT
+              value: "8123"
+            - name: DASHHOG_CLICKHOUSE_DATABASE
+              value: dashhog
+            - name: DASHHOG_CLICKHOUSE_USER
+              value: dashhog
+            {{- $postgresKey := ternary "DASHHOG_POSTGRES_URL" "DASHHOG_POSTGRES_PASSWORD" .Values.postgres.external }}
+            {{- $keys := list "DASHHOG_TOKEN" "DASHHOG_ADMIN_TOKEN" "DASHHOG_CLICKHOUSE_PASSWORD" $postgresKey }}
+            {{- if .Values.redis.enabled }}
+            {{- $keys = append $keys "DASHHOG_REDIS_URL" }}
+            {{- end }}
+            {{- range $keys }}
+            - name: {{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "dashhog.secret" $ | quote }}
+                  key: {{ . }}
+            {{- end }}
+          {{- if eq $role "backend" }}
+          livenessProbe:
+            httpGet:
+              path: /_health
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: "127.0.0.1:8000"
+            timeoutSeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /_ready
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: "127.0.0.1:8000"
+            timeoutSeconds: 5
+            periodSeconds: 10
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+{{- end }}
+{{- end }}

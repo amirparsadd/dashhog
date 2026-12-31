@@ -1,0 +1,178 @@
+namespace dashhog
+
+// nodejs/src/ingestion/common/persons/person-uuid.ts. UUIDv5 names use the
+// numeric team ID, whereas the capture/storage boundary uses the team UUID.
+priv fn person_uuid(team: str, did: str) -> str {
+    let name = std.bytes.Bytes.new()
+    let ns: [u8; 16] = [0x93,0x29,0x79,0xb4,0x65,0xc3,0x44,0x24,0x84,0x67,0x0b,0x66,0xec,0x27,0xbc,0x22]
+    name.push_bytes(ns)
+    name.push_str("$team:$did")
+    let digest = std.crypto.sha1(name.view_of())
+    digest[6] = (digest[6] & 15) | 80
+    digest[8] = (digest[8] & 63) | 128
+    let h = std.enc.hex_str(digest[0..16])
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+test "person-uuid.test.ts pinned UUIDv5 snapshots" {
+    assert person_uuid("1","test") == "246f7a43-5507-564f-b687-793ee3c2dd79"
+    assert person_uuid("2","test") == "00ce873a-549c-548e-bbec-cc804a385dd8"
+    assert person_uuid("1","test2") == "45c17302-ee44-5596-916a-0eba21f4b638"
+}
+
+// PostgreSQL jsonb rejects NUL. Keep a literal backslash followed by u0000
+// intact, and never let a substituted NUL turn an illegal alias into a link.
+priv fn person_json(line: str) -> str {
+    if !line.contains("\\u0000") { return line.clone() }
+    let out = ""
+    for segment in line.split("\\\\") {
+        if !out.is_empty() { out.push("\\\\") }
+        out.push(segment.replace("\\u0000","�"))
+    }
+    out
+}
+
+// All mutations and duplicate checks for the batch run in one transaction.
+// Resolve the immutable numeric ID up front and check the pair on write.
+priv fn person_ingest(pg: Postgres, team: str, events: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    if events.is_empty() { return }
+    let tid = pg_query(pg,"SELECT id FROM dashhog.posthog_team WHERE uuid=$$1",[team.clone()])?
+    if tid.is_empty() { fail std.Malformed { at: 0 } }
+    let batch = ""
+    for line in events.split("\n") {
+        if line.is_empty() { continue }
+        let ev = std.json.Value.parse(line) ?? fail std.Malformed { at: 0 }
+        let props = trend_field(ev,"properties")
+        if !(trend_field(props,"$$process_person_profile").as_bool() ?? true) { continue }
+        let did = field(ev,"distinct_id")
+        let kind = field(ev,"event")
+        let source = if kind == "$$identify" { trend_field(props,"$$anon_distinct_id") }
+            else if kind == "$$create_alias" || kind == "$$merge_dangerously" { trend_field(props,"alias") }
+            else { std.json.Value.Null }
+        let other = if source.is_number() { source.encode() } else { source.as_str() ?? "" }
+        if other.contains("\u{0}") { other = "" }
+        batch.push("[${std.json.encode(person_uuid(tid,did))},${std.json.encode(other)},${person_json(line)}]\n")
+    }
+    if !batch.is_empty() {
+        let _ = pg_query(pg, "SELECT dashhog.person_ingest($$1,$$2,$$3)", [team.clone(),tid,batch])?
+    }
+}
+
+// Pinned person-utils.ts, person-merge-service.ts and person-update.ts.
+// The team lock serializes absent-ID creation and multi-ID moves with API edits.
+priv fn person_migrations() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS dashhog.posthog_person (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        team_id bigint NOT NULL REFERENCES dashhog.posthog_team ON DELETE CASCADE,
+        uuid uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+        created_at timestamptz NOT NULL,
+        last_seen_at timestamptz,
+        properties jsonb NOT NULL DEFAULT '{}',
+        is_identified boolean NOT NULL DEFAULT false,
+        UNIQUE (team_id,id)
+    );
+    CREATE INDEX IF NOT EXISTS person_created ON dashhog.posthog_person(team_id,created_at DESC,id DESC);
+    CREATE TABLE IF NOT EXISTS dashhog.posthog_persondistinctid (
+        team_id bigint NOT NULL, distinct_id varchar(400) NOT NULL,
+        person_id bigint NOT NULL,
+        PRIMARY KEY (team_id,distinct_id),
+        FOREIGN KEY (team_id,person_id) REFERENCES dashhog.posthog_person(team_id,id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS person_ids ON dashhog.posthog_persondistinctid(team_id,person_id);
+    CREATE TABLE IF NOT EXISTS dashhog.person_processed_event (
+        team_id bigint NOT NULL REFERENCES dashhog.posthog_team ON DELETE CASCADE,
+        event_uuid uuid NOT NULL, PRIMARY KEY(team_id,event_uuid)
+    );
+
+    CREATE OR REPLACE FUNCTION dashhog.person_mergeable(raw text) RETURNS boolean
+    LANGUAGE sql IMMUTABLE STRICT AS $$valid$$
+        SELECT raw !~ '^[[:space:]]*$$' AND length(raw)<=400 AND
+            lower(v) NOT IN ('anonymous','guest','distinctid','distinct_id','id','not_authenticated',
+                             'email','undefined','true','false')
+            AND v NOT IN ('[object Object]','NaN','None','none','null','0','$$posthog_cookieless')
+        FROM (SELECT CASE WHEN length(raw)>=2 AND left(raw,1) IN (chr(34),chr(39))
+                   AND left(raw,1)=right(raw,1) THEN substr(raw,2,length(raw)-2) ELSE raw END v) ids
+    $$valid$$;
+
+    CREATE OR REPLACE FUNCTION dashhog.person_ingest(scope uuid, expected_id bigint, batch text) RETURNS void
+    LANGUAGE plpgsql SET search_path = dashhog AS $$persons$$
+    DECLARE
+        tid bigint; item jsonb; ev jsonb; props jsonb; kind text; did text; other text; seen timestamptz;
+        target bigint; src posthog_person%ROWTYPE; link boolean; identify boolean;
+        once_props jsonb; set_props jsonb; removed jsonb; keys_to_remove text[];
+    BEGIN
+        SELECT id INTO STRICT tid FROM posthog_team WHERE uuid=scope AND id=expected_id;
+        PERFORM pg_advisory_xact_lock(hashtextextended('person:' || scope::text,0));
+        FOR item IN SELECT line::jsonb FROM unnest(string_to_array(batch,chr(10))) line WHERE line<>'' LOOP
+            ev := item->2;
+            props := ev->'properties';
+            did := ev->>'distinct_id';
+            kind := ev->>'event';
+            IF length(did)>400 OR btrim(did)='' THEN
+                CONTINUE;
+            END IF;
+            INSERT INTO person_processed_event VALUES (tid,(ev->>'uuid')::uuid) ON CONFLICT DO NOTHING;
+            IF NOT FOUND THEN CONTINUE; END IF;
+            seen := (ev->>'timestamp')::timestamptz;
+            other := item->>1;
+            link := coalesce(other<>did AND person_mergeable(other) AND person_mergeable(did),false);
+            identify := kind='$$identify' OR link;
+            SELECT person_id INTO target FROM posthog_persondistinctid WHERE team_id=tid AND distinct_id=did;
+            IF link THEN
+                SELECT p.* INTO src FROM posthog_person p JOIN posthog_persondistinctid d
+                    ON (p.team_id,p.id)=(d.team_id,d.person_id) WHERE d.team_id=tid AND d.distinct_id=other;
+                IF src.is_identified AND kind<>'$$merge_dangerously' THEN
+                    link := false;
+                ELSIF target IS NULL THEN
+                    target := src.id;
+                ELSIF src.id<>target THEN
+                    UPDATE posthog_person SET properties=src.properties || properties,
+                        created_at=least(created_at,src.created_at),last_seen_at=greatest(last_seen_at,src.last_seen_at)
+                        WHERE team_id=tid AND id=target;
+                    UPDATE posthog_persondistinctid SET person_id=target WHERE team_id=tid AND person_id=src.id;
+                    DELETE FROM posthog_person WHERE team_id=tid AND id=src.id;
+                END IF;
+            END IF;
+            IF target IS NULL THEN
+                -- A split can leave the original UUID on a different ID. If the
+                -- detached profile was then deleted, its next event needs a fresh UUID.
+                INSERT INTO posthog_person(team_id,uuid,created_at,properties)
+                    VALUES(tid,(item->>0)::uuid,seen,jsonb_build_object('$$creator_event_uuid',ev->'uuid'))
+                    ON CONFLICT (uuid) DO NOTHING RETURNING id INTO target;
+                IF NOT FOUND THEN
+                    INSERT INTO posthog_person(team_id,created_at,properties)
+                        VALUES(tid,seen,jsonb_build_object('$$creator_event_uuid',ev->'uuid'))
+                        RETURNING id INTO target;
+                END IF;
+            END IF;
+            INSERT INTO posthog_persondistinctid VALUES(tid,did,target) ON CONFLICT DO NOTHING;
+            IF link THEN
+                INSERT INTO posthog_persondistinctid VALUES(tid,other,target) ON CONFLICT DO NOTHING;
+            END IF;
+            IF kind IN ('$$exception','$$$$heatmap') THEN props := '{}'; END IF;
+            once_props := CASE WHEN jsonb_typeof(props->'$$set_once')='object' THEN props->'$$set_once' ELSE '{}' END;
+            set_props := CASE WHEN jsonb_typeof(props->'$$set')='object' THEN props->'$$set' ELSE '{}' END;
+            removed := props->'$$unset';
+            IF jsonb_typeof(removed)='object' THEN
+                keys_to_remove := ARRAY(SELECT jsonb_object_keys(removed));
+            ELSE
+                keys_to_remove := ARRAY(SELECT value #>> '{}' FROM jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(removed)='array' THEN removed ELSE '[]' END) WHERE jsonb_typeof(value)='string');
+            END IF;
+            UPDATE posthog_person SET
+                properties=(once_props || properties || set_props) - ARRAY(
+                    SELECT k FROM unnest(keys_to_remove) k WHERE properties ? k),
+                is_identified=is_identified OR identify,
+                last_seen_at=greatest(last_seen_at,date_trunc('hour',seen,'UTC'))
+                WHERE team_id=tid AND id=target;
+        END LOOP;
+    END $$persons$$;
+    ${identity_schema()}
+    ${person_api_schema()}
+    """
+}
+
+test "NUL replacement preserves literal backslash escapes" {
+    assert person_json(r#"{"value":"\u0000","literal":"\\u0000"}"#) == r#"{"value":"�","literal":"\\u0000"}"#
+}

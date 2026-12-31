@@ -1,0 +1,6 @@
+**
+!analytics/*.blood
+!build/frontend/index.html
+!build/frontend/standalone.html
+!build/frontend/static/**
+!deploy/entrypoint.sh

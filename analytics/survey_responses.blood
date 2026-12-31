@@ -1,0 +1,68 @@
+namespace dashhog
+
+// products/surveys/backend/responses/fetch_rows.py. Filter and page at the
+// event store, then resolve the bounded page against current question labels.
+priv fn survey_responses(server: Server, query: str, id: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let team = server.instance.team
+    let filter = "1"
+    let scan = survey_response_event()
+    let sid = "JSONExtractString(payload,'properties','$$survey_id')"
+    if pg_filter(query,"exclude_archived")=="true" {
+        let archived = pg_query(server.pg,"SELECT coalesce(jsonb_agg(survey::text||':'||response::text),'[]') FROM dashhog.survey_archive WHERE team=$$1 AND ($$2='' OR survey::text=$$2)",[team.clone(),id.clone()])?
+        filter.push(" AND NOT has(JSONExtract(${sql_text(archived)},'Array(String)'),concat($sid,':',JSONExtractString(payload,'uuid')))")
+    }
+    if id.is_empty() {
+        let earliest = pg_query(server.pg,"SELECT coalesce(min((doc->>'start_date')::timestamptz)::text,'') FROM dashhog.surveys WHERE team=$$1",[team.clone()])?
+        if earliest.is_empty() { return pg_response(200,"{}") }
+        scan.push(" AND parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),9)>=parseDateTime64BestEffort(${sql_text(earliest)},9)")
+        let ids = pg_filter(query,"survey_ids")
+        if !ids.is_empty() { scan.push(" AND has(splitByChar(',',${sql_text(ids)}),$sid)") }
+        let counts = sql(server.db,"SELECT toJSONString(mapFromArrays(groupArray(k),groupArray(n))) FROM (SELECT $sid AS k,count() AS n FROM (SELECT latest AS payload FROM ${survey_events(team,scan,false)}) WHERE $filter AND k!='' GROUP BY k) SETTINGS output_format_json_quote_64bit_integers=0 FORMAT TabSeparatedRaw") ?? return pg_response(503,"{}")
+        return pg_response(200,counts)
+    }
+    scan.push(" AND $sid=${sql_text(id)}")
+    let question = pg_filter(query,"question_id")
+    let answer = "JSONExtractRaw(payload,'properties',${sql_text("$$survey_response_$question")})"
+    if !question.is_empty() { filter.push(" AND $answer NOT IN ('','null','\"\"')") }
+    let keys: Vec<str> = ["score_lte","score_gte","since","until"]
+    for key in keys {
+        let value = pg_filter(query,key)
+        if value.is_empty() { continue }
+        let op = if key=="score_lte" || key=="until" { "<=" } else { ">=" }
+        if key.starts_with("score") {
+            if question.is_empty() || (try std.num.parse_f64(value)) is .Err(_) { return pg_response(400,"{}") }
+            filter.push(" AND toFloat64OrNull(trim(BOTH '\"' FROM $answer)) $op toFloat64(${sql_text(value)})")
+        } else {
+            if (try std.time.parse_rfc3339(value)) is .Err(_) { return pg_response(400,"{}") }
+            scan.push(" AND parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6) $op parseDateTime64BestEffort(${sql_text(value)},6)")
+        }
+    }
+    let limit = std.text.parse_u64(pg_filter(query,"limit")) ?? 100
+    let offset = std.text.parse_u64(pg_filter(query,"offset")) ?? 0
+    if limit==0 || limit>500 || offset>2147483647 { return pg_response(400,"{}") }
+    let page = sql(server.db,"SELECT payload FROM (SELECT latest AS payload FROM ${survey_events(team,scan,true)}) WHERE $filter ORDER BY JSONExtractString(payload,'timestamp') DESC,JSONExtractString(payload,'uuid') DESC LIMIT ${limit+1} OFFSET $offset FORMAT TabSeparatedRaw") ?? return pg_response(503,"{}")
+    let rows = "["
+    for line in page.lines() {
+        if line.is_empty() { continue }
+        if rows.len()>1 { rows.push(",") }
+        rows.push(line)
+    }
+    rows.push("]")
+    let body = pg_query(server.pg,"""
+      WITH data AS (SELECT e,e->'properties' p,n FROM jsonb_array_elements($$3::jsonb) WITH ORDINALITY a(e,n) WHERE n<=$limit)
+      SELECT jsonb_build_object('limit',$limit,'offset',$offset,'has_more',jsonb_array_length($$3::jsonb)>$limit,
+        'next',CASE WHEN jsonb_array_length($$3::jsonb)>$limit THEN $$5::text||${offset+limit} END,
+        'previous',CASE WHEN $offset>0 THEN $$5::text||greatest($offset-$limit,0) END,'results',coalesce(jsonb_agg(jsonb_build_object(
+        'uuid',e->'uuid','distinct_id',e->'distinct_id','submitted_at',e->'timestamp','session_id',p->'$$session_id',
+        'extra',jsonb_build_object('browser',p->'$$browser','os',p->'$$os','device_type',p->'$$device_type',
+        'current_url',p->'$$current_url','geoip_country_code',p->'$$geoip_country_code','geoip_country_name',p->'$$geoip_country_name',
+        'geoip_city_name',p->'$$geoip_city_name','iteration',p->>'$$survey_iteration'),
+        'answers',coalesce((SELECT jsonb_agg(jsonb_build_object('question_id',q->'id','question_index',i-1,
+           'question_text',q->'question','question_type',q->'type','answer',CASE WHEN jsonb_typeof(v)='array' THEN v ELSE to_jsonb(v#>>'{}') END) ORDER BY i)
+           FROM jsonb_array_elements(nullif(doc->'questions','null')) WITH ORDINALITY b(q,i)
+           CROSS JOIN LATERAL (SELECT coalesce(p->('$$survey_response_'||(q->>'id')),p->(CASE WHEN i=1 THEN '$$survey_response' ELSE '$$survey_response_'||(i-1) END)) v) x
+           WHERE ($$4='' OR q->>'id'=$$4) AND v NOT IN ('null','""','[]')),'[]')) ORDER BY n),'[]'))
+      FROM data CROSS JOIN dashhog.surveys WHERE team=$$1 AND id::text=$$2
+    """,[team.clone(),id.clone(),rows,question,survey_page(server,query,"$id/responses/",limit)])?
+    pg_response(200,body)
+}

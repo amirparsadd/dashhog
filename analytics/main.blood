@@ -1,0 +1,127 @@
+namespace dashhog
+
+// Input is synthetic workspace data from the pinned PostHog test helpers.
+@derive(std.Json)
+priv struct Event {
+    priv event: str
+    priv distinct_id: str
+    priv timestamp: str
+    priv properties: std.json.Value
+}
+
+@derive(std.Json)
+priv struct Input {
+    priv trends: Vec<Event>
+    priv stickiness: Vec<Event>
+    priv today: str
+}
+
+@derive(std.Json)
+priv struct Trends {
+    priv total: u64
+    priv browsers: Map<str, u64>
+    priv daily: Vec<u64>
+}
+
+@derive(std.Json, Copy)
+priv struct Bucket {
+    priv users: u64
+    priv percent: f64
+}
+
+@derive(std.Json)
+priv struct Output {
+    priv trends: Trends
+    priv stickiness: Map<str, Bucket>
+}
+
+// Index 0 is the earliest day of the inclusive seven-day window.
+priv fn day_index(event: Event, today: i64) -> Option<u64> fails { std.Malformed } {
+    if event.event != "$$pageview" { return .None }
+    let timestamp = std.time.parse_rfc3339(event.timestamp)?
+    let day = std.time.days_from_civil(std.time.utc(timestamp).date)
+    let index = day - today + 6
+    if index < 0 || index > 6 { return .None }
+    .Some(index.to_u64())
+}
+
+priv fn trends(events: Vec<Event>, today: i64) -> Trends fails { std.Malformed } {
+    let daily = Vec.filled<u64>(7, 0)
+    let total: u64 = 0
+    let browsers: Map<str, u64> = Map.new()
+    for event in events {
+        let .Some(index) = day_index(event, today)? else { continue }
+        daily[index] += 1
+        total += 1
+        if event.properties.get_view("$$browser") is .Some(value) {
+            if value.as_str() is .Some(name) {
+                let count = browsers.get(name) ?? 0
+                browsers.insert(name, count + 1)
+            }
+        }
+    }
+    Trends { total, daily, browsers }
+}
+
+priv fn stickiness(events: Vec<Event>, today: i64) -> Map<str, Bucket> fails { std.Malformed } {
+    let active: Map<str, Set<u64>> = Map.new()
+    for event in events {
+        let .Some(index) = day_index(event, today)? else { continue }
+        let slot = active.ensure_str(event.distinct_id, Set.new())
+        active.with_value_mut(slot) { days =>
+            let _ = days.insert(index)
+        }
+    }
+    let counts = Vec.filled<u64>(8, 0)
+    for days in active.values_view() {
+        counts[days.len()] += 1
+    }
+    let buckets: Map<str, Bucket> = Map.new()
+    for day in 1..=7 {
+        let users = counts[day]
+        let percent = if active.is_empty() { 0.0 } else { 100.0 * users.to_f64() / active.len().to_f64() }
+        buckets.insert("day$day", Bucket { users, percent })
+    }
+    buckets
+}
+
+priv fn analyze(input: Input) -> Output fails { std.Malformed } {
+    let today = std.time.days_from_civil(std.time.parse_date(input.today)?)
+    Output {
+        trends: trends(input.trends, today)?
+        stickiness: stickiness(input.stickiness, today)?
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "start" { return serve()? }
+        let body = std.sys.Stdio.read_all_bytes(8_388_608)?
+        let input = std.json.decode_bytes<Input>(body.view_of())?
+        let output = analyze(input)?
+        std.sys.Stdio.write_out(std.json.encode(output))?
+    }
+}
+
+test "empty projects have zero totals and finite percentages" {
+    let result = analyze(Input { trends: [], stickiness: [], today: "2026-01-08" })?
+    assert result.trends.total == 0
+    assert result.stickiness.len() == 7
+    for bucket in result.stickiness.values_view() {
+        assert bucket.users == 0 && bucket.percent == 0.0
+    }
+}
+
+test "UTC offset moves a pageview over the window boundary" {
+    let event = Event {
+        event: "$$pageview"
+        distinct_id: "visitor"
+        timestamp: "2026-01-02T00:01:00+01:00"
+        properties: std.json.decode<std.json.Value>("{}")?
+    }
+    let today = std.time.days_from_civil(std.time.parse_date("2026-01-08")?)
+    assert day_index(event, today)? is .None
+    event.timestamp = "2026-01-01T23:01:00-01:00"
+    assert day_index(event, today)? == .Some(0)
+}

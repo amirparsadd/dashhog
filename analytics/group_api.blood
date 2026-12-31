@@ -1,0 +1,124 @@
+namespace dashhog
+
+// products/groups/backend/presentation/views.py GroupsTypesViewSet, GroupsViewSet
+priv fn group_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path=req.path.clone()
+    if path.ends_with("/") { path=path[0..path.len()-1].clone() }
+    let parts=path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || (parts[4]!="groups" && parts[4]!="groups_types") { return .None }
+    let bad=pg_response(400,r#"{"detail":"Invalid group request."}"#)
+    let missing=pg_response(404,r#"{"detail":"Group not found."}"#)
+    let method=pg_response(405,r#"{"detail":"Method not allowed."}"#)
+    let team=server.instance.team.clone()
+    if parts.len()>6 { return missing }
+    let action=if parts.len()==6 { parts[5].clone() } else { "" }
+    let body=std.json.Value.parse(req.body) ?? .Null
+    if req.body.contains("\\u0000") { return bad }
+    if parts[4]=="groups_types" {
+        if action=="update_metadata" || action=="update_metadata_for_agents" {
+            if req.method!="PATCH" { return method }
+            let updates=if action=="update_metadata" { body.clone() } else { trend_field(body,"updates") }
+            if !updates.is_array() || updates.len()>5 { return bad }
+            let seen: Vec<u64>=[]
+            for i in 0..updates.len() {
+                let row=updates.at(i) ?? return bad
+                let index=trend_field(row,"group_type_index").as_u64() ?? return bad
+                if index>4 || seen.contains(index) { return bad }
+                seen.push(index)
+                for k in ["name_singular","name_plural"] {
+                    let v=trend_field(row,k)
+                    if !v.is_null() && (v.as_str() ?? return bad).len()>400 { return bad }
+                }
+            }
+            let _=pg_query(server.pg,"""
+                UPDATE dashhog.posthog_grouptypemapping m SET
+                    name_singular=CASE WHEN u ? 'name_singular' THEN u->>'name_singular' ELSE m.name_singular END,
+                    name_plural=CASE WHEN u ? 'name_plural' THEN u->>'name_plural' ELSE m.name_plural END
+                FROM dashhog.posthog_team t,jsonb_array_elements($$2::jsonb) u
+                WHERE t.uuid=$$1 AND m.project_id=t.project_id AND m.group_type_index=(u->>'group_type_index')::int
+            """,[team.clone(),updates.encode()])?
+        } else if !action.is_empty() || req.method!="GET" { return method }
+        let rows=pg_query(server.pg,"""
+            SELECT coalesce(jsonb_agg(to_jsonb(m)-'project_id' ORDER BY m.group_type_index),'[]')
+            FROM dashhog.posthog_team t JOIN dashhog.posthog_grouptypemapping m USING(project_id) WHERE t.uuid=$$1
+        """,[team])?
+        return pg_response(200,rows)
+    }
+    let fields="group_type_index,group_key,group_properties,replace(replace(created_at::text,'+00','Z'),' ','T') AS created_at"
+    if req.method=="POST" && action.is_empty() {
+        let index=trend_field(body,"group_type_index").as_u64() ?? return bad
+        let key=field(body,"group_key")
+        let props=trend_field(body,"group_properties")
+        if index>4 || key.is_empty() || key.len()>400 || (!props.is_null() && !props.is_object()) { return bad }
+        let result=pg_query(server.pg,"""
+            WITH inserted AS (
+                INSERT INTO dashhog.posthog_group(team_id,group_type_index,group_key,group_properties,created_at)
+                SELECT t.id,m.group_type_index,$$3,coalesce(nullif($$4::jsonb,'null'),'{}'),now() FROM dashhog.posthog_team t
+                JOIN dashhog.posthog_grouptypemapping m USING(project_id) WHERE t.uuid=$$1 AND m.group_type_index=$$2
+                ON CONFLICT DO NOTHING RETURNING $fields
+            ) SELECT row_to_json(inserted) FROM inserted
+        """,[team,"$index",key,props.encode()])?
+        if result.is_empty() { return bad }
+        return pg_response(201,result)
+    }
+    let index=std.text.parse_u64(pg_filter(req.query,"group_type_index")) ?? return bad
+    if index>2147483647 { return bad }
+    let key=pg_filter(req.query,"group_key")
+    let where_clause="team_id=(SELECT id FROM dashhog.posthog_team WHERE uuid=$$1) AND group_type_index=$$2"
+    if action.is_empty() && req.method=="GET" {
+        let cursor=pg_filter(req.query,"cursor").replace("-","+").replace("_","/")
+        let micros: u64=0
+        let tie=""
+        if (try std.enc.base64_decode_vec(cursor,.Standard)) is .Ok(bytes) {
+            let item=std.json.Value.parse(std.text.from_utf8_slice(bytes.view_of()) ?? "") ?? .Null
+            if item.get_view("k") is .Some(_) {
+                micros=trend_field(item,"c").as_u64() ?? 0
+                if micros<1000000000000000 { micros=micros*1000 }
+                tie=field(item,"k")
+            }
+        }
+        let url="/api/${parts[2]}/${server.team_id}/groups/?"
+        for pair in req.query.split("&") {
+            if !pair.is_empty() && !pair.starts_with("cursor=") { url.push("$pair&") }
+        }
+        url.push("cursor=")
+        let rows=pg_query(server.pg,"""
+            WITH hits AS (SELECT $fields,(extract(epoch FROM created_at)*1000000)::bigint AS us
+                FROM dashhog.posthog_group WHERE $where_clause
+                AND strpos(lower(group_key),lower($$3))>0 AND ($$4='' OR lower(group_key)=lower($$4)
+                OR strpos(lower(group_properties::text),lower($$4))>0)
+                AND ($$5::numeric=0 OR (extract(epoch FROM created_at)*1000000,group_key)<($$5::numeric,$$6::text))
+                ORDER BY posthog_group.created_at DESC,group_key DESC LIMIT 101),
+            page AS (SELECT * FROM hits ORDER BY us DESC,group_key DESC LIMIT 100)
+            SELECT jsonb_build_object('next',CASE WHEN (SELECT count(*) FROM hits)>100 THEN
+                (SELECT $$7::text || translate(encode(convert_to(json_build_object('c',us,'k',group_key)::text,
+                    'UTF8'),'base64'),'+/' || chr(10),'-_') FROM page ORDER BY us,group_key LIMIT 1) END,
+                'previous',null,'results',coalesce(jsonb_agg(to_jsonb(page)-'us' ORDER BY us DESC,group_key DESC),'[]'))
+                FROM page
+        """,[team,"$index",key,pg_filter(req.query,"search"),"$micros",tie,url])?
+        return pg_response(200,rows)
+    }
+    if key.is_empty() { return bad }
+    let row=""
+    if action=="find" && req.method=="GET" {
+        row=pg_query(server.pg,"SELECT row_to_json(r) FROM (SELECT $fields,NULL AS notebook FROM dashhog.posthog_group WHERE $where_clause AND group_key=$$3) r",[team,"$index",key])?
+    } else if (action=="update_property" || action=="delete_property") && req.method=="POST" {
+        let remove=action=="delete_property"
+        let name=field(body,if remove { "$$unset" } else { "key" })
+        let value=trend_field(body,"value")
+        if name.is_empty() || (!remove && value.is_null()) { return bad }
+        row=pg_query(server.pg,"""
+            WITH changed AS (
+                UPDATE dashhog.posthog_group SET group_properties=CASE WHEN $$5::boolean THEN group_properties-$$4::text
+                    ELSE group_properties || jsonb_build_object($$4::text,$$6::jsonb) END,version=version+1
+                WHERE $where_clause AND group_key=$$3 AND (NOT $$5::boolean OR group_properties ? $$4) RETURNING $fields
+            ) SELECT row_to_json(changed) FROM changed
+        """,[team.clone(),"$index",key.clone(),name,"$remove",value.encode()])?
+        if row.is_empty() && remove {
+            let exists=pg_query(server.pg,"SELECT 1 FROM dashhog.posthog_group WHERE $where_clause AND group_key=$$3",[team,"$index",key])?
+            if !exists.is_empty() { return bad }
+        }
+    } else { return method }
+    if row.is_empty() { return missing }
+    pg_response(200,row)
+}

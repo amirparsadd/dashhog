@@ -1,0 +1,140 @@
+name: DashHog release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+            checksum: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+            checksum: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+          - runner: macos-15
+            platform: macos-arm64
+            checksum: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          CHECKSUM: ${{ matrix.checksum }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-$PLATFORM.tar.gz" -o blood.tar.gz
+          echo "$CHECKSUM  blood.tar.gz" | shasum -a 256 -c -
+          mkdir compiler
+          tar -xzf blood.tar.gz -C compiler
+          binary=$(find "$PWD/compiler" -type f -name blood -print -quit)
+          test -x "$binary"
+          dirname "$binary" >> "$GITHUB_PATH"
+      - run: sh tooling/release/build.sh
+      - run: sh tooling/release/test-install.sh
+      - uses: actions/setup-node@v4
+        if: matrix.platform == 'linux-x86_64'
+        with:
+          node-version: 24
+      - name: Verify release binary with PostgreSQL and ClickHouse, including restart and outages
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          npm ci --prefix verify
+          sh verify/clickhouse.sh build/release/dashhog-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dashhog-${{ matrix.platform }}
+          path: build/release/dashhog-${{ matrix.platform }}
+          if-no-files-found: error
+
+  package:
+    needs: native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dashhog-*
+          merge-multiple: true
+          path: dist
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.17.3
+      - name: Package Helm chart, installer and checksums
+        run: |
+          version=dev
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            version=$GITHUB_REF_NAME
+          fi
+          sh tooling/release/package.sh "$version"
+      - name: Check standalone deployment assets against the release image
+        working-directory: dist
+        env:
+          DASHHOG_TOKEN: phc_release_example
+          DASHHOG_ADMIN_TOKEN: admin_example
+          DASHHOG_POSTGRES_PASSWORD: postgres_example
+          DASHHOG_CLICKHOUSE_PASSWORD: clickhouse_example
+        run: |
+          version=v0.0.0-dev
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then version=$GITHUB_REF_NAME; fi
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$version"
+          docker compose -f compose.yaml -f redis.yaml -f kafka.yaml config --format json |
+            jq -e --arg image "$image" '
+              .services.dashhog.image == $image and
+              .services["kafka-worker"].image == $image and
+              all(.services[]; has("build") | not)'
+          helm template smoke dashhog-*.tgz --set kafka.brokers=kafka:9092 > "$RUNNER_TEMP/chart.yaml"
+          grep -Fq "image: \"$image\"" "$RUNNER_TEMP/chart.yaml"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/
+
+  images:
+    needs: package
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/packages.yml
+
+  publish:
+    needs: images
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.17.3
+      - name: Publish chart and GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          helm push dist/dashhog-*.tgz "oci://$image/charts"
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+          mkdir downloaded
+          gh release download "$GITHUB_REF_NAME" --dir downloaded
+          (cd downloaded && sha256sum -c SHA256SUMS)

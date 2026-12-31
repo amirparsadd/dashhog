@@ -1,0 +1,164 @@
+namespace dashhog
+
+// DashboardsViewSet and InsightViewSet from verify/posthog.rev. server.blood
+// normalizes both URL families only after selecting the authenticated team.
+priv fn dashboard_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len() < 5 || parts[1] != "api" || (parts[2] != "projects" && parts[2] != "environments") || parts[3] != "1" { return .None }
+    let resource = parts[4]
+    if resource != "dashboards" && resource != "dashboard_tiles" && resource != "insights" { return .None }
+    let bad = PgResponse { status: 400, body: r#"{"detail":"Invalid request."}"# }
+    let missing = PgResponse { status: 404, body: r#"{"detail":"Not found."}"# }
+    let lookup = if parts.len() > 5 { parts[5].clone() } else { "" }
+    let action = if parts.len() > 6 { parts[6].clone() } else { "" }
+    if parts.len() > 7 || (parts.len() > 5 && lookup.is_empty()) || (parts.len() == 7 && action.is_empty()) { return .Some(missing) }
+    if !action.is_empty() {
+        let actions: Vec<str> = ["add_insight","create_text_tile","update_text_tile","delete_tile","move_tile","copy_tile","run_insights"]
+        if resource != "dashboards" || !actions.contains(action) { return .Some(missing) }
+    }
+    let method = req.method
+    let team = server.team_id
+    let scope = server.instance.team
+    let org = server.instance.org
+    if method == "GET" && (action.is_empty() || action == "run_insights") {
+        if lookup.is_empty() { return dashboard_list(server,req,parts[2],resource)? }
+        let statement = if resource == "insights" {
+            "SELECT doc FROM dashhog.saved_insights WHERE team_id=$$1 AND NOT deleted AND (id::text=$$4 OR doc->>'short_id'=$$4)"
+        } else if resource == "dashboard_tiles" {
+            "SELECT doc FROM dashhog.dashboard_tiles WHERE team_id=$$1 AND id::text=$$4"
+        } else {
+            "SELECT doc FROM dashhog.dashboard_details WHERE team_id=$$1 AND NOT deleted AND id::text=$$4"
+        }
+        let body = pg_query(server.pg, """
+            $statement AND EXISTS(SELECT FROM dashhog.posthog_team WHERE id=$$1 AND uuid=$$2 AND organization_id=$$3)
+            ORDER BY (id::text=$$4) DESC LIMIT 1
+        """, ["$team",scope.clone(),org.clone(),lookup])?
+        if body.is_empty() { return .Some(missing) }
+        if action == "run_insights" { return dashboard_run(server,req.query,body)? }
+        if resource == "insights" && !req.query.is_empty() { return saved_insight_detail(server,req.query,body)? }
+        return pg_response(200,body)
+    }
+    let create = lookup.is_empty() && resource != "dashboard_tiles" && method == "POST"
+    let bulk = (lookup == "bulk_delete" && resource != "dashboard_tiles") || (lookup == "bulk_restore" && resource == "insights")
+    let edit = !lookup.is_empty() && action.is_empty() && (method == "PATCH" || method == "PUT" || (method == "DELETE" && resource == "dashboard_tiles"))
+    let invoke = !action.is_empty() && action != "run_insights" && (method == "POST" || (method == "PATCH" && action == "move_tile"))
+    if (!create && !edit && !invoke && !bulk) || (bulk && method != "POST") { return pg_response(405,r#"{"detail":"Method not allowed."}"#) }
+    let payload = if method == "DELETE" { r#"{"deleted":true}"# } else { req.body.clone() }
+    let changes = std.json.Value.parse(payload) ?? return .Some(bad)
+    if !changes.is_object() || payload.contains("\\u0000") { return .Some(bad) }
+    if changes.get_view("tags") is .Some(tags) {
+        if !tags.is_array() { return .Some(bad) }
+        for i in 0..tags.len() {
+            if !(tags.at(i) ?? .Null).is_str() { return .Some(bad) }
+        }
+    }
+    if bulk {
+        let ids = trend_field(changes,"ids")
+        let maximum: u64 = if resource == "dashboards" { 100 } else { 1000 }
+        if !dashboard_ids(ids) || ids.len() == 0 || ids.len() > maximum { return .Some(bad) }
+    } else if resource == "insights" {
+        let query = trend_field(changes,"query")
+        if query.is_null() || (query.is_object() && query.len() == 0) {
+            if !trend_field(changes,"filters").is_null() {
+                return pg_response(403,r#"{"detail":"Creating or updating insights with legacy filters is not available for this user. Send a query object instead."}"#)
+            }
+            if create || changes.get_view("query") is .Some(_) {
+                return pg_response(400,r#"{"detail":"An insight needs a query."}"#)
+            }
+        } else if !query.is_object() { return .Some(bad) }
+        if changes.get_view("dashboards") is .Some(ids) {
+            if !dashboard_ids(ids) { return .Some(bad) }
+        }
+    }
+    let answer = pg_query(server.pg,"SELECT dashhog.write_dashboard($$1,$$2,$$3,$$4,$$5,$$6,$$7)",
+        ["$team",scope.clone(),org.clone(),resource.clone(),lookup,action.clone(),payload])?
+    let row = std.json.Value.parse(answer) ?? fail std.Malformed { at: 0 }
+    if row.get_view("detail") is .Some(_) { return pg_response(trend_field(row,"status").as_u64() ?? 400,answer) }
+    if method == "DELETE" || action == "delete_tile" { return pg_response(204,"") }
+    pg_response(if create || action == "create_text_tile" { 201 } else { 200 },answer)
+}
+
+priv fn dashboard_ids(ids: std.json.Value) -> bool {
+    if !ids.is_array() { return false }
+    for i in 0..ids.len() {
+        let id = ids.at(i) ?? return false
+        let n = id.as_u64() ?? std.text.parse_u64(id.as_str() ?? "") ?? 0
+        if n == 0 || n > 9223372036854775807 { return false }
+    }
+    true
+}
+
+priv fn dashboard_list(server: Server, req: Request, family: str, resource: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let query = req.query
+    let limit = std.text.parse_u64(pg_filter(query,"limit")) ?? 100
+    let offset = std.text.parse_u64(pg_filter(query,"offset")) ?? 0
+    if limit == 0 || limit > 1000 || offset > 2147483647 { return pg_response(400,"{}") }
+    let team = server.team_id
+    let url = "/api/$family/$team/$resource/?"
+    for pair in query.split("&") {
+        if !pair.is_empty() && !pair.starts_with("offset=") && !pair.starts_with("limit=") { url.push("$pair&") }
+    }
+    url.push("limit=$limit&offset=")
+    let search = pg_filter(query,"search")
+    let short = pg_filter(query,"short_id")
+    let pinned = pg_filter(query,"pinned") == "true"
+    let saved = pg_filter(query,"saved")
+    let favorite = false
+    let tags: Vec<str> = []
+    for pair in query.split("&") {
+        if pair == "favorited" || pair.starts_with("favorited=") { favorite = true }
+        if pair.starts_with("tags=") {
+            let raw = pg_filter(pair,"tags")
+            if raw.trim().starts_with("[") {
+                let names = std.json.decode<Vec<str>>(raw) ?? return pg_response(400,"{}")
+                for name in names { tags.push(name.clone()) }
+            } else if !raw.is_empty() { tags.push(raw) }
+        }
+    }
+    let ids = pg_filter(query,"dashboards")
+    if ids.is_empty() { ids = "[]" }
+    if !dashboard_ids(std.json.Value.parse(ids) ?? .Null) { return pg_response(400,"{}") }
+    let mode = pg_filter(query,"creation_mode")
+    let dashboard = pg_filter(query,"dashboard_id")
+    let order = if resource == "insights" { pg_filter(query,"order") } else { pg_filter(query,"ordering") }
+    let records = if resource == "insights" {
+        "SELECT id,doc FROM dashhog.saved_insights WHERE team_id=$$1 AND NOT deleted"
+    } else if resource == "dashboard_tiles" {
+        "SELECT id,doc || jsonb_build_object('dashboard_id',dashboard_id) doc FROM dashhog.dashboard_tiles WHERE team_id=$$1"
+    } else {
+        "SELECT id,doc FROM dashhog.dashboard_records WHERE team_id=$$1 AND NOT deleted"
+    }
+    let result = pg_query(server.pg, """
+        WITH entries AS ($records), matches AS (
+            SELECT doc,row_number() OVER (ORDER BY
+                CASE WHEN $$15='name' THEN doc->>'name' END,
+                CASE WHEN $$15='-name' THEN doc->>'name' END DESC,
+                CASE WHEN $$15='created_at' THEN doc->>'created_at' END,
+                CASE WHEN $$15='-created_at' THEN doc->>'created_at' END DESC,
+                CASE WHEN $$15='last_modified_at' THEN doc->>'last_modified_at' END,
+                doc->>'last_modified_at' DESC,doc->>'pinned' DESC,
+                CASE WHEN doc ? 'pinned' THEN doc->>'name' END,
+                CASE WHEN doc ? 'pinned' THEN id END,id DESC) pos
+            FROM entries WHERE EXISTS(SELECT FROM dashhog.posthog_team WHERE id=$$1 AND uuid=$$2 AND organization_id=$$3)
+              AND ($$7='' OR strpos(lower(concat_ws(' ',doc->>'name',doc->>'derived_name',doc->>'description',doc->>'tags')),lower($$7))>0)
+              AND ($$8='' OR doc->>'short_id'=$$8)
+              AND (NOT $$9::boolean OR doc->>'pinned'='true')
+              AND ($$10='' OR CASE WHEN $$10 IN ('true','1') THEN doc->>'saved'='true' OR doc->'dashboards'<>'[]' ELSE doc->>'saved'='false' END)
+              AND (NOT $$11::boolean OR doc->>'favorited'='true')
+              AND NOT EXISTS (SELECT FROM jsonb_array_elements_text($$12::jsonb) n WHERE NOT (doc->'dashboards' @> to_jsonb(n.value::bigint)))
+              AND (($$13='' AND coalesce(doc->>'creation_mode','')<>'unlisted') OR doc->>'creation_mode'=$$13)
+              AND ($$14='' OR doc->>'dashboard_id'=$$14)
+              AND ($$16::jsonb='[]' OR EXISTS (
+                  SELECT FROM jsonb_array_elements_text(doc->'tags') t
+                  JOIN jsonb_array_elements_text($$16::jsonb) q ON lower(t.value)=lower(q.value)))
+        )
+        SELECT jsonb_build_object('count',count(*),
+            'next',CASE WHEN count(*)>$$4::bigint+$$5::bigint THEN $$6::text || ($$4+$$5)::text END,
+            'previous',CASE WHEN $$5>0 THEN $$6 || greatest($$5-$$4,0)::text END,
+            'results',coalesce(jsonb_agg(doc ORDER BY pos) FILTER (WHERE pos>$$5 AND pos<=$$4+$$5),'[]'))
+        FROM matches
+    """, ["$team",server.instance.team.clone(),server.instance.org.clone(),"$limit","$offset",url,
+        search,short,"$pinned",saved,"$favorite",ids,mode,dashboard,order,std.json.encode(tags)])?
+    pg_response(200,result)
+}

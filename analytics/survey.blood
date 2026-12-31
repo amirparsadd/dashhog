@@ -1,0 +1,141 @@
+namespace dashhog
+
+// products/surveys/backend/api/survey.py: SurveySerializerCreateUpdateOnly,
+// SurveyViewSet and SurveyAPISerializer. Keep owned flag changes atomic.
+priv fn survey_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+    BEGIN;
+    SET LOCAL search_path=dashhog;
+    DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,6); END $$lock$$;
+    CREATE TABLE IF NOT EXISTS surveys (
+        team uuid NOT NULL REFERENCES posthog_team(uuid), id uuid DEFAULT gen_random_uuid(),
+        doc jsonb NOT NULL, owned_flag bigint REFERENCES posthog_featureflag,
+        PRIMARY KEY(team,id)
+    );
+    ALTER TABLE surveys ADD COLUMN IF NOT EXISTS internal_flag bigint REFERENCES posthog_featureflag;
+    CREATE UNIQUE INDEX IF NOT EXISTS surveys_unique_name ON surveys(team,(doc->>'name'));
+    CREATE TABLE IF NOT EXISTS survey_archive (
+        team uuid, survey uuid, response uuid, PRIMARY KEY(team,survey,response),
+        FOREIGN KEY(team,survey) REFERENCES surveys(team,id) ON DELETE CASCADE
+    );
+    CREATE OR REPLACE VIEW survey_details AS
+    SELECT s.team,s.id,s.doc || jsonb_build_object('linked_flag',l.id,'targeting_flag',f.id,'internal_targeting_flag',a.id,
+      'feature_flag_keys',jsonb_build_array(
+        jsonb_build_object('key','linked_flag_key','value',l.key),
+        jsonb_build_object('key','targeting_flag_key','value',f.key),
+        jsonb_build_object('key','internal_targeting_flag_key','value',a.key),
+        jsonb_build_object('key','internal_response_sampling_flag_key','value',null))) AS doc,
+      l.key linked_key,f.key target_key,a.key internal_key
+    FROM surveys s JOIN posthog_team t ON s.team=t.uuid
+    LEFT JOIN posthog_featureflag a ON a.team_id=t.id AND a.id=s.internal_flag AND NOT a.deleted
+    LEFT JOIN posthog_featureflag l ON l.team_id=t.id AND l.id::text=s.doc->>'linked_flag_id' AND NOT l.deleted
+    LEFT JOIN posthog_featureflag f ON f.team_id=t.id AND f.id=s.owned_flag AND NOT f.deleted;
+    CREATE OR REPLACE FUNCTION survey_write(scope uuid,lookup text,op text,p jsonb)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog AS $$survey$$
+    DECLARE iid bigint; props jsonb; groups_doc jsonb; days text; sid uuid; d jsonb; tid bigint; fid bigint; q jsonb; qs jsonb='[]'; new_filters jsonb; running boolean;
+    BEGIN
+      SELECT id INTO STRICT tid FROM posthog_team WHERE uuid=scope;
+      IF op='create' THEN
+        sid=gen_random_uuid();
+        d='{"schedule":"once","description":"","archived":false,"questions":[],"start_date":null,"end_date":null,
+          "conditions":null,"appearance":null,"linked_flag_id":null,"responses_limit":null,"enable_partial_responses":false,
+          "enable_iframe_embedding":false,"current_iteration":null,"current_iteration_start_date":null,"translations":null}'::jsonb
+          || jsonb_build_object('id',sid,'created_at',now(),'created_by',jsonb_build_object('id',1));
+      ELSE
+        SELECT id,doc,owned_flag,internal_flag INTO sid,d,fid,iid FROM surveys WHERE team=scope AND id::text=lookup FOR UPDATE;
+        IF NOT FOUND THEN RETURN '{"status":404,"detail":"Not found."}'; END IF;
+      END IF;
+      IF op='delete' THEN
+        UPDATE posthog_featureflag SET active=false,deleted=true WHERE team_id=tid AND id IN (fid,iid);
+        DELETE FROM surveys WHERE team=scope AND id=sid;
+        RETURN '{}';
+      ELSIF op IN ('launch','stop') THEN
+        IF (d->>'archived')::boolean THEN RETURN '{"detail":"Cannot launch or stop an archived survey."}'; END IF;
+        IF op='launch' THEN
+          IF (d->>'end_date')::timestamptz<=now() THEN RETURN '{"detail":"Cannot launch a survey with end_date in the past. Extend the end_date first."}'; END IF;
+          d=d||jsonb_build_object('start_date',least(now(),(d->>'start_date')::timestamptz));
+        ELSE
+          d=d||jsonb_build_object('end_date',least(now(),(d->>'end_date')::timestamptz));
+        END IF;
+      ELSE
+        new_filters=p->'targeting_flag_filters';
+        SELECT d||coalesce(jsonb_object_agg(key,value),'{}') INTO d FROM jsonb_each(p)
+          WHERE key IN ('name','description','type','schedule','questions','conditions','appearance','start_date','end_date',
+          'archived','linked_flag_id','responses_limit','enable_partial_responses','enable_iframe_embedding','translations',
+          'base_language','iteration_count','iteration_frequency_days','repeat_until_stopped','form_content');
+        IF coalesce(trim(d->>'name'),'')='' OR jsonb_typeof(d->'name')!='string'
+          OR coalesce(d->>'type','') NOT IN ('popover','api','widget','external_survey')
+          OR coalesce(d->>'schedule','') NOT IN ('once','always','recurring')
+          OR jsonb_typeof(d->'archived')!='boolean' OR jsonb_typeof(d->'questions') NOT IN ('array','null')
+          OR jsonb_typeof(d->'conditions') NOT IN ('object','null') OR jsonb_typeof(d->'appearance') NOT IN ('object','null')
+          OR jsonb_typeof(new_filters) NOT IN ('object','null') OR d::text ~* '<[!/a-z]|javascript[[:space:]]*:'
+          THEN RETURN '{"detail":"Invalid survey."}'; END IF;
+        IF EXISTS(SELECT FROM jsonb_array_elements(new_filters->'groups') g
+          WHERE coalesce((g->>'rollout_percentage')::numeric,100)=100 AND coalesce(g->'properties','[]')='[]')
+          THEN RETURN '{"detail":"User targeting rolls out to everyone."}'; END IF;
+        IF jsonb_typeof(d#>'{conditions,seenSurveyWaitPeriodInDays}') NOT IN ('number','null')
+          THEN RETURN '{"detail":"seenSurveyWaitPeriodInDays must be a number of days"}'; END IF;
+        IF coalesce(d#>>'{conditions,linkedFlagVariant}','')!='' THEN
+          IF d->>'linked_flag_id' IS NULL AND op='update' THEN d=d#-'{conditions,linkedFlagVariant}';
+          ELSIF d->>'linked_flag_id' IS NULL OR (d#>>'{conditions,linkedFlagVariant}'!='any' AND NOT EXISTS(
+            SELECT FROM posthog_featureflag f CROSS JOIN LATERAL jsonb_array_elements(f.filters#>'{multivariate,variants}') v
+            WHERE f.team_id=tid AND f.id::text=d->>'linked_flag_id' AND v->>'key'=d#>>'{conditions,linkedFlagVariant}'))
+            THEN RETURN '{"detail":"Invalid linked flag variant."}'; END IF;
+        END IF;
+        PERFORM (d->>'start_date')::timestamptz,(d->>'end_date')::timestamptz;
+        IF d->>'linked_flag_id' IS NOT NULL AND NOT EXISTS(SELECT FROM posthog_featureflag WHERE team_id=tid AND id::text=d->>'linked_flag_id' AND NOT deleted)
+          THEN RETURN '{"detail":"Feature Flag with this ID does not exist"}'; END IF;
+        IF jsonb_typeof(d->'questions')='array' THEN
+          FOR q IN SELECT value FROM jsonb_array_elements(d->'questions') LOOP
+            IF coalesce(q->>'question','')='' OR jsonb_typeof(q->'question')!='string'
+              THEN RETURN '{"detail":"Question text is required"}'; END IF;
+            IF q->>'descriptionContentType' NOT IN ('text','html') OR
+              (coalesce(q->>'link','')!='' AND q->>'link' !~* '^(https://[^/[:space:]]+|mailto:[^@[:space:]]+@[^@[:space:]]+)') OR
+              EXISTS(SELECT FROM jsonb_array_elements(q->'choices') c WHERE jsonb_typeof(c)!='string' OR trim(c#>>'{}')='')
+              THEN RETURN '{"detail":"Invalid survey question."}'; END IF;
+            IF coalesce(q->>'id','')='' THEN q=q||jsonb_build_object('id',gen_random_uuid()); END IF;
+            qs=qs||jsonb_build_array(q);
+          END LOOP;
+          d=jsonb_set(d,'{questions}',qs);
+        END IF;
+      END IF;
+      running=d->>'start_date' IS NOT NULL AND d->>'end_date' IS NULL AND NOT (d->>'archived')::boolean;
+      IF op='update' AND p->'remove_targeting_flag'='true' AND fid IS NOT NULL THEN
+        UPDATE posthog_featureflag SET active=false,deleted=true WHERE team_id=tid AND id=fid;
+        fid=null;
+      END IF;
+      IF new_filters IS NOT NULL AND new_filters NOT IN ('null','{}') AND fid IS NULL THEN
+        INSERT INTO posthog_featureflag(team_id,key,name,filters,active)
+        VALUES(tid,'survey-targeting-'||sid,'Targeting flag for survey '||(d->>'name'),new_filters,running) RETURNING id INTO fid;
+      ELSIF fid IS NOT NULL THEN
+        UPDATE posthog_featureflag SET active=running,filters=posthog_featureflag.filters||coalesce(nullif(new_filters,'null'),'{}'),
+          updated_at=now(),version=version+1 WHERE team_id=tid AND id=fid;
+      END IF;
+      -- build_internal_targeting_groups: neither dismissed nor responded, plus optional cooldown.
+      SELECT jsonb_agg(jsonb_build_object('type','person','key',k||sid,'operator','is_not_set','value','is_not_set'))
+        INTO props FROM unnest(ARRAY['$$survey_dismissed/','$$survey_responded/']) k;
+      days=d#>>'{conditions,seenSurveyWaitPeriodInDays}';
+      PERFORM days::float8;
+      SELECT jsonb_build_object('aggregation_group_type_index',null,'groups',jsonb_agg(
+        jsonb_build_object('variant','','rollout_percentage',100,'aggregation_group_type_index',null,
+          'properties',props||CASE WHEN coalesce(days::numeric,0)<=0 THEN '[]'::jsonb ELSE
+          jsonb_build_array(jsonb_build_object('type','person','key','$$survey_last_seen_date',
+            'operator',test,'value',CASE WHEN test='is_not_set' THEN test ELSE days||'d' END)) END)))
+      INTO groups_doc FROM unnest(ARRAY['is_not_set','is_date_before']) test
+        WHERE test='is_not_set' OR days::numeric>0;
+      IF iid IS NULL THEN
+        INSERT INTO posthog_featureflag(team_id,key,name,filters,active)
+        VALUES(tid,'survey-targeting-'||sid||'-custom','Targeting flag for survey '||(d->>'name'),groups_doc,running)
+        RETURNING id INTO iid;
+      ELSE
+        UPDATE posthog_featureflag SET active=running,filters=groups_doc,updated_at=now(),version=version+1
+          WHERE team_id=tid AND id=iid;
+      END IF;
+      INSERT INTO surveys VALUES(scope,sid,d,fid,iid) ON CONFLICT(team,id) DO UPDATE SET doc=d,owned_flag=fid,internal_flag=iid;
+      RETURN (SELECT doc FROM survey_details WHERE team=scope AND id=sid);
+    EXCEPTION WHEN unique_violation THEN RETURN '{"detail":"There is already a survey with this name."}';
+      WHEN data_exception THEN RETURN '{"detail":"Invalid survey value."}';
+    END $$survey$$;
+    COMMIT;
+    """,[])?
+}

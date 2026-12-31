@@ -1,0 +1,19 @@
+---
+title: DashHog documentation
+description: Set up self-hosted product analytics with DashHog, send your first event and measure how often a feature gets used.
+template: splash
+hero: {}
+prev: false
+next: false
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components'
+
+<CardGrid>
+  <LinkCard title="Docker Compose" description="Start DashHog, PostgreSQL and ClickHouse on one host." href="./docker/" />
+  <LinkCard title="Native binary" description="Use your own PostgreSQL and ClickHouse databases." href="./install/" />
+  <LinkCard title="Kubernetes" description="Configure persistent storage and credentials with Helm." href="./kubernetes/" />
+  <LinkCard title="Scaling and recovery" description="Add Redis or Kafka, measure the effect and test recovery." href="./scaling/" />
+</CardGrid>
+
+DashHog is an independent project built on [PostHog](https://github.com/PostHog/posthog). Keep your first installation private and try the examples with sample data.

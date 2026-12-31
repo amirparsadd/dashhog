@@ -1,0 +1,104 @@
+namespace dashhog
+
+// posthog/api/person.py PersonSerializer, MinimalPersonSerializer and
+// posthog/hogql_queries/serialized_actors.py get_serialized_people.
+priv fn person_api_schema() -> str {
+    """
+    CREATE OR REPLACE FUNCTION dashhog.person_ids(p posthog_person, cap integer) RETURNS text[]
+    LANGUAGE sql STABLE SET search_path = dashhog AS $$ids$$
+        SELECT ARRAY(SELECT distinct_id FROM posthog_persondistinctid
+            WHERE (team_id,person_id)=(p.team_id,p.id)
+            ORDER BY distinct_id ~* '^[a-f0-9]+(-[a-f0-9]+){4}$$',distinct_id LIMIT cap)
+    $$ids$$;
+
+    CREATE OR REPLACE FUNCTION dashhog.person_record(p posthog_person, mode text) RETURNS jsonb
+    LANGUAGE sql STABLE SET search_path = dashhog AS $$record$$
+        SELECT (to_jsonb(p)-'team_id'-'is_identified') || jsonb_build_object(
+            'name',coalesce(nullif(p.properties->>'email',''),nullif(p.properties->>'name',''),
+                nullif(p.properties->>'username',''),ids[1],p.id::text),'distinct_ids',ids)
+            || CASE WHEN mode='list' THEN jsonb_build_object('id',p.uuid,'type','person',
+                'is_identified',p.is_identified,'matched_recordings','[]'::jsonb,'value_at_data_point',null)
+                ELSE '{}'::jsonb END
+        FROM (SELECT person_ids(p,CASE mode WHEN 'list' THEN 1000 WHEN 'batch' THEN 10 END) ids) names
+    $$record$$;
+
+    CREATE OR REPLACE FUNCTION dashhog.person_matches(props jsonb, filters jsonb) RETURNS boolean
+    LANGUAGE plpgsql IMMUTABLE AS $$matches$$
+    DECLARE
+        f jsonb; actual jsonb; wanted jsonb; op text; hit boolean;
+    BEGIN
+        FOR f IN SELECT value FROM jsonb_array_elements(filters) LOOP
+            actual := props->(f->>'key');
+            wanted := f->'value';
+            op := coalesce(f->>'operator','exact');
+            IF op IN ('is_set','is_not_set') THEN
+                hit := actual IS NOT NULL AND actual<>'null'::jsonb;
+            ELSIF op IN ('gt','gte','lt','lte') THEN
+                IF jsonb_typeof(actual)<>'number' OR jsonb_typeof(wanted)<>'number' THEN RETURN false; END IF;
+                hit := CASE op WHEN 'gt' THEN actual>wanted WHEN 'gte' THEN actual>=wanted
+                    WHEN 'lt' THEN actual<wanted ELSE actual<=wanted END;
+            ELSE
+                SELECT EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(wanted)='array'
+                    THEN wanted ELSE jsonb_build_array(wanted) END) v WHERE
+                    CASE WHEN op IN ('icontains','not_icontains')
+                        THEN strpos(lower(actual #>> '{}'),lower(v #>> '{}'))>0
+                        ELSE actual=v OR actual #>> '{}' = v #>> '{}' END) INTO hit;
+            END IF;
+            IF coalesce(hit,false) = (op IN ('is_not_set','is_not','not_icontains')) THEN RETURN false; END IF;
+        END LOOP;
+        RETURN true;
+    END $$matches$$;
+
+    CREATE OR REPLACE FUNCTION dashhog.person_edit(scope uuid, ref text, action text, data jsonb)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path = dashhog AS $$edit$$
+    DECLARE
+        tid bigint; p posthog_person; ids text[]; selected text[]; keep text; did text; new_id bigint;
+        affected integer; bad jsonb := '{"detail":"Invalid person request.","status":400}';
+    BEGIN
+        SELECT id INTO STRICT tid FROM posthog_team WHERE uuid=scope;
+        PERFORM pg_advisory_xact_lock(hashtextextended('person:' || scope::text,0));
+        IF action='bulk_delete' THEN
+            DELETE FROM posthog_person target WHERE target.team_id=tid AND
+                (target.uuid IN (SELECT value::uuid FROM jsonb_array_elements_text(data->'ids'))
+                 OR target.id IN (SELECT person_id FROM posthog_persondistinctid WHERE team_id=tid
+                    AND distinct_id IN (SELECT jsonb_array_elements_text(data->'distinct_ids'))));
+            GET DIAGNOSTICS affected = ROW_COUNT;
+            RETURN jsonb_build_object('persons_found',affected,'persons_deleted',affected,
+                'persons_queued_for_deletion',0,'events_queued_for_deletion',false,
+                'recordings_queued_for_deletion',false,'deletion_errors','[]'::jsonb);
+        END IF;
+        IF ref ~ '^[0-9]+$$' THEN
+            SELECT * INTO p FROM posthog_person WHERE team_id=tid AND id=ref::bigint;
+        ELSE
+            SELECT * INTO p FROM posthog_person WHERE team_id=tid AND uuid=ref::uuid;
+        END IF;
+        IF NOT FOUND THEN RETURN '{"detail":"Person not found.","status":404}'; END IF;
+        IF action='delete' THEN
+            DELETE FROM posthog_person WHERE team_id=tid AND id=p.id;
+        ELSIF action='update_property' THEN
+            IF octet_length(data::text)>900000 THEN RETURN bad; END IF;
+            UPDATE posthog_person SET properties=properties || data WHERE team_id=tid AND id=p.id;
+        ELSIF action='delete_property' THEN
+            UPDATE posthog_person SET properties=properties - ARRAY(SELECT jsonb_array_elements_text(data))
+                WHERE team_id=tid AND id=p.id;
+        ELSIF action='split' THEN
+            ids := person_ids(p,null);
+            IF data ? 'distinct_ids_to_split' THEN
+                selected := ARRAY(SELECT DISTINCT jsonb_array_elements_text(data->'distinct_ids_to_split'));
+                IF NOT selected <@ ids OR ids <@ selected THEN RETURN bad; END IF;
+            ELSE
+                keep := coalesce(data->>'main_distinct_id',ids[1]);
+                IF NOT keep=ANY(ids) THEN RETURN bad; END IF;
+                selected := array_remove(ids,keep);
+            END IF;
+            FOREACH did IN ARRAY selected LOOP
+                INSERT INTO posthog_person(team_id,created_at) VALUES(tid,now()) RETURNING id INTO new_id;
+                UPDATE posthog_persondistinctid SET person_id=new_id
+                    WHERE team_id=tid AND person_id=p.id AND distinct_id=did;
+            END LOOP;
+        ELSE RETURN bad;
+        END IF;
+        RETURN '{"success":true}';
+    END $$edit$$;
+    """
+}

@@ -1,0 +1,35 @@
+/* Target the inline art in @posthog/brand 0.17.7. Keep the SVG, layout and handlers. */
+svg:has(> g[clip-path^="url(#logo-landscape-"]),
+svg:has(> g[clip-path^="url(#logo-portrait-"]) {
+    --dashhog-art: url("./dashhog.svg");
+}
+
+svg[viewBox="0 0 52 28"]:has(> [data-logo-part="head"]) {
+    --dashhog-art: url("./mark.svg");
+}
+
+svg:has(> g[clip-path^="url(#logo-landscape-"]),
+svg:has(> g[clip-path^="url(#logo-portrait-"]),
+svg[viewBox="0 0 52 28"]:has(> [data-logo-part="head"]) {
+    background: var(--dashhog-art) center / contain no-repeat;
+
+    > g {
+        opacity: 0;
+    }
+}
+
+[theme="dark"] svg:has(> g[clip-path^="url(#logo-landscape-"]),
+[theme="dark"] svg:has(> g[clip-path^="url(#logo-portrait-"]) {
+    --dashhog-art: url("./dashhog-dark.svg");
+}
+
+html .Preloader__inner {
+    border-color: #30082944;
+    border-top-color: #300829;
+}
+
+[theme="dark"] .Preloader__inner,
+[data-boot-theme="dark"] .Preloader__inner {
+    border-color: #c5f50044;
+    border-top-color: #c5f500;
+}

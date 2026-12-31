@@ -1,0 +1,222 @@
+namespace dashhog
+
+// rust/capture/src/v1/context.rs and analytics/{types,response}.rs.
+// Keep the first occurrence of each UUID in wire order and report later
+// duplicates on that entry. A bad UUID rejects the whole batch.
+priv fn capture_v1(req: Request, token: str, ai: bool, mut events: str, mut response: str) -> u64 needs { std.sys.Clock } {
+    let auth = req.headers.get("authorization") ?? return 401
+    if !auth.starts_with("Bearer ") { return 400 }
+    let key = auth[7..]
+    if !valid_capture_token(key) { return 401 }
+    let content = req.headers.get("content-type") ?? return 400
+    if content.split(";")[0].trim() != "application/json" { return 415 }
+    let encoding = req.headers.get("content-encoding") ?? "identity"
+    if encoding != "identity" && encoding != "gzip" { return 415 }
+    let sdk = req.headers.get("posthog-sdk-info") ?? return 400
+    if !sdk.contains("/") || (req.headers.get("user-agent") ?? "").is_empty() { return 400 }
+    let attempt = std.text.parse_u64(req.headers.get("posthog-attempt") ?? "") ?? return 400
+    if attempt == 0 { return 400 }
+    let _ = std.Uuid.parse(req.headers.get("posthog-request-id") ?? "") ?? return 400
+    let sent = req.headers.get("posthog-request-timestamp") ?? return 400
+    let _ = std.time.parse_rfc3339(sent) ?? return 400
+    let body = std.json.Value.parse(req.body) ?? return 400
+    let _ = std.time.parse_rfc3339(field(body, "created_at")) ?? return 400
+    let batch = body.get("batch") ?? return 400
+    if !batch.is_array() || batch.len() == 0 { return 400 }
+    let duplicates: Map<str, u64> = Map.new()
+    let entries: Vec<u64> = []
+    for i in 0..batch.len() {
+        let raw = batch.at(i) ?? return 400
+        let uuid = (std.Uuid.parse(field(raw, "uuid").trim()) ?? return 400).text()
+        if (try duplicates.get(uuid)) is .Ok(n) {
+            duplicates.insert(uuid.clone(), n + 1)
+        } else {
+            duplicates.insert(uuid.clone(), 0)
+            entries.push(i)
+        }
+    }
+    let now = std.sys.Clock.wall()
+    response = "{\"results\":{"
+    for i in entries {
+        let raw = batch.at(i) ?? return 400
+        let uuid = (std.Uuid.parse(field(raw, "uuid").trim()) ?? return 400).text()
+        let event = field(raw, "event")
+        let distinct_id = field(raw, "distinct_id").trim().clone()
+        let properties = raw.get("properties") ?? std.json.Value.parse("{}") ?? .Null
+        let options = raw.get("options") ?? std.json.Value.parse("{}") ?? .Null
+        let reason = if key != token { "" }
+            else if event == "$$performance_event" { "dropped_performance_event" }
+            else if event.is_empty() { "missing_event_name" }
+            else if event.len() > 200 { "event_name_too_long" }
+            else if distinct_id.is_empty() { "missing_distinct_id" }
+            else if distinct_id.len() > 200 { "distinct_id_too_large" }
+            else if (try std.time.parse_rfc3339(field(raw, "timestamp"))) is .Err(_) { "invalid_event_timestamp" }
+            else if !properties.is_object() || !valid_person_fields(raw) { "malformed_event_properties" }
+            else if !valid_v1_options(options) { "invalid_options" }
+            else if ai && !event.starts_with("$$ai_") { "misrouted_event" }
+            else { "" }
+        if i != 0 { response.push(",") }
+        response.push("\"$uuid\":{")
+        if reason.is_empty() {
+            response.push("\"result\":\"ok\"")
+            if key == token {
+                let illegal = illegal_distinct_id(distinct_id)
+                properties = v1_properties(raw, properties, options, sdk, illegal)
+                properties = capture_properties(raw, properties, event)
+                if illegal {
+                    response.push(",\"details\":\"person_processing_disabled\"")
+                }
+                let ignore = (v1_flag(options.get("disable_skew_correction") ?? .Null) ?? .None) ?? false
+                let timestamp = event_time(raw, if ignore { "" } else { sent }, now)
+                events.push(std.json.encode(Captured { uuid: uuid.clone(), timestamp, properties, event, distinct_id }))
+                events.push("\n")
+            }
+        } else {
+            response.push("\"result\":\"drop\",\"details\":\"$reason\"")
+        }
+        let count = duplicates.get(uuid) ?? 0
+        if count > 0 { response.push(",\"duplicates_dropped\":$count") }
+        response.push("}")
+    }
+    response.push("}}")
+    200
+}
+
+
+// rust/capture/src/v1/analytics/constants.rs ILLEGAL_DISTINCT_IDS
+priv fn illegal_distinct_id(id: str) -> bool {
+    let ids: Vec<str> = [
+        "0", "00000000-0000-0000-0000-000000000000", "[object object]",
+        "anonymous", "anonymous-user", "backend", "distinct_id", "distinctid",
+        "email", "false", "guest", "id", "nan", "none", "not_authenticated",
+        "null", "system", "true", "undefined", "user"
+    ]
+    ids.contains(std.text.ascii_lower_str(id))
+}
+
+test "capture v1 disables processing for upstream illegal distinct IDs" {
+    assert illegal_distinct_id("ANONYMOUS")
+    assert illegal_distinct_id("[object Object]")
+    assert !illegal_distinct_id("test-user-1")
+}
+
+// rust/capture/src/v1/analytics/types.rs coerce_bool, parse_bool_str and
+// RawOptions::validate distinguish missing values from malformed flags.
+priv fn v1_flag(input: std.json.Value) -> Option<bool> fails { std.Malformed } {
+    if input.is_null() { return .None }
+    if input.as_bool() is .Some(b) { return .Some(b) }
+    if input.as_f64() is .Some(n) { return .Some(n != 0.0) }
+    let raw = input.as_str() ?? fail std.Malformed { at: 0 }
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.is_empty() { return .None }
+    if s == "true" || s == "t" || s == "yes" || s == "y" || s == "on" { return .Some(true) }
+    if s == "false" || s == "f" || s == "no" || s == "n" || s == "off" { return .Some(false) }
+    let n = std.num.parse_f64(s)?
+    if !std.f64.is_finite(n) { fail std.Malformed { at: 0 } }
+    .Some(n != 0.0)
+}
+
+priv fn valid_v1_options(options: std.json.Value) -> bool {
+    if options.is_null() { return true }
+    if !options.is_object() { return false }
+    let keys: Vec<str> = ["disable_skew_correction", "process_person_profile", "cookieless_mode"]
+    for key in keys {
+        if (try v1_flag(options.get(key) ?? .Null)) is .Err(_) { return false }
+    }
+    let tour = options.get("product_tour_id") ?? .Null
+    tour.is_null() || tour.as_str() is .Some(_) || tour.as_i64() is .Some(_) || tour.as_u64() is .Some(_)
+}
+
+test "capture v1 option coercion follows upstream Rust" {
+    assert v1_flag(.Str { value: " Yes " })? == .Some(true)
+    assert v1_flag(.Str { value: "0" })? == .Some(false)
+    assert v1_flag(.Str { value: "  " })? == .None
+    assert !valid_v1_options(std.json.Value.parse("{\"product_tour_id\":false}")?)
+    assert !valid_v1_options(std.json.Value.parse("{\"cookieless_mode\":\"nan\"}")?)
+    assert valid_v1_options(std.json.Value.parse("{\"cookieless_mode\":1,\"product_tour_id\":123}")?)
+}
+
+// nodejs/src/ingestion/common/steps/event-preprocessing/parse-kafka-message.ts
+// CAPTURE_OPTION_OVERRIDES. Apply trusted options after reading properties.
+// This server has no AI gateway verifier, so never accept client attestations.
+priv fn v1_properties(raw: std.json.Value, props: std.json.Value, options: std.json.Value, sdk: str, illegal: bool) -> std.json.Value {
+    let patch = std.json.object()
+    for name in ["session_id", "window_id"] {
+        let v = raw.get(name) ?? .Null
+        if v.as_str() is .Some(_) { patch.push("$$$name", v) }
+    }
+    for name in ["cookieless_mode", "disable_skew_correction", "process_person_profile"] {
+        let flag = v1_flag(options.get(name) ?? .Null) ?? .None
+        let key = if name == "disable_skew_correction" { "$$ignore_sent_at" } else { "$$$name" }
+        if name == "process_person_profile" && illegal {
+            patch.push(key, .Bool { value: false })
+        } else if flag is .Some(b) { patch.push(key, .Bool { value: b }) }
+    }
+    let tour = options.get("product_tour_id") ?? .Null
+    if !tour.is_null() {
+        let text = tour.as_str() ?? tour.encode()
+        if !text.trim().is_empty() { patch.push("$$product_tour_id", .Str { value: text }) }
+    }
+    let parts = sdk.split("/")
+    if parts.len() > 1 && sdk.len() <= 200 {
+        let version = parts[parts.len() - 1].trim()
+        let lib = sdk[0..sdk.len() - parts[parts.len() - 1].len() - 1].trim()
+        let existing = field(props, "$$lib")
+        if !version.is_empty() && !lib.is_empty() {
+            if existing.trim().is_empty() {
+                patch.push("$$lib", .Str { value: lib.clone() })
+                patch.push("$$lib_version", .Str { value: version.clone() })
+            } else if existing == lib && field(props, "$$lib_version").trim().is_empty() {
+                patch.push("$$lib_version", .Str { value: version.clone() })
+            }
+        }
+    }
+    let changes = patch.finish()
+    let output = std.json.object()
+    let ai = field(raw, "event").starts_with("$$ai_")
+    if props is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if ai && keys[i].starts_with("$$ai_gateway") { continue }
+            if changes.get_view(keys[i]) is .None { output.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    if changes is .Object { keys, values } {
+        for i in 0..keys.len() { output.push(keys[i].clone(), values[i].clone()) }
+    }
+    output.finish()
+}
+
+test "capture options override event properties and preserve the original SDK" {
+    let raw = std.json.Value.parse(r#"{"event":"$ai_generation","session_id":"abc"}"#)?
+    let props = std.json.Value.parse(r#"{"$session_id":"forged","$lib":"web","$lib_version":"1","$ai_gateway_verified":true}"#)?
+    let opts = std.json.Value.parse(r#"{"cookieless_mode":"yes","disable_skew_correction":1,"product_tour_id":3}"#)?
+    let result = v1_properties(raw, props, opts, "node/2", true)
+    assert field(result, "$$session_id") == "abc"
+    assert field(result, "$$lib") == "web"
+    assert field(result, "$$lib_version") == "1"
+    assert field(result, "$$product_tour_id") == "3"
+    assert result.get_view("$$ai_gateway_verified") is .None
+    assert (result.get("$$cookieless_mode") ?? .Null).as_bool() == .Some(true)
+    assert (result.get("$$ignore_sent_at") ?? .Null).as_bool() == .Some(true)
+    assert (result.get("$$process_person_profile") ?? .Null).as_bool() == .Some(false)
+}
+
+// rust/capture/src/token.rs validate_token permits legacy project tokens.
+priv fn valid_capture_token(token: str) -> bool {
+    if token.is_empty() || token.len() > 64 || token.contains("\u{0}") { return false }
+    for i in 0..token.len() {
+        if token.byte(i) > 127 { return false }
+    }
+    for prefix in ["phx_", "phs_", "pha_", "phr_", "phh_", "phe_"] {
+        if token.starts_with(prefix) { return false }
+    }
+    true
+}
+
+test "capture refuses PostHog secrets and accepts legacy token shapes" {
+    assert valid_capture_token("legacy")
+    assert !valid_capture_token("phx_private")
+    assert !valid_capture_token("phs_private")
+    assert !valid_capture_token("a\u{0}b")
+    assert !valid_capture_token("é")
+}

@@ -1,0 +1,100 @@
+services:
+  dashhog:
+    image: ${DASHHOG_IMAGE:-ghcr.io/amirparsadd/dashhog:main}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${DASHHOG_PORT:-8000}:${DASHHOG_PORT:-8000}"
+    environment:
+      DASHHOG_BIND: 0.0.0.0
+      DASHHOG_PORT: "${DASHHOG_PORT:-8000}"
+      DASHHOG_POSTGRES_PASSWORD: ${DASHHOG_POSTGRES_PASSWORD:?Set a PostgreSQL password}
+      DASHHOG_WEB: /opt/dashhog/frontend
+      DASHHOG_TOKEN: ${DASHHOG_TOKEN:?Set the project ingestion token}
+      DASHHOG_ADMIN_TOKEN: ${DASHHOG_ADMIN_TOKEN:?Set a separate administrator token}
+      DASHHOG_CLICKHOUSE_HOST: clickhouse
+      DASHHOG_CLICKHOUSE_PORT: "8123"
+      DASHHOG_CLICKHOUSE_DATABASE: dashhog
+      DASHHOG_CLICKHOUSE_USER: dashhog
+      DASHHOG_CLICKHOUSE_PASSWORD: ${DASHHOG_CLICKHOUSE_PASSWORD:?Set a ClickHouse password}
+    networks: [default, storage]
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--noproxy", "*", "--max-time", "4", "http://127.0.0.1:${DASHHOG_PORT:-8000}/_ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: dashhog
+      POSTGRES_PASSWORD: ${DASHHOG_POSTGRES_PASSWORD:?Set a PostgreSQL password}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    configs:
+      - source: postgres-init
+        target: /docker-entrypoint-initdb.d/dashhog.sql
+    networks: [storage]
+    user: "70:70"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD-SHELL", 'PGPASSWORD="$$POSTGRES_PASSWORD" psql -h postgres -U dashhog -d dashhog -w -c "SELECT 1"']
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 20s
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.3@sha256:ac601bc96f9863640dc0bef86ca4a3ad8cd2610ac6e56fecfcdddd20429c9a27
+    environment:
+      CLICKHOUSE_DB: dashhog
+      CLICKHOUSE_USER: dashhog
+      CLICKHOUSE_PASSWORD: ${DASHHOG_CLICKHOUSE_PASSWORD:?Set a ClickHouse password}
+    networks: [storage]
+    volumes:
+      - clickhouse:/var/lib/clickhouse
+    user: "101:101"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    stop_grace_period: 60s
+    healthcheck:
+      # The temporary server during initialization only listens on loopback.
+      test: ["CMD", "clickhouse-client", "--host", "clickhouse", "--user", "dashhog", "--database", "dashhog", "--query", "SELECT 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 45s
+
+networks:
+  storage:
+    internal: true
+volumes:
+  postgres:
+  clickhouse:
+
+configs:
+  postgres-init:
+    content: |
+      -- Only the application role can authenticate over the private network.
+      -- Local administration uses the postgres account over the Unix socket.
+      BEGIN;
+      \getenv app_password POSTGRES_PASSWORD
+      CREATE ROLE dashhog LOGIN PASSWORD :'app_password';
+      ALTER DATABASE dashhog OWNER TO dashhog;
+      ALTER ROLE postgres PASSWORD NULL;
+      COMMIT;

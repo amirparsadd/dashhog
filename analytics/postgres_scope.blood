@@ -1,0 +1,164 @@
+namespace dashhog
+
+// Public ingestion tokens select an environment, never an admin identity.
+priv fn pg_capture_scope(pg: Postgres, token: str) -> std.json.Value needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    if !valid_capture_token(token) { return .Null }
+    let raw = pg_query(pg, """
+        SELECT jsonb_build_object('id',t.id,'team',t.uuid,'org',o.id) FROM dashhog.posthog_team t
+        JOIN dashhog.posthog_organization o ON o.id=t.organization_id
+        JOIN dashhog.posthog_project p ON p.id=t.project_id
+        WHERE t.api_token=$$1 AND o.is_active AND NOT p.is_pending_deletion
+    """, [token.clone()])?
+    if raw.is_empty() { return .Null }
+    std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+}
+
+priv fn pg_token_team(pg: Postgres, token: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    field(pg_capture_scope(pg,token)?,"team")
+}
+
+priv fn pg_access() -> str {
+    """
+    FROM dashhog.posthog_user u
+    JOIN dashhog.posthog_organizationmembership m ON m.user_id=u.id
+    JOIN dashhog.posthog_organization o ON o.id=m.organization_id
+    JOIN dashhog.posthog_team t ON t.organization_id=o.id
+    JOIN dashhog.posthog_project p ON p.id=t.project_id
+    WHERE u.id=1 AND u.is_active AND o.is_active AND m.level >= 8 AND NOT p.is_pending_deletion
+    """
+}
+
+priv fn pg_scoped_team(server: Server, id: str, org: str) -> std.json.Value needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    let result = pg_query(server.pg, """
+        SELECT jsonb_build_object('team',t.uuid,'org',o.id,'token',t.api_token,'id',t.id)
+        ${pg_access()} AND dashhog.key_access($$3,t.id,o.id)
+          AND ($$1='' OR t.id::text=$$1 OR ($$1='@current' AND t.id=u.current_team_id))
+          AND ($$2='' OR o.id::text=$$2 OR ($$2='@current' AND o.id=u.current_organization_id))
+        ORDER BY (t.id=u.current_team_id) DESC,t.id LIMIT 1
+    """, [id.clone(),org.clone(),server.key_hash.clone()])?
+    if result.is_empty() { return .Null }
+    std.json.Value.parse(result) ?? fail std.Malformed { at: 0 }
+}
+
+// ProjectSerializer.create -> ProjectManager.create_with_team. Allocate the
+// root team's id once, then use it for both records inside one transaction.
+priv fn pg_project_functions() -> str {
+    """
+    CREATE OR REPLACE FUNCTION dashhog.new_project(actor bigint, parent uuid, label text, new_org boolean)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path = dashhog AS $$create_team$$
+    DECLARE
+        org posthog_organization;
+        new_id bigint;
+        t posthog_team;
+        suffix integer := 2;
+    BEGIN
+        IF (new_org AND trim(label)='') OR length(label) > (CASE WHEN new_org THEN 64 ELSE 200 END) THEN
+            RETURN '{"detail":"Invalid name.","status":400}';
+        END IF;
+        IF new_org THEN
+            INSERT INTO posthog_organization(id,name,slug)
+            VALUES(gen_random_uuid(),trim(label),gen_random_uuid()::text) RETURNING * INTO org;
+            INSERT INTO posthog_organizationmembership(organization_id,user_id,level) VALUES(org.id,actor,15);
+            label := 'Default project';
+        ELSE
+            SELECT o.* INTO org FROM posthog_organization o
+            JOIN posthog_organizationmembership m ON m.organization_id=o.id
+            WHERE o.id=parent AND o.is_active AND m.user_id=actor AND m.level>=8 FOR UPDATE OF o;
+            IF NOT FOUND THEN RETURN '{"detail":"Organization not found.","status":404}'; END IF;
+        END IF;
+        -- ProjectManager.get_unique_default_name and ProjectSerializer.validate_name
+        -- run under the organization lock so concurrent creators cannot race.
+        label := trim(label);
+        IF label='' THEN
+            label := 'Default project';
+            WHILE EXISTS (SELECT 1 FROM posthog_project WHERE organization_id=org.id AND lower(trim(name))=lower(label)) LOOP
+                label := 'Default project ' || suffix;
+                suffix := suffix + 1;
+            END LOOP;
+        ELSIF EXISTS (SELECT 1 FROM posthog_project WHERE organization_id=org.id AND lower(trim(name))=lower(label)) THEN
+            RETURN jsonb_build_object('status',409,'detail','There is already a project called "' || label || '" in this organization. Choose a different name.');
+        END IF;
+        new_id := nextval(pg_get_serial_sequence('posthog_team','id'));
+        INSERT INTO posthog_project(id,organization_id,name) VALUES(new_id,org.id,trim(label));
+        INSERT INTO posthog_team(id,uuid,project_id,organization_id,api_token,name)
+        VALUES(new_id,gen_random_uuid(),new_id,org.id,
+            'phc_' || replace(gen_random_uuid()::text,'-','') || left(replace(gen_random_uuid()::text,'-',''),11),trim(label))
+        RETURNING * INTO t;
+        UPDATE posthog_user SET current_team_id=t.id,current_organization_id=org.id WHERE id=actor;
+        IF new_org THEN RETURN to_jsonb(org) || jsonb_build_object('teams',jsonb_build_array(t)); END IF;
+        RETURN (to_jsonb(t)-'organization_id') || jsonb_build_object('organization',org.id);
+    END $$create_team$$;
+
+    CREATE OR REPLACE FUNCTION dashhog.retire_project(scope uuid, whole_org boolean)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path = dashhog AS $$retire$$
+    DECLARE
+        selected posthog_team;
+    BEGIN
+        SELECT * INTO STRICT selected FROM posthog_team WHERE uuid=scope FOR UPDATE;
+        IF selected.id=1 OR (whole_org AND EXISTS (SELECT 1 FROM posthog_team WHERE id=1 AND organization_id=selected.organization_id)) THEN
+            RETURN '{"detail":"Cannot delete the installation workspace.","status":400}';
+        END IF;
+        IF whole_org THEN
+            UPDATE posthog_organization SET is_active=false WHERE id=selected.organization_id;
+            UPDATE posthog_project SET is_pending_deletion=true WHERE organization_id=selected.organization_id;
+        ELSE
+            PERFORM 1 FROM posthog_organization WHERE id=selected.organization_id FOR UPDATE;
+            IF NOT EXISTS (SELECT 1 FROM posthog_project WHERE organization_id=selected.organization_id
+                AND NOT is_pending_deletion AND id<>selected.project_id) THEN
+                RETURN '{"detail":"Cannot delete the last project.","status":400}';
+            END IF;
+            UPDATE posthog_project SET is_pending_deletion=true WHERE id=selected.project_id;
+        END IF;
+        UPDATE posthog_user u SET (current_team_id,current_organization_id) = (
+            SELECT t.id,t.organization_id FROM posthog_team t
+            JOIN posthog_project p ON p.id=t.project_id
+            JOIN posthog_organizationmembership m ON m.organization_id=t.organization_id
+            JOIN posthog_organization o ON o.id=t.organization_id
+            WHERE m.user_id=u.id AND m.level>=8 AND o.is_active AND NOT p.is_pending_deletion
+            ORDER BY (t.organization_id=selected.organization_id) DESC,t.id LIMIT 1
+        ) WHERE current_team_id=selected.id OR (whole_org AND current_organization_id=selected.organization_id);
+        RETURN '{}';
+    END $$retire$$;
+    """
+}
+
+priv fn pg_directory(server: Server, req: Request, path: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let orgs = path == "/api/organizations"
+    let org = server.instance.org
+    let nested = path == "/api/organizations/$org/projects" || path == "/api/organizations/@current/projects" ||
+        path == "/api/organizations/$org/environments" || path == "/api/organizations/@current/environments"
+    let project = path == "/api/projects" || path == "/api/environments" || nested
+    let organization = path == "/api/organizations/$org" || path == "/api/organizations/@current"
+    if req.method == "DELETE" && (organization || path == "/api/projects/1" || path == "/api/environments/1") {
+        let data = pg_query(server.pg,"SELECT dashhog.retire_project($$1,$$2)",[server.instance.team.clone(),"$organization"])?
+        if data == "{}" { return pg_response(204,"") }
+        return pg_response(400,data)
+    }
+    if !orgs && !project { return .None }
+    if req.method == "GET" {
+        let search = pg_filter(req.query,"search")
+        let list = if orgs {
+            pg_query(server.pg, """
+                SELECT jsonb_build_object('count',count(*),'results',coalesce(jsonb_agg(o ORDER BY o.created_at),'[]'::jsonb),'next',null,'previous',null)
+                FROM (SELECT DISTINCT o.* ${pg_access()} AND dashhog.key_access($$1,t.id,o.id)) o
+            """,[server.key_hash.clone()])?
+        } else {
+            pg_query(server.pg, """
+                SELECT jsonb_build_object('count',count(*),'results',coalesce(jsonb_agg(
+                    (to_jsonb(t)-'organization_id') || jsonb_build_object('organization',o.id) ORDER BY t.id),'[]'::jsonb),'next',null,'previous',null)
+                ${pg_access()} AND dashhog.key_access($$3,t.id,o.id) AND ($$1='' OR o.id::text=$$1)
+                  AND ($$2='' OR strpos(lower(t.name),lower($$2))>0)
+            """,[if nested { org.clone() } else { "" },search,server.key_hash.clone()])?
+        }
+        return pg_response(200,list)
+    }
+    if req.method != "POST" { return pg_response(405,"{}") }
+    let input = std.json.Value.parse(req.body) ?? return pg_response(400,"{}")
+    let name = field(input,"name")
+    if (name.trim().is_empty() && (orgs || input.get_view("name") is .Some(_))) || !input.is_object() || name.contains("\u{0}") { return pg_response(400,"{}") }
+    let parent = field(input,"organization")
+    if !parent.is_empty() && parent != org { return pg_response(400,"{}") }
+    let data = pg_query(server.pg,"SELECT dashhog.new_project(1,$$1,$$2,$$3)",[org.clone(),name,"$orgs"])?
+    let row = std.json.Value.parse(data) ?? fail std.Malformed { at: 0 }
+    pg_response(trend_field(row,"status").as_u64() ?? 201,data)
+}

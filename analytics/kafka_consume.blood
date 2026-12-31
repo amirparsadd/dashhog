@@ -1,0 +1,154 @@
+namespace dashhog
+
+// Fetch v4, all assigned partitions, private topic. Keep the next offset on the same
+// MergeTree block as its events. A crash before commit replays the batch,
+// while a lost response after commit resumes from the stored offset.
+priv fn kafka_fetch(k: Kafka, offsets: Vec<u64>) -> std.bytes.Bytes needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+    let packet = kafka_header(1, 4)
+    packet.push_u32_be(0xffffffff)
+    packet.push_u32_be(750)
+    packet.push_u32_be(1)
+    packet.push_u32_be(16777216)
+    packet.push_byte(0)
+    kafka_topic(mut packet, k.topic, offsets.len().to_u32())
+    for i in 0..offsets.len() {
+        packet.push_u32_be(i.to_u32())
+        packet.push_u64_be(offsets[i])
+        packet.push_u32_be(16777216)
+    }
+    kafka_rpc(k, mut packet)?
+}
+
+priv fn kafka_len(mut r: std.bytes.Reader) -> u64 fails { std.Malformed } {
+    let value: u64 = 0
+    for i in 0..5 {
+        let b = (r.take(1) ?? fail std.Malformed { at: 0 })[0].to_u64()
+        value = value | ((b & 127) << (7*i))
+        if b < 128 {
+            if value & 1 == 1 { fail std.Malformed { at: 0 } }
+            return value >> 1
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn kafka_payload(raw: [u8], index: u64) -> KafkaEvent fails { std.Malformed } {
+    let r = std.bytes.Reader.new(raw)
+    if r.skip(1) is .None || kafka_len(mut r)? != 0 || kafka_len(mut r)? != index { fail std.Malformed { at: 0 } }
+    let keylen = kafka_len(mut r)?
+    if r.skip(keylen) is .None { fail std.Malformed { at: 0 } }
+    let size = kafka_len(mut r)?
+    let json = std.text.from_utf8_slice(r.take(size) ?? fail std.Malformed { at: 0 })?
+    let event = std.json.decode<KafkaEvent>(json) ?? fail std.Malformed { at: 0 }
+    if event.token.is_empty() || event.data.contains("\n") { fail std.Malformed { at: 0 } }
+    let e = std.json.decode<Captured>(event.data) ?? fail std.Malformed { at: 0 }
+    if e.uuid != event.uuid || e.distinct_id != event.distinct_id { fail std.Malformed { at: 0 } }
+    event
+}
+
+priv fn kafka_store(server: Server, partition: u64, offset: u64, raw: [u8]) -> u64 needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed, std.sys.IoError } {
+    let r = std.bytes.Reader.new(raw)
+    if r.skip(4) is .None || (r.take(1) ?? fail std.Malformed { at: 0 })[0] != 2 { fail std.Malformed { at: 0 } }
+    let checksum = r.u32_be() ?? fail std.Malformed { at: 0 }
+    if kafka_crc(raw[9..]) != checksum || r.u16_be() != .Some(0) { fail std.Malformed { at: 0 } }
+    let delta = r.u32_be() ?? fail std.Malformed { at: 0 }
+    if r.skip(30) is .None { fail std.Malformed { at: 0 } }
+    let count = (r.u32_be() ?? fail std.Malformed { at: 0 }).to_u64()
+    if count == 0 || count != delta.to_u64()+1 || count > 100000 { fail std.Malformed { at: 0 } }
+    let next = offset + count
+    let events = ""
+    let batch_token = ""
+    let batch_team = ""
+    for i in 0..count {
+        let size = kafka_len(mut r)?
+        let event = kafka_payload(r.take(size) ?? fail std.Malformed { at: 0 }, i)?
+        // Each RecordBatch is produced by one authenticated SDK request. A
+        // single fetch can contain many such batches from different teams.
+        if i == 0 {
+            batch_token = event.token.clone()
+            batch_team = event.team_uuid.clone()
+        } else if event.token != batch_token || event.team_uuid != batch_team {
+            fail std.Malformed { at: 0 }
+        }
+        events.push(event.data)
+        events.push("\n")
+    }
+    if r.remaining() != 0 { fail std.Malformed { at: 0 } }
+    let uuid = pg_token_team(server.pg, batch_token)?
+    // Older records lack team_uuid. New records also bind the token to its
+    // original project, so reassigning a key cannot redirect the backlog.
+    if uuid.is_empty() || (!batch_team.is_empty() && uuid != batch_team) {
+        let owner = sql_team(server)?
+        let topic = server.kafka.topic
+        let _ = sql(server.db, "INSERT INTO kafka_skips VALUES ('$owner','$topic',$partition,$next)")?
+    } else {
+        persist_events(server, uuid, events, partition, next)?
+    }
+    next
+}
+
+priv fn kafka_deliver(server: Server, mut offsets: Vec<u64>, raw: [u8]) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed, std.sys.IoError } {
+    let r = std.bytes.Reader.new(raw)
+    let topic = server.kafka.topic
+    if r.skip(4) is .None || r.u32_be() != .Some(1) || r.u16_be() != .Some(topic.len().to_u16()) { fail std.Malformed { at: 0 } }
+    if std.text.from_utf8_slice(r.take(topic.len()) ?? fail std.Malformed { at: 0 })? != topic { fail std.Malformed { at: 0 } }
+    if r.u32_be() != .Some(offsets.len().to_u32()) { fail std.Malformed { at: 0 } }
+    let seen: Vec<u64> = []
+    for _i in 0..offsets.len() {
+        let id = (r.u32_be() ?? fail std.Malformed { at: 0 }).to_u64()
+        if id >= offsets.len() || seen.contains(id) || r.u16_be() != .Some(0) { fail std.Malformed { at: 0 } }
+        seen.push(id)
+        if r.skip(16) is .None { fail std.Malformed { at: 0 } }
+        let aborted = r.u32_be() ?? fail std.Malformed { at: 0 }
+        if aborted != 0 && aborted != 0xffffffff { fail std.Malformed { at: 0 } }
+        let n = r.u32_be() ?? fail std.Malformed { at: 0 }
+        let records = std.bytes.Reader.new(r.take(n.to_u64()) ?? fail std.Malformed { at: 0 })
+        while records.remaining() > 0 {
+            if records.u64_be() != .Some(offsets[id]) { fail std.Malformed { at: 0 } }
+            let size = records.u32_be() ?? fail std.Malformed { at: 0 }
+            let next = kafka_store(server, id, offsets[id], records.take(size.to_u64()) ?? fail std.Malformed { at: 0 })?
+            offsets[id] = next
+        }
+    }
+    if r.remaining() != 0 { fail std.Malformed { at: 0 } }
+}
+
+priv fn kafka_consume(server: Server) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed, std.sys.IoError } {
+    let team = sql_team(server)?
+    let topic = server.kafka.topic
+    let count = kafka_metadata(server.kafka)?
+    if count == 0 { fail std.Malformed { at: 0 } }
+    let _ = sql(server.db, "ALTER TABLE events ADD COLUMN IF NOT EXISTS kafka_topic String, ADD COLUMN IF NOT EXISTS kafka_next UInt64, ADD COLUMN IF NOT EXISTS kafka_partition UInt32, ADD COLUMN IF NOT EXISTS kafka_owner UUID DEFAULT team_id")?
+    // A revoked token must not block other projects or be reconsidered after
+    // a restart. Keep these offsets out of the analytics events table.
+    let _ = sql(server.db, "CREATE TABLE IF NOT EXISTS kafka_skips (kafka_owner UUID, kafka_topic String, kafka_partition UInt32, kafka_next UInt64) ENGINE = MergeTree ORDER BY (kafka_owner,kafka_topic,kafka_partition)")?
+    let rows = sql(server.db, """
+        SELECT kafka_partition, max(kafka_next) FROM (
+            SELECT kafka_partition, kafka_next FROM events WHERE kafka_owner = '$team' AND kafka_topic = '$topic'
+            UNION ALL
+            SELECT kafka_partition, kafka_next FROM kafka_skips WHERE kafka_owner = '$team' AND kafka_topic = '$topic'
+        ) GROUP BY kafka_partition FORMAT TabSeparated
+    """)?
+    let offsets = Vec.filled<u64>(count, 0)
+    for line in rows.lines() {
+        let cols = line.split("\t")
+        if cols.len() != 2 { fail std.Malformed { at: 0 } }
+        let id = std.text.parse_u64(cols[0]) ?? fail std.Malformed { at: 0 }
+        if id >= offsets.len() { fail std.Malformed { at: 0 } }
+        offsets[id] = std.text.parse_u64(cols[1]) ?? fail std.Malformed { at: 0 }
+    }
+    let refreshed = std.sys.Clock.now()
+    loop {
+        let records = kafka_fetch(server.kafka, offsets)?
+        kafka_deliver(server, mut offsets, records.view_of())?
+        if std.sys.Clock.now()-refreshed >= 5_000_000_000 {
+            let partitions = kafka_metadata(server.kafka)?
+            if partitions < offsets.len() { fail std.Malformed { at: 0 } }
+            if partitions > offsets.len() {
+                offsets.reserve(partitions - offsets.len())
+                while offsets.len() < partitions { offsets.push(0) }
+            }
+            refreshed = std.sys.Clock.now()
+        }
+    }
+}

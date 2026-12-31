@@ -1,0 +1,129 @@
+name: DashHog packages
+on:
+  push:
+    branches: [main]
+  # Release tags and manual rehearsals arrive through release.yml.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: web/.nvmrc
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - uses: astral-sh/setup-uv@v6
+      - name: Build the pinned PostHog workspace once for both platforms
+        env:
+          TURBO_CONCURRENCY: '1'
+          GOMAXPROCS: '2'
+        run: |
+          bash tooling/posthog/build.sh
+          (cd build/frontend && sha256sum -c --quiet SHA256SUMS)
+          tar -C build/frontend -czf frontend.tar.gz index.html standalone.html static
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend
+          path: frontend.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  test-image:
+    needs: web
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.17.3
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend
+      - name: Build and verify the native Linux image
+        env:
+          ARCH: ${{ matrix.arch }}
+          DASHHOG_IMAGE: dashhog:check-${{ matrix.arch }}
+        run: |
+          mkdir -p build/frontend
+          tar -C build/frontend -xzf frontend.tar.gz
+          docker build --platform "linux/$ARCH" -t "$DASHHOG_IMAGE" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$DASHHOG_IMAGE")" = "linux/$ARCH"
+          docker run --rm --entrypoint sh "$DASHHOG_IMAGE" -ec '
+            test "$(id -u)" != 0
+            test -s frontend/index.html
+            test -s frontend/standalone.html
+            test -s frontend/static/index.js
+            test -s frontend/static/LICENSE.posthog
+          '
+          sh deploy/test.sh --live
+          docker save "$DASHHOG_IMAGE" | gzip > "image-$ARCH.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.arch }}
+          path: image-${{ matrix.arch }}.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: test-image
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Push the tested images and verify the GitHub Packages index
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" == main || "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          refs=()
+          for arch in amd64 arm64; do
+            docker load -i "image-$arch.tar.gz"
+            ref="$image:sha-$GITHUB_SHA-$arch"
+            docker tag "dashhog:check-$arch" "$ref"
+            docker push "$ref"
+            refs+=("$ref")
+          done
+          docker buildx imagetools create -t "$image:sha-$GITHUB_SHA" -t "$image:$tag" "${refs[@]}"
+          docker buildx imagetools inspect --raw "$image:$tag" > index.json
+          jq -e '
+            [.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64","arm64"]' index.json
+          for arch in amd64 arm64; do
+            digest=$(jq -er --arg arch "$arch" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest' index.json)
+            docker pull --platform "linux/$arch" "$image@$digest"
+            expected=$(docker image inspect --format '{{.Id}}' "dashhog:check-$arch")
+            actual=$(docker image inspect --format '{{.Id}}' "$image@$digest")
+            test "$actual" = "$expected"
+          done

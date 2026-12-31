@@ -1,0 +1,249 @@
+namespace dashhog
+
+// CapturedEvent, key and headers from rust/common/types/src/event.rs.
+// rust/capture/src/sinks/kafka.rs prepares all analytics events in order
+// before enqueueing and waits for delivery before acknowledging the client.
+@derive(std.Json)
+priv struct KafkaEvent {
+    priv uuid: str
+    priv distinct_id: str
+    priv ip: str
+    priv data: str
+    priv now: str
+    priv token: str
+    priv team_uuid: str = ""
+    priv event: str
+    priv timestamp: str
+}
+
+priv fn kafka_crc(data: [u8]) -> u32 {
+    let crc: u32 = 0xffffffff
+    for byte in data {
+        crc = crc ^ byte.to_u32()
+        for _i in 0..8 {
+            if crc & 1 == 1 { crc = (crc >> 1) ^ 0x82f63b78 }
+            else { crc = crc >> 1 }
+        }
+    }
+    crc ^ 0xffffffff
+}
+
+// Record lengths, timestamps and offset deltas use signed zigzag varints.
+// All encoded values are non-negative except null header values (-1).
+priv fn kafka_var(mut out: std.bytes.Bytes, value: u64) {
+    let n = value << 1
+    while n >= 128 {
+        out.push_byte(((n & 127) | 128).to_u8())
+        n = n >> 7
+    }
+    out.push_byte(n.to_u8())
+}
+
+priv fn kafka_field(mut out: std.bytes.Bytes, value: str) {
+    kafka_var(mut out, value.len())
+    out.push_str(value)
+}
+
+priv struct KafkaProject {
+    priv token: str
+    priv team: str
+}
+
+// CapturedEvent::key in rust/common/types/src/event.rs. This loopback
+// listener uses the same source address as the CapturedEvent envelope.
+priv fn kafka_key(token: str, event: Captured) -> str {
+    let cookieless = (event.properties.get("$$cookieless_mode") ?? .Null).as_bool() ?? false
+    let id = if cookieless { "127.0.0.1" } else { event.distinct_id }
+    "$token:$id"
+}
+
+priv fn kafka_record(project: KafkaProject, raw: str, now: str, index: u64) -> std.bytes.Bytes fails { std.Malformed } {
+    let token = project.token
+    let e = std.json.decode<Captured>(raw) ?? fail std.Malformed { at: 0 }
+    let id = e.distinct_id
+    let timestamp = std.time.parse_rfc3339(e.timestamp)?.ns / 1_000_000
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    kafka_var(mut out, 0)
+    kafka_var(mut out, index)
+    kafka_field(mut out, kafka_key(token, e))
+    let captured = KafkaEvent {
+        uuid: e.uuid.clone(), distinct_id: id.clone(), ip: "127.0.0.1",
+        data: raw.clone(), now: now.clone(), token: token.clone(), team_uuid: project.team.clone(),
+        event: e.event.clone(), timestamp: e.timestamp.clone()
+    }
+    kafka_field(mut out, std.json.encode(captured))
+    kafka_var(mut out, 9)
+    kafka_field(mut out, "token")
+    kafka_field(mut out, token)
+    kafka_field(mut out, "distinct_id")
+    kafka_field(mut out, id)
+    kafka_field(mut out, "session_id")
+    let session = field(e.properties, "$$session_id")
+    if session.is_empty() { out.push_byte(1) } else { kafka_field(mut out, session) }
+    kafka_field(mut out, "timestamp")
+    kafka_field(mut out, "$timestamp")
+    kafka_field(mut out, "event")
+    kafka_field(mut out, e.event)
+    kafka_field(mut out, "uuid")
+    kafka_field(mut out, e.uuid)
+    kafka_field(mut out, "now")
+    kafka_field(mut out, now)
+    kafka_field(mut out, "force_disable_person_processing")
+    out.push_byte(1)
+    kafka_field(mut out, "historical_migration")
+    out.push_byte(1)
+    out
+}
+
+priv fn kafka_batch(project: KafkaProject, events: str, now: std.time.Timestamp) -> std.bytes.Bytes fails { std.Malformed } {
+    let batch = std.bytes.Bytes.new()
+    batch.push_u64_be(0)
+    batch.push_u32_be(0)
+    batch.push_u32_be(0xffffffff)
+    batch.push_byte(2)
+    batch.push_u32_be(0)
+    batch.push_u16_be(0)
+    batch.push_u32_be(0)
+    let stamp = (now.ns / 1_000_000).to_u64()
+    batch.push_u64_be(stamp)
+    batch.push_u64_be(stamp)
+    batch.push_u64_be(0xffffffffffffffff)
+    batch.push_u16_be(0xffff)
+    batch.push_u32_be(0xffffffff)
+    batch.push_u32_be(0)
+    let count: u64 = 0
+    let time = std.time.format_rfc3339(now)
+    for row in events.lines() {
+        let record = kafka_record(project, row, time, count)?
+        kafka_var(mut batch, record.len())
+        batch.push_bytes(record.view_of())
+        if batch.len() > 16_777_216 { fail std.Malformed { at: 0 } }
+        count += 1
+    }
+    if count == 0 { fail std.Malformed { at: 0 } }
+    batch.put_u32_be(8, (batch.len()-12).to_u32())
+    batch.put_u32_be(23, (count-1).to_u32())
+    batch.put_u32_be(57, count.to_u32())
+    let crc = kafka_crc(batch.view_range(21, batch.len()))
+    batch.put_u32_be(17, crc)
+    batch
+}
+
+// rust/capture/src/sinks/kafka.rs uses librdkafka murmur2 partitioning for
+// ordered analytics keys. Java Kafka's toPositive masks the top bit.
+priv fn kafka_hash(key: [u8]) -> u64 {
+    let m: u64 = 0x5bd1e995
+    let h: u64 = 0x9747b28c ^ key.len()
+    let pos: u64 = 0
+    while pos + 4 <= key.len() {
+        let k = std.bytes.load_u32_le(key, pos).to_u64()
+        k = (k * m) & 0xffffffff
+        k = k ^ (k >> 24)
+        h = ((h * m) ^ (k * m)) & 0xffffffff
+        pos += 4
+    }
+    if pos < key.len() {
+        for i in 0..(key.len()-pos) { h = h ^ (key[pos+i].to_u64() << (8*i)) }
+        h = (h * m) & 0xffffffff
+    }
+    h = ((h ^ (h >> 13)) * m) & 0xffffffff
+    (h ^ (h >> 15)) & 0x7fffffff
+}
+
+priv fn kafka_acked(topic: str, expected: Vec<u32>, raw: [u8]) -> bool {
+    let r = std.bytes.Reader.new(raw)
+    if r.u32_be() != .Some(1) || r.u16_be() != .Some(topic.len().to_u16()) { return false }
+    if (std.text.from_utf8_slice(r.take(topic.len()) ?? return false) ?? return false) != topic { return false }
+    if r.u32_be() != .Some(expected.len().to_u32()) { return false }
+    let done: Vec<u32> = []
+    for _i in 0..expected.len() {
+        let id = r.u32_be() ?? return false
+        if !expected.contains(id) || done.contains(id) || r.u16_be() != .Some(0) { return false }
+        let offset = r.u64_be() ?? return false
+        if offset >= 0x8000000000000000 || r.skip(8) is .None { return false }
+        done.push(id)
+    }
+    r.remaining() == 4
+}
+
+priv fn kafka_publish(k: Kafka, project: KafkaProject, events: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+    let token = project.token
+    let count = kafka_metadata(k)?
+    if count == 0 { fail std.Malformed { at: 0 } }
+    let groups: Vec<str> = []
+    let ids: Vec<u32> = []
+    for _i in 0..count { groups.push("") }
+    for raw in events.lines() {
+        let event = std.json.decode<Captured>(raw) ?? fail std.Malformed { at: 0 }
+        let p = kafka_hash(kafka_key(token, event)) % count
+        if groups[p].is_empty() { ids.push(p.to_u32()) }
+        groups[p].push(raw)
+        groups[p].push("\n")
+    }
+    let packet = kafka_header(0, 3)
+    packet.push_u16_be(0xffff) // null transactional id
+    packet.push_u16_be(0xffff) // acks = all in-sync replicas
+    packet.push_u32_be(4000)
+    kafka_topic(mut packet, k.topic, ids.len().to_u32())
+    let now = std.sys.Clock.wall()
+    for id in ids {
+        let batch = kafka_batch(project, groups[id.to_u64()], now)?
+        packet.push_u32_be(id)
+        packet.push_u32_be(batch.len().to_u32())
+        packet.push_bytes(batch.view_of())
+    }
+    let response = kafka_rpc(k, mut packet)?
+    if !kafka_acked(k.topic, ids, response.view_of()) { fail std.Malformed { at: 0 } }
+}
+
+test "Kafka rejects incomplete acknowledgement and broker-side errors" {
+    assert kafka_crc("123456789") == 0xe3069283
+    let reply = std.bytes.Bytes.new()
+    kafka_topic(mut reply, "events", 1)
+    reply.push_u32_be(0)
+    reply.push_u16_be(0)
+    assert !kafka_acked("events", [0], reply.view_of())
+    reply.push_u64_be(3)
+    reply.push_u64_be(0)
+    reply.push_u32_be(0)
+    assert kafka_acked("events", [0], reply.view_of())
+    reply.put_u16_be(20, 7)
+    assert !kafka_acked("events", [0], reply.view_of())
+}
+
+test "Kafka producer and consumer preserve event payload and project token" {
+    let event = Captured {
+        uuid: "bb48f915-7ed4-4a46-955f-50ee1d790470",
+        event: "export",
+        distinct_id: "alice",
+        properties: std.json.Value.parse("{\"format\":\"csv\"}") ?? fail std.Malformed { at: 0 },
+        timestamp: "2026-03-01T04:05:06Z"
+    }
+    let raw = std.json.encode(event)
+    let record = kafka_record(KafkaProject { token: "team_one", team: "first" }, raw, event.timestamp, 1)?
+    assert kafka_payload(record.view_of(), 1)?.data == raw
+    assert kafka_payload(record.view_of(), 1)?.team_uuid == "first"
+    assert kafka_payload(record.view_of(), 1)?.token == "team_one"
+    assert (try kafka_payload(record.view_of(), 0)) is .Err(_)
+    assert (try kafka_payload(record.view_range(0, 5), 1)) is .Err(_)
+}
+
+test "Kafka can resume pending records from before project UUID binding" {
+    let old = r#"{"uuid":"a","distinct_id":"d","ip":"127.0.0.1","data":"{}","now":"t","token":"old","event":"test","timestamp":"t"}"#
+    let decoded = std.json.decode<KafkaEvent>(old)?
+    assert decoded.team_uuid.is_empty()
+}
+
+// Generated with Kafka 3.9.1 org.apache.kafka.common.utils.Utils.
+test "Kafka partition routing matches Java toPositive(murmur2(utf8(key)))" {
+    assert kafka_hash("a") == 584102524
+    assert kafka_hash("ab") == 316155434
+    assert kafka_hash("abc") == 479470107
+    assert kafka_hash("abcd") == 823834100
+    assert kafka_hash("project:داده") == 21108457
+    let event = Captured { uuid: "x", event: "view", timestamp: "t", distinct_id: "alice", properties: .Null }
+    assert kafka_hash(kafka_key("project", event)) == 1532825354
+    event.properties = std.json.Value.parse(r#"{"$cookieless_mode":true}"#)?
+    assert kafka_hash(kafka_key("project", event)) == 1455915666
+}

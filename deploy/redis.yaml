@@ -1,0 +1,20 @@
+# Merge with the root compose.yaml. This cache is disposable.
+services:
+  dashhog:
+    environment:
+      DASHHOG_REDIS_URL: redis://redis:6379/0
+    networks: [cache]
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    networks: [cache, storage]
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+networks:
+  cache:
+    internal: true

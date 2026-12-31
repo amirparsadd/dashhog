@@ -1,0 +1,102 @@
+namespace dashhog
+
+// ClickHouse HTTP, private network only. wait_end_of_query prevents a partial
+// success response when the server encounters an error during execution.
+priv struct ClickHouse {
+    priv host: str
+    priv port: str
+    priv headers: str
+}
+
+priv fn clickhouse_config() -> ClickHouse needs { std.sys.Env } fails { std.Malformed } {
+    let host = std.os.env("DASHHOG_CLICKHOUSE_HOST") ?? "127.0.0.1"
+    let port = std.os.env("DASHHOG_CLICKHOUSE_PORT") ?? "8123"
+    let db = std.os.env("DASHHOG_CLICKHOUSE_DATABASE") ?? "dashhog"
+    let user = std.os.env("DASHHOG_CLICKHOUSE_USER") ?? "dashhog"
+    let key = std.os.env("DASHHOG_CLICKHOUSE_PASSWORD") ?? ""
+    let values: Vec<str> = [host.clone(), port.clone(), db.clone(), user.clone(), key.clone()]
+    for value in values {
+        if value.is_empty() || value.contains("\r") || value.contains("\n") || value.contains("\u{0}") {
+            fail std.Malformed { at: 0 }
+        }
+    }
+    let headers = "Host: $host:$port\r\nX-ClickHouse-Database: $db\r\nX-ClickHouse-User: $user\r\nX-ClickHouse-Key: $key\r\n"
+    ClickHouse { host, port, headers }
+}
+
+priv fn sql(db: ClickHouse, body: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let host = db.host
+    let port = db.port
+    let addr = std.sys.SocketAddr.parse("$host:$port") ?? {
+        let ips = std.sys.Dns.resolve(host) ?? fail std.Malformed { at: 0 }
+        let ip = ""
+        for candidate in ips {
+            if !candidate.contains(":") { ip = candidate.clone(); break }
+        }
+        std.sys.SocketAddr.parse("$ip:$port")?
+    }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let headers = db.headers
+    let n = body.len()
+    std.sys.Net.send(fd, "POST /?wait_end_of_query=1 HTTP/1.0\r\n${headers}Connection: close\r\nContent-Length: $n\r\n\r\n")?
+    std.sys.Net.send(fd, body)?
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Poll.wait(mut poll, mut ready, .Some(5_000_000_000))? == 0 { fail std.Malformed { at: 0 } }
+        if std.sys.Net.recv_upto(fd, mut buf, 65536)? == 0 { break }
+        if buf.len() > 67108864 { fail std.Malformed { at: 0 } }
+    }
+    let end = std.bytes.find(buf.view_of(), 0, buf.len(), "\r\n\r\n")
+    if end == buf.len() { fail std.Malformed { at: 0 } }
+    let head = std.text.ascii_lower_str(std.bytes.to_str_ascii(buf.view_range(0, end))?)
+    if !head.starts_with("http/1.1 200 ") && !head.starts_with("http/1.0 200 ") { fail std.Malformed { at: 0 } }
+    if head.contains("x-clickhouse-exception-code:") || head.contains("transfer-encoding:") { fail std.Malformed { at: 0 } }
+    for line in head.split("\r\n") {
+        if line.starts_with("content-length:") && (std.text.parse_u64(line[15..].trim()) ?? fail std.Malformed { at: 0 }) != buf.len() - end - 4 {
+            fail std.Malformed { at: 0 }
+        }
+    }
+    std.text.from_utf8_slice(buf.view_range(end + 4, buf.len()))?
+}
+
+priv fn sql_team(server: Server) -> str fails { std.Malformed } {
+    (std.Uuid.parse(server.instance.team) ?? fail std.Malformed { at: 0 }).text()
+}
+
+// In a worker, server.instance.team owns the topic checkpoints. The actual
+// project comes from the authenticated batch and can be a different UUID.
+// PostgreSQL deduplicates by (team, event UUID) on retry. Do not advance the
+// Kafka checkpoint before that transaction succeeds.
+priv fn persist_events(server: Server, uuid: str, events: str, partition: u64, next: u64) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    if events.is_empty() { return }
+    let team = std.json.encode((std.Uuid.parse(uuid) ?? fail std.Malformed { at: 0 }).text())
+    let enriched = group_ingest(server.pg, uuid, events)?
+    let statement = "INSERT INTO events (team_id, payload) FORMAT JSONEachRow\n"
+    let checkpoint = ""
+    if next > 0 {
+        let topic = std.json.encode(server.kafka.topic)
+        let owner = std.json.encode(server.instance.team)
+        statement = "INSERT INTO events (team_id, payload, kafka_topic, kafka_partition, kafka_next, kafka_owner) SETTINGS max_insert_block_size=100000, input_format_parallel_parsing=0 FORMAT JSONEachRow\n"
+        checkpoint = ",\"kafka_topic\":$topic,\"kafka_partition\":$partition,\"kafka_next\":$next,\"kafka_owner\":$owner"
+    }
+    for row in enriched.lines() {
+        let payload = std.json.encode(row)
+        statement.push("{\"team_id\":$team,\"payload\":$payload$checkpoint}\n")
+    }
+    person_ingest(server.pg, uuid, enriched)?
+    identity_flush(server,uuid)?
+    let _ = sql(server.db, statement)?
+    redis_invalidate(server.redis, uuid)
+}
+
+// get_default_event_info only needs existence of pageview, screen and any
+// other event. Never load the complete project into memory for bootstrap.
+priv fn context_events(server: Server) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let team = sql_team(server)?
+    sql(server.db, "SELECT DISTINCT if(name IN ('$$pageview', '$$screen'), name, '') AS event FROM (SELECT JSONExtractString(payload, 'event') AS name FROM events WHERE team_id = '$team') FORMAT JSONEachRow")?
+}

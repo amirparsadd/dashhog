@@ -1,0 +1,127 @@
+namespace dashhog
+
+// products/surveys/backend/responses/stats.py: keep only the latest partial
+// submission before applying archive filters. Legacy submissions use event UUID.
+priv fn survey_response_event() -> str {
+    "(JSONExtractString(payload,'event')='survey sent' OR (JSONExtractString(payload,'event') IN ('survey dismissed','survey abandoned') AND JSONExtractBool(payload,'properties','$$survey_partially_completed')))"
+}
+
+priv fn survey_events(team: str, where: str, merge: bool) -> str {
+    let order = "tuple(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),9),JSONExtractString(payload,'uuid'))"
+    let latest = "argMax(payload,$order)"
+    if merge {
+        latest = "arrayFold((acc,x)->jsonMergePatch(acc,x.2),arraySort(x->x.1,groupArray(tuple($order,payload))),'{}')"
+    }
+    """
+    (SELECT $latest AS latest,if(${survey_response_event()},'survey sent',JSONExtractString(payload,'event')) AS kind
+      FROM events WHERE team_id=${sql_text(team)} AND $where
+      GROUP BY JSONExtractString(payload,'properties','$$survey_id'),kind,
+        if(kind='survey sent',
+          coalesce(nullIf(JSONExtractString(payload,'properties','$$survey_submission_id'),''),JSONExtractString(payload,'uuid')),
+          JSONExtractString(payload,'uuid')))
+    """
+}
+
+priv fn survey_stats(server: Server, query: str, id: str, doc: std.json.Value) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let team = server.instance.team
+    let filter = "(JSONExtractString(payload,'event') IN ('survey shown','survey dismissed') OR ${survey_response_event()})"
+    let sid = "JSONExtractString(payload,'properties','$$survey_id')"
+    let stamp = "parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),9)"
+    if id.is_empty() {
+        let ids = pg_query(server.pg,"SELECT coalesce(jsonb_agg(id),'[]') FROM dashhog.surveys WHERE team=$$1 AND doc->>'archived'='false'",[team.clone()])?
+        if ids=="[]" { return pg_response(200,r#"{"stats":{},"rates":{"response_rate":0,"dismissal_rate":0,"unique_users_response_rate":0,"unique_users_dismissal_rate":0}}"#) }
+        filter.push(" AND has(JSONExtract(${sql_text(ids)},'Array(String)'),$sid)")
+    } else {
+        let start = field(doc,"start_date")
+        if start.is_empty() { start=field(doc,"created_at") }
+        let end = field(doc,"end_date")
+        filter.push(" AND $sid=${sql_text(id)} AND $stamp>=parseDateTime64BestEffort(${sql_text(start)},9)")
+        if !end.is_empty() { filter.push(" AND $stamp<=parseDateTime64BestEffort(${sql_text(end)},9)") }
+    }
+    let dates: Vec<str> = ["date_from","date_to"]
+    for key in dates {
+        let value = pg_filter(query,key)
+        if value.is_empty() { continue }
+        let boundary = event_boundary(value,std.sys.Clock.wall().ns,false) ?? return pg_response(400,"{}")
+        let op = if key=="date_from" { ">=" } else { "<=" }
+        filter.push(" AND toUnixTimestamp64Nano($stamp) $op ${boundary.ns}")
+    }
+    let exclude = "1"
+    if pg_filter(query,"exclude_archived")=="true" {
+        let archived = pg_query(server.pg,"SELECT coalesce(jsonb_agg(response),'[]') FROM dashhog.survey_archive WHERE team=$$1 AND ($$2='' OR survey::text=$$2)",[team.clone(),id.clone()])?
+        exclude="NOT has(JSONExtract(${sql_text(archived)},'Array(String)'),JSONExtractString(latest,'uuid'))"
+    }
+    let source = survey_events(team,filter,false)
+    let result = sql(server.db,"""
+      SELECT ev,count() AS total_count,uniqExactIf(person,ev!='survey dismissed' OR sent=0) AS unique_persons,
+        min(ts) AS first_seen,max(ts) AS last_seen FROM (
+        SELECT kind ev,JSONExtractString(latest,'distinct_id') person,
+         JSONExtractString(latest,'timestamp') ts,max(ev='survey sent') OVER (PARTITION BY person) sent
+        FROM $source WHERE $exclude)
+      GROUP BY ev SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSON
+    """) ?? return pg_response(503,"{}")
+    let body = pg_query(server.pg,"""
+      WITH counts AS (
+        SELECT e,coalesce((r->>'total_count')::numeric,0) n,coalesce((r->>'unique_persons')::numeric,0) u,
+          r->'first_seen' first_seen,r->'last_seen' last_seen
+        FROM unnest(ARRAY['survey shown','survey sent','survey dismissed']) e
+        LEFT JOIN jsonb_array_elements($$1::jsonb->'data') r ON r->>'ev'=e),
+      rates AS (SELECT s.n sn,s.u su,t.n tn,t.u tu,d.n dn,d.u du FROM counts s,counts t,counts d
+        WHERE s.e='survey shown' AND t.e='survey sent' AND d.e='survey dismissed')
+      SELECT jsonb_build_object('stats',(SELECT jsonb_object_agg(e,jsonb_build_object('total_count',n,
+        'unique_persons',u,'first_seen',first_seen,'last_seen',last_seen,
+        'total_count_only_seen',CASE WHEN e='survey shown' THEN greatest(sn-tn-dn,0) ELSE 0 END,
+        'unique_persons_only_seen',CASE WHEN e='survey shown' THEN greatest(su-tu-du,0) ELSE 0 END)) FROM counts),
+        'rates',jsonb_build_object('response_rate',coalesce(round(100*tn/nullif(sn,0),2),0),
+        'dismissal_rate',coalesce(round(100*dn/nullif(sn,0),2),0),
+        'unique_users_response_rate',coalesce(round(100*tu/nullif(su,0),2),0),
+        'unique_users_dismissal_rate',coalesce(round(100*du/nullif(su,0),2),0)))
+        || coalesce((SELECT jsonb_build_object('survey_id',id,'start_date',doc->'start_date','end_date',doc->'end_date')
+          FROM dashhog.surveys WHERE team=$$2 AND id::text=$$3),'{}') FROM rates
+    """,[result,team.clone(),id.clone()])?
+    if !id.is_empty() && pg_filter(query,"include_per_question_stats")=="true" {
+        return survey_breakdown(server,doc,survey_events(team,filter,true),exclude,body)?
+    }
+    pg_response(200,body)
+}
+
+// TestSurveyStatsPerQuestion. Only configured choices and rating values may
+// become distribution keys. Never expose a free-text "other" answer here.
+priv fn survey_breakdown(server: Server, doc: std.json.Value, source: str, exclude: str, body: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let questions = trend_field(doc,"questions")
+    let stats = "["
+    for i in 0..questions.len() {
+        let q = questions.at(i) ?? continue
+        let key = field(q,"id")
+        let kind = field(q,"type")
+        let choices = std.json.encode(trend_field(q,"choices"))
+        let bucket = "''"
+        if kind=="rating" {
+            bucket = "if(match(value,'^[0-9]{1,3}$$'),value,'')"
+        } else if kind=="single_choice" || kind=="multiple_choice" {
+            bucket = "if(has(JSONExtract(${sql_text(choices)},'Array(String)'),value),value,'<other>')"
+        }
+        let result = sql(server.db,"""
+          SELECT $bucket AS label,count() AS frequency,countIf(idx=1) AS responses FROM (
+            SELECT vals[idx] AS value,idx FROM (
+              SELECT if(startsWith(raw,'['),JSONExtract(raw,'Array(String)'),[trim(BOTH '"' FROM raw)]) AS vals
+              FROM (SELECT JSONExtractRaw(latest,'properties',${sql_text("$$survey_response_$key")}) AS raw
+                    FROM $source WHERE kind='survey sent' AND $exclude)
+              WHERE raw NOT IN ('','null','""','[]'))
+            ARRAY JOIN arrayEnumerate(vals) AS idx)
+          GROUP BY label SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSON
+        """) ?? return pg_response(503,"{}")
+        let row = pg_query(server.pg,"""
+          SELECT jsonb_build_object('question_id',$$1::text,'question_index',$i,'question_type',$$2::text,
+            'question_text',$$3::text,'response_count',coalesce(sum(responses),0),
+            'distribution',coalesce(jsonb_object_agg(label,frequency) FILTER(WHERE label!=''),'{}'),
+            'average',CASE WHEN $$2='rating' THEN sum(CASE WHEN label~'^[0-9]+$$' THEN label::numeric*frequency END)
+              /nullif(sum(frequency) FILTER(WHERE label!=''),0) END)
+          FROM jsonb_to_recordset($$4::jsonb->'data') AS b(label text,frequency bigint,responses bigint)
+        """,[key,kind,field(q,"question"),result])?
+        if stats.len()>1 { stats.push(",") }
+        stats.push(row)
+    }
+    stats.push("]")
+    pg_response(200,pg_query(server.pg,"SELECT $$1::jsonb||jsonb_build_object('per_question_stats',$$2::jsonb)",[body.clone(),stats])?)
+}

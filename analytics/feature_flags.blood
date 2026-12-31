@@ -1,0 +1,293 @@
+namespace dashhog
+
+// Direct port of rust/feature-flags/src/flags/{flag_matching_utils,v1_bucketing,
+// flag_matching,flag_operations}.rs at verify/posthog.rev. V1 person conditions
+// use the request's property overrides and the project's active definitions.
+priv fn flag_hash(prefix: str, identifier: str, salt: str) -> f64 {
+    let digest = std.crypto.sha1("$prefix$identifier$salt")
+    let bucket = std.bytes.load_u64_be(digest, 0) >> 4
+    bucket.to_f64() / 1152921504606846975.0
+}
+
+priv fn flag_variant(variants: std.json.Value, pinned: str, hash: f64) -> Option<str> {
+    let cutoff = 0.0
+    let selected: Option<str> = .None
+    for i in 0..variants.len() {
+        let v = variants.at(i) ?? continue
+        let key = field(v, "key")
+        if !pinned.is_empty() && key == pinned { return .Some(key) }
+        cutoff += (trend_field(v, "rollout_percentage").as_f64() ?? 0.0) / 100.0
+        if selected is .None && hash < cutoff { selected = .Some(key) }
+    }
+    selected
+}
+
+priv fn flag_text(v: std.json.Value) -> str {
+    v.as_str() ?? v.encode()
+}
+
+// properties/property_matching.rs::match_property_input. Explicit exact
+// matching preserves the difference between boolean false and a missing key.
+priv fn flag_property(filter: std.json.Value, props: std.json.Value) -> bool fails { std.Malformed } {
+    let kind = field(filter, "type")
+    if !kind.is_empty() && kind != "person" { fail std.Malformed { at: 0 } }
+    let key = field(filter, "key")
+    let op = field(filter, "operator")
+    let exists = props.get_view(key) is .Some(_)
+    if op == "is_set" || op == "is_not_set" { return exists == (op == "is_set") }
+    let expected = filter.get("value") ?? return false
+    let actual = trend_field(props, key)
+    if op == "exact" || op == "is_not" || op.is_empty() {
+        if !exists { return op == "is_not" }
+        let target = std.text.lower(flag_text(actual))
+        let found = false
+        if expected.is_array() {
+            if expected.len() == 0 { found = target == "true" }
+            for i in 0..expected.len() {
+                if std.text.lower(flag_text(expected.at(i) ?? .Null)) == target { found = true; break }
+            }
+        } else { found = std.text.lower(flag_text(expected)) == target }
+        return found != (op == "is_not")
+    }
+    if op == "gt" || op == "gte" || op == "lt" || op == "lte" {
+        if !exists { return false }
+        let lhs = std.num.parse_f64(flag_text(actual))?
+        let rhs = std.num.parse_f64(flag_text(expected)) ?? return false
+        if op == "gt" { return lhs > rhs }
+        if op == "gte" { return lhs >= rhs }
+        if op == "lt" { return lhs < rhs }
+        return lhs <= rhs
+    }
+    let haystack = std.text.ascii_lower_str(flag_text(actual))
+    let needle = std.text.ascii_lower_str(flag_text(expected))
+    let negative = op.starts_with("not_")
+    if op == "icontains" || op == "not_icontains" { return (exists && haystack.contains(needle)) != negative }
+    if op == "starts_with" || op == "not_starts_with" { return (exists && haystack.starts_with(needle)) != negative }
+    if op == "ends_with" || op == "not_ends_with" { return (exists && haystack.ends_with(needle)) != negative }
+    fail std.Malformed { at: 0 }
+}
+
+priv struct FlagMatch {
+    priv enabled: bool = false
+    priv code: str = "no_condition_match"
+    priv description: str = "No matching condition set"
+    priv index: Option<u64> = .None
+    priv variant: Option<str> = .None
+}
+
+// flag_operations.rs::condition_needs_bucketing_hash. A missing device
+// cannot change the result of a fully rolled out pinned or single variant.
+priv fn flag_needs_hash(variants: std.json.Value, pinned: str, percentage: f64) -> bool {
+    if percentage < 100.0 { return true }
+    let first: f64 = 0.0
+    for i in 0..variants.len() {
+        let v = variants.at(i) ?? continue
+        if !pinned.is_empty() && field(v, "key") == pinned { return false }
+        let weight = trend_field(v, "rollout_percentage").as_f64() ?? 0.0
+        if first == 0.0 && weight > 0.0 { first = weight }
+    }
+    first > 0.0 && first < 100.0
+}
+
+// handler/flags.rs::detect_evaluation_runtime_from_request. Filter runtime-
+// specific flags out for unknown clients, as collect_excluded_by_runtime does.
+priv fn flag_runtime(request: std.json.Value, headers: Map<str, str>) -> str {
+    if request.get_view("evaluation_runtime") is .Some(explicit) {
+        let value = std.text.ascii_lower_str(explicit.as_str() ?? "")
+        if value == "server" || value == "client" { return value }
+        if !explicit.is_null() { return "all" }
+    }
+    let ua = std.text.ascii_lower_str(headers.get("user-agent") ?? "")
+    for name in ["python", "rs", "go", "ruby", "rails", "php", "laravel", "java", "server", "node", "edge", "convex", "dotnet", "aspnetcore", "elixir"] {
+        if ua.starts_with("posthog-$name") { return "server" }
+    }
+    for name in ["ios", "android", "react-native", "flutter", "kmp", "unity", "godot", "unreal", "electron"] {
+        if ua.starts_with("posthog-$name/") { return "client" }
+    }
+    if ua.starts_with("mozilla/") || headers.contains("origin") || headers.contains("referer") ||
+       headers.contains("sec-fetch-mode") || headers.contains("sec-fetch-site") { return "client" }
+    ""
+}
+
+priv fn flag_match(flag: std.json.Value, id: str, props: std.json.Value, device: str = "") -> FlagMatch fails { std.Malformed } {
+    let key = field(flag, "key")
+    let filters = trend_field(flag, "filters")
+    let groups = trend_field(filters, "groups")
+    if !groups.is_array() || trend_field(flag, "ensure_experience_continuity").as_bool() == .Some(true) ||
+        trend_field(flag, "has_encrypted_payloads").as_bool() == .Some(true) { fail std.Malformed { at: 0 } }
+    let by_device = field(flag, "bucketing_identifier") == "device_id"
+    let bucket_id = if by_device && !device.is_empty() { device } else { id }
+    if trend_field(filters, "feature_enrollment").as_bool() == .Some(true) {
+        if props.get_view("$$feature_enrollment/$key") is .Some(value) {
+            return FlagMatch { enabled: flag_text(value) == "true", code: "super_condition_value", index: .Some(0), description: "Super condition value" }
+        }
+    }
+    let holdout = trend_field(filters, "holdout")
+    if !holdout.is_null() {
+        let pct = trend_field(holdout, "exclusion_percentage").as_f64() ?? fail std.Malformed { at: 0 }
+        let n = trend_field(holdout, "id").as_i64() ?? fail std.Malformed { at: 0 }
+        if flag_hash("holdout-", bucket_id, "") <= (if pct < 0.0 { 0.0 } else { pct }) / 100.0 {
+            return FlagMatch { enabled: true, code: "holdout_condition_value", description: "Holdout condition value", variant: .Some("holdout-$n") }
+        }
+    }
+    let result = FlagMatch {}
+    let variants = trend_field(trend_field(filters, "multivariate"), "variants")
+    for i in 0..groups.len() {
+        let group = groups.at(i) ?? fail std.Malformed { at: i }
+        let aggregation = group.get("aggregation_group_type_index") ?? trend_field(filters, "aggregation_group_type_index")
+        if !group.is_object() || !aggregation.is_null() { fail std.Malformed { at: i } }
+        let percentage = trend_field(group, "rollout_percentage")
+        let pct = if percentage.is_null() { 100.0 } else { percentage.as_f64() ?? fail std.Malformed { at: i } }
+        if by_device && device.is_empty() && flag_needs_hash(variants, field(group, "variant"), pct) {
+            result = FlagMatch { code: "out_of_rollout_bound", description: "Out of rollout bound", index: .Some(i) }
+            continue
+        }
+        let properties = trend_field(group, "properties")
+        if !properties.is_null() && !properties.is_array() { fail std.Malformed { at: i } }
+        let matches = for j in 0..properties.len() {
+            let filter = properties.at(j) ?? fail std.Malformed { at: j }
+            if !flag_property(filter, props)? { break false }
+        } else { true }
+        if !matches {
+            if result.code == "no_condition_match" { result.index = .Some(i) }
+            continue
+        }
+        if pct != 100.0 && flag_hash("$key.", bucket_id, "") > pct / 100.0 {
+            result = FlagMatch { code: "out_of_rollout_bound", description: "Out of rollout bound", index: .Some(i) }
+            if trend_field(filters, "early_exit").as_bool() == .Some(true) { break }
+            continue
+        }
+        let variant: Option<str> = if variants.len() > 0 { flag_variant(variants, field(group, "variant"), flag_hash("$key.", bucket_id, "variant")) } else { .None }
+        let number = i + 1
+        return FlagMatch { enabled: true, code: "condition_match", description: "Matched condition set $number", index: .Some(i), variant }
+    }
+    result
+}
+
+// api/types.rs::FlagsResponse, LegacyFlagsResponse, FlagDetailsV4. Record
+// unsupported conditions as failures, never as a successful rollout.
+priv fn flags_response(flags: std.json.Value, request: std.json.Value, id: str, version: str, uuid: str, ms: i64, runtime: str = "") -> str {
+    let props = trend_field(request, "person_properties")
+    let device = (request.get("device_id") ?? trend_field(request, "$$device_id")).as_str() ?? ""
+    if device.is_empty() { device = field(props, "$$device_id") }
+    let selected = request.get("flag_keys") ?? trend_field(request, "flag_keys_to_evaluate")
+    let requested: Set<str> = Set.new()
+    for i in 0..selected.len() {
+        let item = selected.at(i) ?? continue
+        let _ = requested.insert(item.as_str() ?? continue)
+    }
+    let errors = false
+    let records: Vec<str> = []
+    let payloads: Vec<str> = []
+    for i in 0..flags.len() {
+        let flag = flags.at(i) ?? continue
+        let key = field(flag, "key")
+        if selected.is_array() && !requested.contains(key) { continue }
+        if trend_field(flag, "active").as_bool() != .Some(true) || trend_field(flag, "deleted").as_bool() == .Some(true) || trend_field(flag, "archived").as_bool() == .Some(true) { continue }
+        let allowed = field(flag, "evaluation_runtime")
+        if runtime != "all" && !allowed.is_empty() && allowed != "all" && allowed != runtime { continue }
+        let result = flag_match(flag, id, props, device) ?? FlagMatch { code: "error", description: "Flag evaluation failed" }
+        let failed = result.code == "error"
+        if failed { errors = true }
+        let enabled = result.enabled
+        let value = if result.variant is .Some(v) { std.json.encode(v) } else { std.json.encode(enabled) }
+        let payload: std.json.Value = if enabled || result.code == "super_condition_value" {
+            trend_field(trend_field(trend_field(flag, "filters"), "payloads"), result.variant ?? "true")
+        } else { .Null }
+        let name = std.json.encode(key)
+        let data = payload.encode()
+        if version != "2" && version != "4" {
+            records.push("$name:$value")
+            if !payload.is_null() { payloads.push("$name:$data") }
+            continue
+        }
+        let flag_id = trend_field(flag, "id").as_u64() ?? 0
+        let rev = trend_field(flag, "version").as_u64() ?? 0
+        let experiment = trend_field(flag, "has_experiment").as_bool() ?? false
+        let variant = std.json.encode(result.variant)
+        let index = std.json.encode(result.index)
+        let code = result.code
+        let description = std.json.encode(result.description)
+        let reason = "{\"code\":\"$code\",\"condition_index\":$index,\"description\":$description}"
+        let meta = "\"id\":$flag_id,\"version\":$rev,\"description\":null,\"payload\":$data,\"has_experiment\":$experiment"
+        let outcome = "\"enabled\":$enabled,\"variant\":$variant"
+        if version == "4" {
+            meta.push(",\"config_version\":1")
+            if result.variant is .Some(_) { meta.push(",\"variant_key\":$variant") }
+            outcome = if failed { "\"value\":null" } else { "\"value\":$value" }
+        }
+        if failed { outcome.push(",\"failed\":true") }
+        records.push("$name:{\"key\":$name,$outcome,\"reason\":$reason,\"metadata\":{$meta}}")
+    }
+    let entries = std.text.join(records, ",")
+    let blobs = std.text.join(payloads, ",")
+    let fields = if version == "2" || version == "4" { "\"flags\":{$entries}" } else { "\"featureFlags\":{$entries},\"featureFlagPayloads\":{$blobs}" }
+    "{\"errorsWhileComputingFlags\":$errors,\"requestId\":\"$uuid\",\"evaluatedAt\":$ms,$fields}"
+}
+
+// rust/feature-flags/src/flags/flag_matching_utils.rs::test_calculate_hash
+test "PostHog flag bucketing agrees with the four upstream SHA-1 vectors" {
+    assert flag_hash("holdout-", "some_distinct_id", "") == 0.7270002403585725
+    assert flag_hash("holdout-", "test-identifier", "") == 0.4493881716040236
+    assert flag_hash("holdout-", "example_id", "") == 0.9402003475831224
+    assert flag_hash("holdout-", "example_id2", "") == 0.6292740389966519
+}
+
+// rust/feature-flags/src/flags/{test_flag_matching,v1_bucketing}.rs
+test "PostHog matching email and incomplete multivariate weights" {
+    let flag = std.json.Value.parse(r#"{"key":"flag1","active":true,"filters":{"groups":[{"properties":[{"key":"email","value":"a@b.com","type":"person"}],"rollout_percentage":100}]}}"#)?
+    let yes = std.json.Value.parse(r#"{"email":"a@b.com"}"#)?
+    let no = std.json.Value.parse(r#"{"email":"a@x.com"}"#)?
+    assert flag_match(flag, "matching_distinct_id", yes)?.enabled
+    assert !flag_match(flag, "not_matching_distinct_id", no)?.enabled
+    let variants = std.json.Value.parse(r#"[{"key":"control","rollout_percentage":40}]"#)?
+    assert flag_variant(variants, "", 0.4) is .None
+    assert flag_variant(variants, "", 1.0) is .None
+    assert flag_variant(variants, "control", 0.9) == .Some("control")
+    assert flag_variant(variants, "missing", 0.39) == .Some("control")
+}
+
+test "PostHog enrollment overrides rollout and early exit stops later conditions" {
+    let flag = std.json.Value.parse(r#"{"key":"x","filters":{"feature_enrollment":true,"early_exit":true,"groups":[{"rollout_percentage":0},{"rollout_percentage":100}]}}"#)?
+    let enrolled = std.json.Value.parse(r#"{"$feature_enrollment/x":true}"#)?
+    let absent = std.json.Value.parse("{}")?
+    assert flag_match(flag, "user", enrolled)?.enabled
+    assert flag_match(flag, "user", absent)?.code == "out_of_rollout_bound"
+}
+
+test "PostHog V1 payload and pinned variant on legacy, v2 and v4 wire formats" {
+    let flags = std.json.Value.parse(r#"[{"key":"experiment","version":4,"id":2,"active":true,"filters":{"groups":[{"variant":"test"}],"multivariate":{"variants":[{"key":"test","rollout_percentage":0}]},"payloads":{"test":{"count":5}}}},{"key":"other","active":true,"filters":{"groups":[{}]}}]"#)?
+    let request = std.json.Value.parse(r#"{"flag_keys_to_evaluate":["experiment"]}"#)?
+    for version in ["", "2", "4"] {
+        let response = std.json.Value.parse(flags_response(flags, request, "user", version, "id", 100))?
+        let entries = response.get(if version == "" { "featureFlags" } else { "flags" })?
+        assert entries.len() == 1
+        let result = entries.get("experiment")?
+        if version == "" {
+            assert result.as_str() == .Some("test")
+            assert response.get("featureFlagPayloads")?.get("experiment")?.get("count")?.as_u64() == .Some(5)
+        } else {
+            assert result.get(if version == "2" { "variant" } else { "value" })?.as_str() == .Some("test")
+            assert result.get("metadata")?.get("payload")?.get("count")?.as_u64() == .Some(5)
+        }
+    }
+}
+
+test "PostHog explicit evaluation runtime takes precedence over SDK and browser hints" {
+    let empty = std.json.Value.parse("{}")?
+    let headers: Map<str, str> = Map.new()
+    assert flag_runtime(empty, headers) == ""
+    headers.insert("origin", "https://example.com")
+    assert flag_runtime(empty, headers) == "client"
+    headers.insert("user-agent", "posthog-node/2.2.0")
+    assert flag_runtime(empty, headers) == "server"
+    assert flag_runtime(std.json.Value.parse(r#"{"evaluation_runtime":"CLIENT"}"#)?, headers) == "client"
+}
+
+test "PostHog missing device withholds hash-dependent conditions only" {
+    let flag = std.json.Value.parse(r#"{"key":"x","bucketing_identifier":"device_id","filters":{"groups":[{"rollout_percentage":50},{"variant":"right"}],"multivariate":{"variants":[{"key":"left","rollout_percentage":50},{"key":"right","rollout_percentage":50}]}}}"#)?
+    let props = std.json.Value.parse("{}")?
+    let result = flag_match(flag, "user", props)?
+    assert result.index == .Some(1) && result.variant == .Some("right")
+    assert flag_match(flag, "user", props, "a")?.variant == flag_match(flag, "other", props, "a")?.variant
+}

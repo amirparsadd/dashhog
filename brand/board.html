@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DashHog · Dash</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0}
+main{display:grid;grid-template-columns:1.55fr 1fr;gap:8px;container-type:inline-size}
+section{position:relative;overflow:hidden;padding:16px;border-radius:var(--radius,12px);color:#300829;background:#fff2d6}
+header,footer{display:flex;align-items:center;justify-content:space-between;font: bold clamp(9px,1.52cqw,14px)/1.2 ui-monospace,monospace;letter-spacing:.07em}
+.hero{grid-column:span 2;background:#fff2d6}
+.logo{display:flex;align-items:center;justify-content:center;gap:1.4%;margin:8% auto 6%;width:92%}
+.logo img{width:100%}
+
+.pixel{width:1em;height:1em;background:currentColor;clip-path:polygon(35% 0,65% 0,65% 35%,100% 35%,100% 65%,65% 65%,65% 100%,35% 100%,35% 65%,0 65%,0 35%,35% 35%)}
+.night{background:#300829;color:#fff2d6;display:grid;align-content:space-between;gap:12px}
+.night img{width:86%;margin:7% auto 4%;filter:brightness(0) saturate(100%) invert(86%) sepia(64%) saturate(1738%) hue-rotate(15deg) brightness(107%) contrast(100%)}
+.small{background:#c5f500;display:grid;align-content:space-between;gap:12px}
+.icons{display:flex;align-items:end;justify-content:center;gap:12%;padding:4% 0}
+.icons img{width:32%;image-rendering:pixelated}
+.icons img+img{width:16%}
+.icons img:last-child{width:8%}
+b{font:700 clamp(12px,2.4cqw,25px)/1.2 system-ui,sans-serif;letter-spacing:-.04em}
+@container(max-width:450px){section{padding:10px}.logo{width:100%;margin:12% 0 10%}.icons{padding:10% 0}header,footer{letter-spacing:0}.night,.small{gap:7px}}
+</style>
+<main>
+<section class="hero">
+<header><span>DASHHOG &nbsp; / &nbsp; 01</span><i class="pixel"></i></header>
+<div class="logo"><img src="dashhog.svg" alt="DashHog with Dash the hedgehog"></div>
+<footer><i class="pixel"></i><b>An independent PostHog rewrite.</b></footer>
+</section>
+<section class="night"><header>WORDMARK</header><img src="wordmark.svg" alt="dashhog"><footer>PLUM &nbsp; #300829</footer></section>
+<section class="small"><header>DASH</header><div class="icons"><img src="icon.svg" alt="Dash app icon"><img src="icon.svg" alt=""><img src="icon.svg" alt=""></div><footer>LIME &nbsp; #C5F500</footer></section>
+</main>
+</html>

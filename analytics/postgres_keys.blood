@@ -1,0 +1,150 @@
+namespace dashhog
+
+priv fn pg_key_schema() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS posthog_personalapikey (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        user_id bigint NOT NULL REFERENCES posthog_user,
+        hash_value text UNIQUE NOT NULL, mask_value text NOT NULL,
+        settings jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+        expires_at timestamptz, last_used_at timestamptz
+    );
+    CREATE OR REPLACE VIEW personal_keys AS SELECT id,user_id,hash_value,expires_at,
+        settings || (to_jsonb(k)-'settings'-'hash_value') AS doc FROM posthog_personalapikey k;
+    CREATE OR REPLACE FUNCTION dashhog.key_access(digest text, team bigint, org uuid)
+    RETURNS boolean LANGUAGE sql STABLE AS $$access$$
+        SELECT digest='' OR EXISTS (
+            SELECT FROM dashhog.posthog_personalapikey k WHERE k.user_id=1 AND hash_value=digest
+            AND (expires_at IS NULL OR expires_at>now())
+            AND (settings->'scoped_teams'='[]' OR settings->'scoped_teams' @> to_jsonb(team))
+            AND (settings->'scoped_organizations'='[]' OR settings->'scoped_organizations' @> to_jsonb(org))
+        )
+    $$access$$;
+    CREATE OR REPLACE FUNCTION dashhog.edit_key(target text, patch jsonb, rolling boolean)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog AS $$edit$$
+    DECLARE
+        k posthog_personalapikey;
+        secret text;
+        cfg jsonb;
+    BEGIN
+        IF jsonb_typeof(patch)<>'object' THEN RETURN '{}'; END IF;
+        IF target<>'' THEN
+            SELECT * INTO k FROM posthog_personalapikey WHERE user_id=1 AND id::text=target FOR UPDATE;
+            IF NOT FOUND THEN RETURN NULL; END IF;
+        END IF;
+        cfg := coalesce(k.settings,'{"scoped_teams":[],"scoped_organizations":[]}') || patch;
+        IF jsonb_typeof(cfg->'label') IS DISTINCT FROM 'string' OR trim(cfg->>'label')='' OR length(cfg->>'label')>100
+            OR jsonb_typeof(cfg->'scopes') IS DISTINCT FROM 'array' OR cfg->'scopes'='[]'
+            OR jsonb_typeof(cfg->'scoped_teams')<>'array' OR jsonb_typeof(cfg->'scoped_organizations')<>'array'
+            THEN RETURN '{}'; END IF;
+        IF EXISTS (SELECT FROM jsonb_array_elements_text(cfg->'scopes') s WHERE s IS NULL OR
+            (s<>'*' AND s !~ '^((project|feature_flag|person|dashboard|insight|cohort|experiment|survey|group|annotation):(read|write)|(organization|user|query):read)$$'))
+            OR EXISTS (SELECT FROM jsonb_array_elements(cfg->'scoped_teams') x WHERE NOT EXISTS
+                (SELECT 1 ${pg_access()} AND to_jsonb(t.id)=x))
+            OR EXISTS (SELECT FROM jsonb_array_elements(cfg->'scoped_organizations') x WHERE NOT EXISTS
+                (SELECT 1 ${pg_access()} AND to_jsonb(o.id)=x))
+            THEN RETURN '{}'; END IF;
+        IF patch ? 'expires_at' THEN
+            k.expires_at := (patch->>'expires_at')::timestamptz;
+            IF k.expires_at<=now() OR NOT isfinite(k.expires_at) THEN RETURN '{}'; END IF;
+        END IF;
+        IF target='' OR rolling THEN
+            secret := 'phx_' || replace(gen_random_uuid()::text || gen_random_uuid()::text,'-','');
+            k.hash_value := encode(sha256(convert_to(secret,'UTF8')),'hex');
+            k.mask_value := left(secret,7) || '...' || right(secret,4);
+        END IF;
+        cfg := jsonb_build_object('label',trim(cfg->>'label'),'scopes',cfg->'scopes',
+            'scoped_teams',cfg->'scoped_teams','scoped_organizations',cfg->'scoped_organizations');
+        IF target='' THEN
+            INSERT INTO posthog_personalapikey(user_id,hash_value,mask_value,settings,expires_at)
+            VALUES(1,k.hash_value,k.mask_value,cfg,k.expires_at) RETURNING * INTO k;
+        ELSE
+            UPDATE posthog_personalapikey SET hash_value=k.hash_value,mask_value=k.mask_value,
+                settings=cfg,expires_at=k.expires_at WHERE id=k.id RETURNING * INTO k;
+        END IF;
+        RETURN (SELECT doc FROM personal_keys WHERE id=k.id) || jsonb_build_object('value',secret);
+    EXCEPTION WHEN data_exception THEN RETURN '{}';
+    END $$edit$$;
+    """
+}
+
+priv fn pg_keys(server: Server, req: Request, path: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let parts = path.split("/")
+    let id = if parts.len()>3 { parts[3].clone() } else { "" }
+    let roll = parts.len()==5 && parts[4]=="roll" && req.method=="POST"
+    if (parts.len()>3 && id.is_empty()) || (parts.len()>4 && !roll) { return pg_response(404,"{}") }
+    let data = ""
+    if req.method=="GET" {
+        let projection = if id.is_empty() { "coalesce(jsonb_agg(doc ORDER BY id DESC),'[]')" } else { "doc" }
+        data = pg_query(server.pg,"SELECT $projection FROM dashhog.personal_keys WHERE user_id=1 AND ($$1='' OR id::text=$$1)",[id])?
+    } else if req.method=="DELETE" && !id.is_empty() {
+        data = pg_query(server.pg,"DELETE FROM dashhog.posthog_personalapikey WHERE user_id=1 AND id::text=$$1 RETURNING id",[id])?
+        if !data.is_empty() { return pg_response(204,"") }
+    } else if roll || (id.is_empty() && req.method=="POST") || (!id.is_empty() && req.method=="PATCH") {
+        let body = if req.body.is_empty() { "{}" } else { req.body.clone() }
+        let _ = std.json.Value.parse(body) ?? return pg_response(400,"{}")
+        data = pg_query(server.pg,"SELECT coalesce(dashhog.edit_key($$1,$$2,$$3)::text,'')",[id.clone(),body,"$roll"])?
+        if data=="{}" { return pg_response(400,data) }
+        if id.is_empty() { return pg_response(201,data) }
+    } else { return pg_response(405,"{}") }
+    if data.is_empty() { return pg_response(404,"{}") }
+    pg_response(200,data)
+}
+
+priv fn key_grants(scopes: std.json.Value, required: str) -> bool {
+    for i in 0..scopes.len() {
+        let grant = (scopes.at(i) ?? .Null).as_str() ?? continue
+        if grant=="*" || grant==required { return true }
+    }
+    false
+}
+
+priv fn key_permitted(scopes: std.json.Value, req: Request) -> bool {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<3 || parts[1]!="api" { return false }
+    if path=="/api/users/@me" { return req.method=="GET" && key_grants(scopes,"user:read") }
+    if parts[2]=="organizations" {
+        if req.method!="GET" { return false }
+        if parts.len()<=4 { return key_grants(scopes,"organization:read") }
+        return parts.len()==5 && (parts[4]=="projects" || parts[4]=="environments") && key_grants(scopes,"project:read")
+    }
+    if parts[2]!="projects" && parts[2]!="environments" { return false }
+    if parts.len()<=4 {
+        if req.method=="GET" { return key_grants(scopes,"project:read") }
+        return parts.len()==4 && (req.method=="PATCH" || req.method=="PUT") && key_grants(scopes,"project:write")
+    }
+    let resource = parts[4]
+    if resource=="query" {
+        if req.method!="POST" || !key_grants(scopes,"query:read") { return false }
+        return trend_text(insight_source(req.body),"kind")!="ExperimentQuery" || key_grants(scopes,"experiment:read")
+    }
+    let kind = if resource=="feature_flags" { "feature_flag" } else if resource=="persons" { "person" }
+        else if resource=="dashboards" || resource=="dashboard_tiles" { "dashboard" }
+        else if resource=="insights" { "insight" }
+        else if resource=="cohorts" { "cohort" }
+        else if resource=="experiments" { "experiment" }
+        else if resource=="surveys" { "survey" }
+        else if resource=="annotations" { "annotation" }
+        else if resource=="groups" || resource=="groups_types" || resource=="group_types" { "group" }
+        else { return false }
+    let endpoint = parts[parts.len()-1]
+    if (resource=="persons" && endpoint=="cohorts") || (resource=="cohorts" && endpoint=="persons") {
+        return req.method=="GET" && key_grants(scopes,"person:read") && key_grants(scopes,"cohort:read")
+    }
+    if resource=="experiments" {
+        if endpoint=="results" && !key_grants(scopes,"query:read") { return false }
+        if (endpoint=="archive" || endpoint=="unarchive" || endpoint=="ship_variant") && !key_grants(scopes,"feature_flag:write") { return false }
+    }
+    if resource=="surveys" && (endpoint=="stats" || endpoint=="responses" || endpoint=="responses_count" || endpoint=="archived-response-uuids" || (parts.len()>6 && parts[6]=="responses")) && !key_grants(scopes,"query:read") { return false }
+    if resource=="dashboards" && endpoint=="add_insight" && !key_grants(scopes,"insight:read") { return false }
+    if req.method!="GET" && !req.body.is_empty() && (resource=="dashboards" || resource=="surveys") {
+        let changes = std.json.Value.parse(req.body) ?? return false
+        if resource=="surveys" && changes.get_view("targeting_flag_filters") is .Some(_) && !key_grants(scopes,"feature_flag:write") { return false }
+        if resource=="dashboards" && changes.get_view("delete_insights") is .Some(_) && !key_grants(scopes,"insight:write") { return false }
+    }
+    if parts.len()==7 && parts[6]=="run_insights" && !key_grants(scopes,"query:read") { return false }
+    let batch_read = resource=="persons" && parts.len()==6 && (parts[5]=="batch_by_distinct_ids" || parts[5]=="batch_by_uuids")
+    let action = if req.method=="GET" || batch_read { "read" } else { "write" }
+    key_grants(scopes,"${kind}:$action")
+}

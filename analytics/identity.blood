@@ -1,0 +1,97 @@
+namespace dashhog
+
+// posthog/models/person/sql.py person_distinct_id_overrides. Versions survive
+// retries and out-of-order delivery. No historical event payload is rewritten.
+priv fn identity_migrate(db: ClickHouse) needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let _ = sql(db, """
+        CREATE TABLE IF NOT EXISTS person_distinct_id_overrides
+        (team_id UUID, distinct_id String, person_id String, version UInt64)
+        ENGINE = ReplacingMergeTree(version) ORDER BY (team_id,distinct_id)
+    """)?
+    let _ = sql(db, """
+        CREATE VIEW IF NOT EXISTS events_with_people AS
+        SELECT e.team_id AS team_id,e.payload AS payload,
+            if(empty(o.person_id),concat('d:',JSONExtractString(e.payload,'distinct_id')),concat('p:',o.person_id)) AS resolved_person_id
+        FROM events AS e LEFT JOIN (
+            SELECT team_id,distinct_id,argMax(person_id,version) AS person_id
+            FROM person_distinct_id_overrides GROUP BY team_id,distinct_id
+        ) AS o ON e.team_id=o.team_id AND JSONExtractString(e.payload,'distinct_id')=o.distinct_id
+    """)?
+}
+
+// The person transaction records the changed links, including earlier
+// anonymous identifiers. A retry flushes the same versions to ClickHouse.
+priv fn identity_schema() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS dashhog.identity_outbox(
+        team_id bigint NOT NULL REFERENCES dashhog.posthog_team ON DELETE CASCADE,
+        distinct_id varchar(400) NOT NULL, version bigint GENERATED ALWAYS AS IDENTITY,
+        PRIMARY KEY(team_id,distinct_id)
+    );
+    CREATE OR REPLACE FUNCTION dashhog.queue_identity() RETURNS trigger
+    LANGUAGE plpgsql SET search_path=dashhog AS $$idfn$$
+    BEGIN
+        IF TG_OP='DELETE' THEN
+            IF EXISTS (SELECT 1 FROM posthog_team WHERE id=OLD.team_id) THEN
+                INSERT INTO identity_outbox(team_id,distinct_id) VALUES(OLD.team_id,OLD.distinct_id)
+                  ON CONFLICT(team_id,distinct_id) DO UPDATE SET version=DEFAULT;
+            END IF;
+        ELSE
+            -- Only linked IDs require overrides. A previously singleton target
+            -- needs a mapping too when its first alias arrives.
+            IF TG_OP='UPDATE' OR EXISTS (SELECT 1 FROM posthog_persondistinctid
+                WHERE team_id=NEW.team_id AND person_id=NEW.person_id AND distinct_id<>NEW.distinct_id) THEN
+                INSERT INTO identity_outbox(team_id,distinct_id)
+                SELECT team_id,distinct_id FROM posthog_persondistinctid
+                   WHERE team_id=NEW.team_id AND person_id=NEW.person_id
+                ON CONFLICT(team_id,distinct_id) DO UPDATE SET version=DEFAULT;
+            END IF;
+        END IF;
+        RETURN NULL;
+    END $$idfn$$;
+    DO $$seed$$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='queue_identity_change'
+                        AND tgrelid='dashhog.posthog_persondistinctid'::regclass) THEN
+        CREATE TRIGGER queue_identity_change AFTER INSERT OR UPDATE OF person_id OR DELETE
+          ON dashhog.posthog_persondistinctid FOR EACH ROW EXECUTE FUNCTION dashhog.queue_identity();
+        INSERT INTO dashhog.identity_outbox(team_id,distinct_id)
+          SELECT team_id,distinct_id FROM dashhog.posthog_persondistinctid
+          WHERE (team_id,person_id) IN (SELECT team_id,person_id FROM dashhog.posthog_persondistinctid
+          GROUP BY team_id,person_id HAVING count(*)>1) ON CONFLICT DO NOTHING;
+      END IF;
+    END $$seed$$;
+    """
+}
+
+priv fn identity_flush(server: Server, team: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    loop {
+        let rows = pg_query(server.pg,"""
+            SELECT coalesce(string_agg(row_to_json(q)::text,chr(10)),'') FROM (
+                SELECT t.uuid AS team_id,x.distinct_id,coalesce(p.uuid::text,'') AS person_id,x.version
+                FROM dashhog.identity_outbox x JOIN dashhog.posthog_team t ON t.id=x.team_id
+                LEFT JOIN dashhog.posthog_persondistinctid d ON (d.team_id,d.distinct_id)=(x.team_id,x.distinct_id)
+                LEFT JOIN dashhog.posthog_person p ON (p.team_id,p.id)=(d.team_id,d.person_id)
+                WHERE t.uuid=$$1 ORDER BY x.distinct_id LIMIT 1000
+            ) q
+        """,[team.clone()])?
+        if rows.is_empty() { return }
+        let _ = sql(server.db,"INSERT INTO person_distinct_id_overrides FORMAT JSONEachRow\n$rows") ?? fail std.Malformed { at: 0 }
+        let _ = pg_query(server.pg,"""
+            DELETE FROM dashhog.identity_outbox x USING dashhog.posthog_team t,
+                jsonb_to_recordset($$2::jsonb) AS a(distinct_id text,version bigint)
+            WHERE t.uuid=$$1 AND t.id=x.team_id AND (x.distinct_id,x.version)=(a.distinct_id,a.version)
+        """,[team.clone(),"[${rows.replace("\n",",")}]"])?
+        redis_invalidate(server.redis,team)
+    }
+}
+
+// Drain existing mappings after upgrade and interrupted ClickHouse writes.
+priv fn identity_recover(server: Server) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let teams=pg_query(server.pg,"""
+        SELECT coalesce(string_agg(DISTINCT t.uuid::text,chr(10)),'')
+        FROM dashhog.identity_outbox x JOIN dashhog.posthog_team t ON t.id=x.team_id
+    """,[])?
+    for team in teams.lines() {
+        if !team.is_empty() { identity_flush(server,team)? }
+    }
+}

@@ -1,0 +1,123 @@
+namespace dashhog
+
+// Pinned FeatureFlagSerializer.validate_key, _validate_archived_state and
+// update() use the row's version under a lock. Keep validation and the
+// mutation in one PostgreSQL statement, including the project name update.
+priv fn pg_admin_functions() -> str {
+    """
+    CREATE OR REPLACE FUNCTION dashhog.write_flag(scope uuid, flag_id bigint, patch jsonb)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path = dashhog AS $$flag$$
+    DECLARE
+        tid bigint;
+        f posthog_featureflag;
+        bad jsonb := '{"detail":"Invalid feature flag.","status":400}';
+    BEGIN
+        SELECT id INTO STRICT tid FROM posthog_team WHERE uuid=scope;
+        IF flag_id=0 THEN
+            f.active := true;
+            f.archived := false;
+            f.deleted := false;
+            f.filters := '{"groups":[]}';
+            f.evaluation_runtime := 'all';
+            f.bucketing_identifier := 'distinct_id';
+            f.name := '';
+        ELSE
+            SELECT * INTO f FROM posthog_featureflag
+                WHERE id=flag_id AND team_id=tid AND NOT deleted FOR UPDATE;
+            IF NOT FOUND THEN RETURN '{"detail":"Not found.","status":404}'; END IF;
+            IF patch ? 'version' AND (patch->>'version')::integer NOT IN (-1,f.version) THEN
+                RETURN '{"detail":"Feature flag version conflict.","status":409}';
+            END IF;
+        END IF;
+        f.key := coalesce(patch->>'key',f.key);
+        f.name := coalesce(patch->>'name',f.name);
+        f.filters := coalesce(patch->'filters',f.filters);
+        f.active := coalesce((patch->>'active')::boolean,f.active);
+        f.archived := coalesce((patch->>'archived')::boolean,f.archived);
+        f.deleted := coalesce((patch->>'deleted')::boolean,f.deleted);
+        f.evaluation_runtime := coalesce(patch->>'evaluation_runtime',f.evaluation_runtime);
+        f.bucketing_identifier := coalesce(patch->>'bucketing_identifier',f.bucketing_identifier);
+        IF f.key IS NULL OR f.key !~ '^[a-zA-Z0-9_-]+$$' OR (f.archived AND f.active)
+            OR jsonb_typeof(f.filters) <> 'object'
+            OR (f.filters ? 'groups' AND jsonb_typeof(f.filters->'groups') <> 'array')
+            OR (patch ? 'key' AND jsonb_typeof(patch->'key') <> 'string') THEN RETURN bad; END IF;
+        IF flag_id=0 THEN
+            INSERT INTO posthog_featureflag(team_id,key,name,filters,created_by_id,last_modified_by_id,
+                active,archived,evaluation_runtime,bucketing_identifier)
+            VALUES(tid,f.key,f.name,f.filters,1,1,f.active,f.archived,f.evaluation_runtime,f.bucketing_identifier)
+            RETURNING * INTO f;
+        ELSE
+            UPDATE posthog_featureflag SET key=f.key,name=f.name,filters=f.filters,
+                active=f.active,archived=f.archived,deleted=f.deleted,last_modified_by_id=1,
+                evaluation_runtime=f.evaluation_runtime,bucketing_identifier=f.bucketing_identifier,
+                version=f.version+1,updated_at=now()
+            WHERE id=flag_id AND team_id=tid RETURNING * INTO f;
+        END IF;
+        RETURN to_jsonb(f);
+    EXCEPTION
+        WHEN unique_violation THEN RETURN '{"detail":"There is already a feature flag with this key.","status":400}';
+        WHEN data_exception OR check_violation THEN RETURN bad;
+    END $$flag$$;
+
+    CREATE OR REPLACE FUNCTION dashhog.edit_workspace(scope uuid, target text, patch jsonb)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path = dashhog AS $$edit$$
+    DECLARE
+        t posthog_team;
+        response jsonb;
+        selection posthog_team;
+        bad jsonb := '{"detail":"Invalid workspace update.","status":400}';
+    BEGIN
+        SELECT * INTO STRICT t FROM posthog_team WHERE uuid=scope FOR UPDATE;
+        IF patch ? 'name' AND (jsonb_typeof(patch->'name') <> 'string' OR trim(patch->>'name')='') THEN RETURN bad; END IF;
+        IF target='team' THEN
+            IF patch ? 'name' THEN
+                patch := jsonb_set(patch,'{name}',to_jsonb(trim(patch->>'name')));
+                PERFORM 1 FROM posthog_organization WHERE id=t.organization_id FOR UPDATE;
+                IF t.name<>patch->>'name' AND EXISTS (
+                    SELECT 1 FROM posthog_project WHERE id<>t.project_id AND organization_id=t.organization_id
+                    AND lower(trim(name))=lower(patch->>'name')
+                ) THEN RETURN jsonb_build_object('status',409,'detail','There is already a project called "' || (patch->>'name') || '" in this organization. Choose a different name.'); END IF;
+            END IF;
+            IF patch ? 'timezone' AND NOT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name=patch->>'timezone') THEN RETURN bad; END IF;
+            UPDATE posthog_team SET name=coalesce(patch->>'name',name),
+                timezone=coalesce(patch->>'timezone',timezone),
+                base_currency=coalesce(patch->>'base_currency',base_currency),
+                completed_snippet_onboarding=coalesce((patch->>'completed_snippet_onboarding')::boolean,completed_snippet_onboarding),
+                has_completed_onboarding_for=coalesce(patch->'has_completed_onboarding_for',has_completed_onboarding_for),
+                app_urls=CASE WHEN patch ? 'app_urls' THEN ARRAY(SELECT jsonb_array_elements_text(patch->'app_urls')) ELSE app_urls END,
+                updated_at=now() WHERE id=t.id RETURNING * INTO t;
+            IF patch ? 'name' AND t.id=t.project_id THEN
+                UPDATE posthog_project SET name=t.name WHERE id=t.project_id;
+            END IF;
+            response := (to_jsonb(t)-'organization_id') || jsonb_build_object('organization',t.organization_id);
+        ELSIF target='user' THEN
+            -- posthog/api/user.py UserSerializer.update: a single selection
+            -- determines both FK values and must pass the membership check.
+            selection := t;
+            IF patch ? 'set_current_team' OR patch ? 'set_current_organization' THEN
+                SELECT candidate.* INTO selection FROM posthog_team candidate
+                JOIN posthog_organizationmembership m ON m.organization_id=candidate.organization_id
+                JOIN posthog_project p ON p.id=candidate.project_id
+                JOIN posthog_organization o ON o.id=candidate.organization_id
+                WHERE m.user_id=1 AND m.level>=8 AND o.is_active AND NOT p.is_pending_deletion
+                  AND (NOT (patch ? 'set_current_organization') OR candidate.organization_id::text=patch->>'set_current_organization')
+                  AND (NOT (patch ? 'set_current_team') OR candidate.id::text=patch->>'set_current_team')
+                ORDER BY candidate.id LIMIT 1;
+                IF NOT FOUND THEN RETURN bad; END IF;
+            END IF;
+            UPDATE posthog_user u SET current_team_id=selection.id, current_organization_id=selection.organization_id,
+                first_name=coalesce(patch->>'first_name',first_name),
+                last_name=coalesce(patch->>'last_name',last_name),
+                notification_settings=coalesce(patch->'notification_settings',notification_settings),
+                ui_configuration=coalesce(patch->'ui_configuration',ui_configuration)
+                WHERE id=1 RETURNING to_jsonb(u) INTO response;
+        ELSIF target='organization' THEN
+            UPDATE posthog_organization o SET name=coalesce(patch->>'name',name)
+                WHERE id=t.organization_id RETURNING to_jsonb(o) INTO response;
+        ELSE RETURN bad;
+        END IF;
+        RETURN response;
+    EXCEPTION WHEN data_exception OR check_violation THEN RETURN bad;
+    END $$edit$$;
+    """
+}

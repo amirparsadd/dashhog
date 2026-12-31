@@ -1,0 +1,189 @@
+namespace dashhog
+
+priv fn cohort_valid(f: std.json.Value, depth: u64) -> bool {
+    if depth>16 { return false }
+    let kind = field(f,"type")
+    if kind=="AND" || kind=="OR" {
+        let values = trend_field(f,"values")
+        if !values.is_array() || values.len()==0 { return false }
+        for i in 0..values.len() {
+            if !cohort_valid(values.at(i) ?? return false,depth+1) { return false }
+        }
+        return true
+    }
+    if kind=="cohort" {
+        let op = field(f,"operator")
+        return (op=="" || op=="in" || op=="not_in" || op=="is_not" || op=="exact") && (std.text.parse_u64(flag_text(trend_field(f,"value"))) ?? return false)>0
+    }
+    if kind=="behavioral" {
+        let mode = field(f,"value")
+        if f.get_view("explicit_datetime") is .Some(_) || field(f,"key").is_empty() || field(f,"event_type")!="events" || f.get_view("event_filters") is .Some(_) { return false }
+        if f.get_view("time_value") is .Some(_) {
+            let units: Vec<str> = ["minute","hour","day","week","month","year"]
+            if !units.contains(field(f,"time_interval")) || (std.text.parse_u64(flag_text(trend_field(f,"time_value"))) ?? return false)>10000 { return false }
+        }
+        if mode=="performed_event_multiple" {
+            let ops: Vec<str> = ["exact","gt","lt","gte","lte"]
+            return ops.contains(field(f,"operator")) && (std.text.parse_u64(flag_text(trend_field(f,"operator_value"))) ?? return false)<9223372036854775807
+        }
+        return mode=="performed_event" || mode=="not_performed_event"
+    }
+    person_filters(std.json.Value.parse("[${f.encode()}]") ?? return false)
+}
+
+priv fn cohort_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = req.path.clone()
+    if path.ends_with("/") { path = path[0..path.len()-1].clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="cohorts" { return .None }
+    let bad = pg_response(400,r#"{"detail":"Invalid cohort request."}"#)
+    let missing = pg_response(404,r#"{"detail":"Cohort or person not found."}"#)
+    let method = pg_response(405,r#"{"detail":"Method not allowed."}"#)
+    let team = "${server.team_id}"
+    let id = if parts.len()>5 { parts[5].clone() } else { "" }
+    if parts.len()>7 || (parts.len()>5 && (std.text.parse_u64(id) ?? return missing)>9223372036854775807) { return missing }
+    let action = if parts.len()==7 { parts[6].clone() } else { "" }
+    let body = std.json.Value.parse(req.body) ?? .Null
+    if req.body.contains("\\u0000") { return bad }
+    if req.method=="GET" {
+        let events = cohort_events(server)?
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit>1000 || offset>9223372036854774807 { return bad }
+        if limit==0 { limit=100 }
+        let search = pg_filter(req.query,"search")
+        let url = "/api/${parts[2]}/$team/cohorts/"
+        if action=="persons" { url.push("$id/persons/") }
+        url.push("?")
+        for pair in req.query.split("&") {
+            if !pair.is_empty() && pair!="offset" && !pair.starts_with("offset=") { url.push("$pair&") }
+        }
+        url.push("offset=")
+        if id.is_empty() {
+            let category = pg_filter(req.query,"type")
+            let basic = pg_filter(req.query,"basic")=="true" || pg_filter(req.query,"basic")=="1"
+            let hide = pg_filter(req.query,"hide_behavioral_cohorts")=="true"
+            let rows = pg_query(server.pg,"""
+                WITH candidates AS (SELECT * FROM dashhog.posthog_cohort WHERE team_id=$$1 AND NOT deleted
+                    AND strpos(lower(name),lower($$3))>0
+                    AND CASE $$7::text WHEN 'static' THEN is_static WHEN 'dynamic' THEN NOT is_static ELSE true END
+                    AND (NOT $$9::boolean OR is_static OR NOT jsonb_path_exists(filters,'$$.** ? (@.type == "behavioral")')))
+                SELECT jsonb_build_object('count',(SELECT count(*) FROM candidates),'next',
+                    CASE WHEN (SELECT count(*) FROM candidates)>$$4::bigint+$$5::bigint THEN $$6::text||($$4+$$5) END,
+                    'previous',CASE WHEN $$5>=$$4 THEN $$6||($$5-$$4) END,
+                    'results',coalesce(jsonb_agg(dashhog.cohort_record(c::dashhog.posthog_cohort,$$2)
+                        - CASE WHEN $$8::boolean THEN ARRAY['groups','query','last_error_message','experiment_set'] ELSE '{}'::text[] END),'[]'))
+                FROM (SELECT * FROM candidates ORDER BY id DESC LIMIT $$4 OFFSET $$5) c
+            """,[team,events,search,"$limit","$offset",url,category,"$basic","$hide"])?
+            return pg_response(200,rows)
+        }
+        if action=="persons" {
+            let props = pg_filter(req.query,"properties")
+            if props.is_empty() { props="[]" }
+            if !person_filters(std.json.Value.parse(props) ?? return bad) { return bad }
+            let rows = pg_query(server.pg,"""
+                SELECT jsonb_build_object('next',CASE WHEN jsonb_array_length(page.items)>=$$4::bigint
+                    THEN $$8::text||($$5::bigint+$$4) END,
+                    'previous',CASE WHEN $$5>=$$4 THEN $$8||($$5-$$4) END,'results',page.items)
+                FROM dashhog.posthog_cohort c CROSS JOIN LATERAL (
+                    SELECT coalesce(jsonb_agg(dashhog.person_record(p::dashhog.posthog_person,'list')),'[]') items FROM
+                    (SELECT * FROM dashhog.posthog_person a WHERE a.team_id=c.team_id AND
+                    ($$6='' OR strpos(lower(a.properties->>'email'),lower($$6))>0 OR
+                     strpos(lower(a.properties->>'name'),lower($$6))>0 OR EXISTS (
+                        SELECT 1 FROM dashhog.posthog_persondistinctid d WHERE d.team_id=a.team_id
+                        AND d.person_id=a.id AND strpos(lower(d.distinct_id),lower($$6))>0))
+                    AND dashhog.person_matches(a.properties,$$7)
+                    AND CASE WHEN c.is_static THEN a.uuid=ANY(c.members) ELSE
+                    dashhog.cohort_match(c.team_id,a.uuid,a.properties,c.filters->'properties',$$3,ARRAY[c.id]) END
+                    ORDER BY a.created_at DESC,a.id DESC LIMIT $$4 OFFSET $$5) p) page
+                WHERE c.team_id=$$1 AND c.id=$$2 AND NOT deleted
+            """,[team,id,events,"$limit","$offset",search,props,url])?
+            if rows.is_empty() { return missing }
+            return pg_response(200,rows)
+        }
+        if !action.is_empty() { return missing }
+    } else {
+        let create = id.is_empty()
+        if (create && req.method!="POST") || (!create && req.method!="PATCH" && req.method!="PUT" && req.method!="DELETE") { return method }
+        if req.method!="DELETE" && !body.is_object() { return bad }
+        let add = action=="add_persons_to_static_cohort"
+        let remove = action=="remove_person_from_static_cohort"
+        if !action.is_empty() && !add && !remove { return missing }
+        if (add || remove) && req.method!="PATCH" { return method }
+        let ids = trend_field(body,if add { "person_ids" } else { "_create_static_person_ids" })
+        if remove { ids=std.json.Value.parse("[${trend_field(body,"person_id").encode()}]") ?? return bad }
+        if add || remove || !ids.is_null() {
+            if !ids.is_array() || ids.len()>10000 || (add && ids.len()==0) { return bad }
+            for i in 0..ids.len() {
+                let _ = std.Uuid.parse((ids.at(i) ?? return bad).as_str() ?? return bad) ?? return bad
+            }
+        }
+        if add || remove {
+            let result = pg_query(server.pg,"""
+                WITH valid AS (SELECT array_agg(uuid) ids FROM dashhog.posthog_person
+                    WHERE team_id=$$1 AND uuid IN (SELECT value::uuid FROM jsonb_array_elements_text($$3)))
+                UPDATE dashhog.posthog_cohort c SET members=CASE WHEN $$4::boolean THEN array_remove(members,ids[1])
+                    ELSE ARRAY(SELECT DISTINCT unnest(members||ids)) END FROM valid
+                WHERE c.team_id=$$1 AND c.id=$$2 AND NOT deleted AND is_static AND ids IS NOT NULL RETURNING 1
+            """,[team.clone(),id.clone(),ids.encode(),"$remove"])?
+            if result.is_empty() {
+                let state = pg_query(server.pg,"SELECT is_static FROM dashhog.posthog_cohort WHERE team_id=$$1 AND id=$$2 AND NOT deleted",[team,id])?
+                if state.is_empty() || (remove && state=="t") { return missing }
+                return bad
+            }
+            return pg_response(200,r#"{"success":true}"#)
+        }
+        let filters = trend_field(body,"filters")
+        let groups = trend_field(body,"groups")
+        if filters.is_null() && groups.is_array() && groups.len()>0 {
+            let converted = pg_query(server.pg,"""
+                SELECT jsonb_build_object('properties',jsonb_build_object('type','OR','values',jsonb_agg(
+                    jsonb_build_object('type','AND','values',CASE WHEN jsonb_typeof(g->'properties')='object' THEN
+                    (SELECT jsonb_agg(jsonb_build_object('type','person','key',key,'operator','exact','value',value))
+                    FROM jsonb_each(g->'properties')) ELSE g->'properties' END))))
+                FROM jsonb_array_elements($$1) g
+            """,[groups.encode()])?
+            filters=std.json.Value.parse(converted) ?? return bad
+        }
+        if body.get_view("is_static") is .Some(v) && v.as_bool() is .None { return bad }
+        if body.get_view("name") is .Some(_) && field(body,"name").trim().is_empty() { return bad }
+        let fixed = trend_field(body,"is_static").as_bool() ?? false
+        if !filters.is_null() && !cohort_valid(trend_field(filters,"properties"),0) { return bad }
+        if !filters.is_null() {
+            let valid = pg_query(server.pg,"""
+                SELECT dashhog.cohort_refs_valid($$1,$$2::jsonb->'properties',
+                    CASE WHEN $$3='' THEN '{}'::bigint[] ELSE ARRAY[$$3::bigint] END)
+            """,[team.clone(),filters.encode(),id.clone()])?
+            if valid!="t" { return bad }
+        }
+        if create {
+            if field(body,"name").trim().is_empty() || (fixed && !ids.is_array() && filters.is_null()) || (!fixed && filters.is_null()) { return bad }
+            let snapshot = fixed && !filters.is_null() && (ids.is_null() || ids.len()==0)
+            let history = if snapshot { cohort_events(server,filters.encode())? } else { "{}" }
+            if ids.is_null() { ids=std.json.Value.parse("[]") ?? return bad }
+            id=pg_query(server.pg,"""
+                INSERT INTO dashhog.posthog_cohort(team_id,name,description,filters,is_static,members)
+                SELECT $$1,$$2::jsonb->>'name',$$2::jsonb->>'description',coalesce(nullif($$3::jsonb,'null'),'{}'),$$4,
+                ARRAY(SELECT uuid FROM dashhog.posthog_person WHERE team_id=$$1 AND CASE WHEN $$6::boolean
+                    THEN dashhog.cohort_match($$1,uuid,properties,$$3::jsonb->'properties',$$7,'{}')
+                    ELSE uuid IN (SELECT value::uuid FROM jsonb_array_elements_text($$5)) END) RETURNING id
+            """,[team.clone(),body.encode(),filters.encode(),"$fixed",ids.encode(),"$snapshot",history])?
+        } else {
+            let data = if req.method=="DELETE" { r#"{"deleted":true}"# } else { body.encode() }
+            if body.get_view("deleted") is .Some(v) && v.as_bool() is .None { return bad }
+            let changed = pg_query(server.pg,"""
+                UPDATE dashhog.posthog_cohort SET name=coalesce($$3::jsonb->>'name',name),
+                description=CASE WHEN $$3::jsonb?'description' THEN $$3::jsonb->>'description' ELSE description END,
+                deleted=coalesce(($$3::jsonb->>'deleted')::boolean,deleted),
+                filters=coalesce(nullif($$4::jsonb,'null'),filters),version=version+1
+                WHERE team_id=$$1 AND id=$$2 RETURNING id
+            """,[team.clone(),id.clone(),data,filters.encode()])?
+            if changed.is_empty() { return missing }
+            if req.method=="DELETE" { return pg_response(204,"") }
+        }
+    }
+    let events = cohort_events(server)?
+    let row = pg_query(server.pg,"SELECT dashhog.cohort_record(c,$$3) FROM dashhog.posthog_cohort c WHERE team_id=$$1 AND id=$$2 AND (NOT deleted OR $$4::boolean)",[team,id,events,"${req.method!="GET"}"])?
+    if row.is_empty() { return missing }
+    pg_response(if req.method=="POST" { 201 } else { 200 },row)
+}

@@ -1,0 +1,42 @@
+# The packaged chart defaults to its appVersion for the tag.
+image:
+  repository: ghcr.io/amirparsadd/dashhog
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+# Defaults to <release>-dashhog-secrets. Supply the Secret separately.
+existingSecret: ""
+storageClass: ""
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 1Gi
+clickhouse:
+  image: clickhouse/clickhouse-server:26.3@sha256:ac601bc96f9863640dc0bef86ca4a3ad8cd2610ac6e56fecfcdddd20429c9a27
+  storageSize: 20Gi
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      memory: 4Gi
+postgres:
+  # For external PostgreSQL, supply DASHHOG_POSTGRES_URL in the existing Secret.
+  external: false
+  image: postgres:17-alpine
+  storageSize: 5Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+redis:
+  # Supply DASHHOG_REDIS_URL in the existing Secret when enabled.
+  enabled: false
+kafka:
+  # Point at a private broker to enable queued ingestion.
+  brokers: ""
+  topic: dashhog-events

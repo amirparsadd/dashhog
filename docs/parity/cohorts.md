@@ -1,0 +1,20 @@
+# Cohorts
+
+PostHog revision `91bf421c3992a75773e7b2a5194978f76b57fa22` supplies the serializer, filter validation, dependency checks and view actions in `posthog/api/cohort.py`. The scenarios in `verify/cohorts.py` adapt cases from `posthog/api/test/test_cohort.py` and exercise capture and SDK evaluation over HTTP.
+
+## Implemented subset
+
+- The projects and environments cohort routes support create, list, detail, update, soft delete, member pages and static add/remove actions. List filters include name substring, static/dynamic type, basic payloads and hiding direct behavioral criteria. Member pages support search and person properties.
+- PostgreSQL stores definitions and static person UUIDs. An explicit empty UUID array creates an empty cohort. A static cohort created from criteria takes a snapshot. Dynamic criteria evaluate at read time against the selected team's current persons. Legacy property groups become OR of AND groups.
+- Nested AND/OR, negation, the person API's property operators, cohort references and inverse membership share one evaluator. Writes check references against the current team and reject cycles. Depth limits bound recursion.
+- ClickHouse supplies timestamps for event names in the team's active dynamic criteria and pending snapshots. Performed, not performed and count comparisons support rolling minute through year windows. The evaluator combines aliases from the scoped person table. Flag requests restrict event reads to the current actor's aliases and merge request overrides with stored properties. The existing rollout matcher consumes the resolved condition.
+
+## Verification
+
+Run `python3 verify/cohorts.py` against a disposable direct-ingest instance with the same environment as `verify/persons.py`. It creates persons, cohorts, a flag and a second project. Tests cover live counts, snapshots, deduplicated and idempotent edits, paged search, cycles, cross-project lookups, identical distinct IDs across teams, threshold changes and flag overrides. The final integration run passed against PostgreSQL 15 and ClickHouse 27 using the shared analytics build with server and migration registration in place.
+
+## Remaining differences
+
+- No CSV import/export, query or feature-flag population, workflow dependencies, activity or calculation history, realtime backfills, lifecycle criteria, actions, event-property filters or explicit date ranges. Behavioral evaluation is synchronous and does not implement upstream targeting rollout gates.
+- Metadata, validation errors, creator fields, dependency locks and search ranking differ. Pagination URLs are relative. Static UUIDs do not migrate on identity merges. Concurrent reference edits can race the pre-write cycle check. Evaluation also bounds recursion.
+- Reading matching timestamps and evaluating live counts can be expensive on large projects. No scale or latency claims follow from the integration fixture. A production port still needs bounded aggregation and materialized membership.

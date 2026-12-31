@@ -1,0 +1,355 @@
+namespace dashhog
+
+// FunnelEventQuery._aggregation_target_expr. Support a fixed set of fields
+// without executing user-supplied HogQL as ClickHouse syntax.
+priv fn funnel_actor(query: std.json.Value) -> Option<str> {
+    let group = trend_field(query,"aggregation_group_type_index")
+    if !group.is_null() {
+        let index = group.as_u64() ?? return .None
+        if index > 4 { return .None }
+        return .Some("JSONExtractString(payload,'properties','$$group_$index')")
+    }
+    let field = trend_text(trend_field(query,"funnelsFilter"),"funnelAggregateByHogQL")
+    if field.is_empty() || field == "person_id" { return .Some(sql_actor()) }
+    if field == "distinct_id" { return .Some("JSONExtractString(payload,'distinct_id')") }
+    if field == "properties.$$session_id" { return .Some("JSONExtractString(payload,'properties','$$session_id')") }
+    .None
+}
+
+// FunnelEventQuery._build_step_query. A GroupNode can match any one of
+// its event children. Each child has its own property filters.
+priv fn funnel_match(item: std.json.Value) -> Option<str> {
+    let children: Vec<std.json.Value> = [item.clone()]
+    let props = trend_field(item,"properties")
+    if !supports_event_filters(props) { return .None }
+    let extra = ""
+    if trend_text(item,"kind") == "GroupNode" {
+        if trend_text(item,"operator") != "OR" { return .None }
+        children = std.json.decode<Vec<std.json.Value>>(trend_field(item,"nodes").encode()) ?? return .None
+        if children.is_empty() { return .None }
+        extra = sql_properties(props)
+    }
+    let choices: Vec<str> = []
+    for child in children {
+        let properties = trend_field(child,"properties")
+        if trend_text(child,"kind") != "EventsNode" || !supports_event_filters(properties) { return .None }
+        if !trend_text(child,"math").is_empty() && trend_text(child,"math") != "total" { return .None }
+        choices.push("(1${sql_event(trend_text(child,"event"),properties)})")
+    }
+    .Some("((${std.text.join(choices," OR ")})$extra)")
+}
+
+// products/product_analytics/backend/hogql_queries/funnels/funnel.py and
+// funnel-udf/src/steps.rs::process_event at verify/posthog.rev. Each slot contains the
+// current path's timestamps. Keep the first longest match across resets.
+priv fn funnel_statement(query: std.json.Value, team: str, range: InsightDays) -> str {
+    let filter = trend_field(query, "funnelsFilter")
+    let order = trend_text(filter, "funnelOrderType")
+    let viz = trend_text(filter, "funnelVizType")
+    if !order.is_empty() && order != "ordered" && order != "strict" && order != "unordered" { return "" }
+    if !viz.is_empty() && viz != "steps" { return "" }
+    let actor = funnel_actor(query) ?? return ""
+    let size = trend_field(filter, "funnelWindowInterval").as_u64() ?? 14
+    if size == 0 { size = 14 }
+    let unit = trend_text(filter, "funnelWindowIntervalUnit")
+    let multiplier: u64 = match unit {
+        "second" => 1,
+        "minute" => 60,
+        "hour" => 3600,
+        "day" => 86400,
+        "" => 86400,
+        "week" => 604800,
+        _ => return ""
+    }
+    if size > 9223372036854 / multiplier { return "" }
+    let window = size * multiplier * 1000000
+    let series = std.json.decode<Vec<std.json.Value>>(trend_field(query, "series").encode()) ?? return ""
+    let n = series.len()
+    if n < 2 || n > 32 { return "" }
+    let steps: Vec<str> = []
+    let optional: Vec<u64> = []
+    let base: Vec<u64> = []
+    let required: u64 = 0
+    for item in series {
+        base.push(required)
+        if trend_field(item,"optionalInFunnel") == (.Bool { value: true }) {
+            if steps.is_empty() || steps.len()+1 == n || order == "unordered" { return "" }
+            optional.push(steps.len()+1)
+        } else { required = steps.len()+1 }
+        steps.push(funnel_match(item) ?? return "")
+    }
+    // FunnelEventQuery._get_exclusions_col expands each forbidden event
+    // over the gaps following funnelFromStep up through funnelToStep.
+    let raw_exclusions = trend_field(filter,"exclusions")
+    if !raw_exclusions.is_null() && !raw_exclusions.is_array() { return "" }
+    let exclusions = std.json.decode<Vec<std.json.Value>>(raw_exclusions.encode()) ?? []
+    let gaps = Vec.filled<str>(n,"0")
+    for exclusion in exclusions {
+        let start = trend_field(exclusion,"funnelFromStep").as_u64() ?? return ""
+        let stop = trend_field(exclusion,"funnelToStep").as_u64() ?? return ""
+        let props = trend_field(exclusion,"properties")
+        let kind = trend_text(exclusion,"kind")
+        if start >= stop || stop >= n || !supports_event_filters(props) || (kind != "FunnelExclusionEventsNode" && kind != "EventsNode") { return "" }
+        let condition = sql_event(trend_text(exclusion,"event"),props)
+        for i in start..stop { gaps[i].push(" OR (1$condition)") }
+    }
+    let breakdown = trend_field(query,"breakdownFilter")
+    let keys = funnel_breakdown_keys(breakdown) ?? return ""
+    let attribution = trend_text(filter,"breakdownAttributionType")
+    let properties: Vec<str> = []
+    for key in keys {
+        if trend_text(breakdown,"breakdown_type") == "event_metadata" {
+            if key != "distinct_id" && key != "event" && key != "uuid" { return "" }
+            properties.push("JSONExtractString(payload,${sql_text(key)})")
+            continue
+        }
+        // get_breakdown_expr returns strings even for numeric and boolean properties.
+        let raw = "JSONExtractRaw(payload,'properties',${sql_text(key)})"
+        properties.push("multiIf($raw IN ('','null'),'',JSONType($raw)='String',JSONExtractString($raw),$raw)")
+    }
+    let prop = if keys.is_empty() { "['']" } else { "[${std.text.join(properties,",")}]" }
+    let bucket = "['']"
+    let by = "actor"
+    let target: u64 = 0
+    if !keys.is_empty() {
+        let missing = "arrayResize(CAST([] AS Array(String)),${keys.len()},'')"
+        let found = "arrayExists(v -> notEmpty(v),prop)"
+        if attribution.is_empty() || attribution == "first_touch" {
+            bucket = "if(countIf($found)=0,$missing,argMinIf(prop,stamp,$found))"
+        } else if attribution == "last_touch" {
+            bucket = "if(countIf($found)=0,$missing,argMaxIf(prop,stamp,$found))"
+        } else if attribution == "all_events" {
+            bucket = "prop"
+            by = "actor,prop"
+        } else if attribution == "step" {
+            let index = trend_field(filter,"breakdownAttributionValue").as_u64() ?? return ""
+            if index >= n || (order == "unordered" && index != 0) { return "" }
+            target = index + 1
+            let eligible = if order == "unordered" { "1" } else { "matches[$target]" }
+            bucket = "arrayJoin(groupUniqArrayIf(prop,$eligible))"
+        } else { return "" }
+    }
+    let stamp = "toUnixTimestamp64Micro(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC'))"
+    let source = "SELECT $actor AS actor,$stamp AS stamp,[${std.text.join(steps,",")}] AS matches,[${std.text.join(gaps,",")}] AS blocked,$prop AS prop,JSONExtractString(payload,'uuid') AS uid FROM events_with_people WHERE team_id='$team' AND (${sql_day()}) BETWEEN ${range.first} AND ${range.last}${sql_properties(trend_field(query,"properties"))}"
+    if actor != sql_actor() { source.push(" AND notEmpty(actor)") }
+    if range.start is .Some(lower) { source.push(" AND stamp>=${lower.ns / 1000}") }
+    if range.end is .Some(upper) { source.push(" AND stamp<=${upper.ns / 1000}") }
+    let weekdays = std.json.decode<Vec<u64>>(trend_field(trend_field(query,"dateRange"),"daysOfWeek").encode()) ?? []
+    if !weekdays.is_empty() {
+        for day in weekdays { if day < 1 || day > 7 { return "" } }
+        source.push(" AND has(${std.json.encode(weekdays)},positiveModulo((${sql_day()})+3,7)+1)")
+    }
+    let strict = order == "strict"
+    let keep = if strict { "" } else { " WHERE has(matches,1) OR has(blocked,1)" }
+    let hit_prop = if target > 0 { "prop" } else { "['']" }
+    let uid = if order == "unordered" { "''" } else { "uid" }
+    let groups = "SELECT arraySort(e -> e.1, groupArray((stamp,matches,blocked,$hit_prop,$uid,toUInt8(1)))) AS hits, $bucket AS segment FROM ($source)$keep GROUP BY $by"
+    let actors = ""
+    if order != "unordered" {
+        let fold = funnel_ordered_fold(window,base,optional,!exclusions.is_empty(),strict,target)
+        let valid = if exclusions.is_empty() { "" } else { " WHERE state.4=0" }
+        actors = "SELECT arrayMap(x -> x.1,state.2) AS best,segment FROM (SELECT $fold AS state,segment FROM ($groups))$valid"
+    } else {
+        let empty = "CAST([] AS Array(Int64))"
+        let init = "(arrayMap(i -> $empty,range($n)),$empty)"
+        // funnel-udf/src/unordered_steps.rs::process_event. Evict old occurrences, then
+        // assign an event to the least recently seen matching step. Use
+        // queue heads for the first window at each new maximum depth.
+        let queues = "arrayMap(q -> arrayFilter(t -> e.1-t <= $window,q),a.1)"
+        let choices = "arrayMap((q,m) -> if(m,q[-1],toInt64(9223372036854775807)),qs,e.2)"
+        let assign = "arrayMap((q,i) -> if(i=indexOf($choices,arrayMin($choices)),arrayPushBack(q,e.1),q),qs,arrayEnumerate(qs))"
+        if target > 0 { assign = "if(arrayAll(q -> empty(q),qs) AND e.4!=segment,qs,$assign)" }
+        let heads = "arraySort(arrayMap(q -> q[1],arrayFilter(q -> notEmpty(q),b)))"
+        let clear = if exclusions.is_empty() { "" } else { "has(e.3,1),(arrayMap(i -> $empty,range($n)),a.2)," }
+        let fold = "arrayFold((a,e) -> multiIf(length(a.2)=$n,a,${clear}arrayMap(qs -> arrayMap(b -> (b,if(length($heads)>length(a.2),$heads,a.2)),[$assign])[1],[$queues])[1]),hits,$init)"
+        actors = "SELECT ($fold).2 AS best,segment FROM ($groups)"
+    }
+    funnel_metrics(actors,breakdown,!keys.is_empty(),base,optional)
+}
+
+// Rank by the deepest step first. Pool the underlying attempts for Other
+// before computing statistics, so each completer has the same weight.
+priv fn funnel_metrics(source: str, breakdown: std.json.Value, grouped: bool, base: Vec<u64>, optional: Vec<u64>) -> str {
+    let n = base.len()
+    let actors = source.clone()
+    let bucket_sql = ""
+    if grouped {
+        let limit = trend_field(breakdown,"breakdown_limit").as_u64() ?? 25
+        if limit < 1 || limit > 1000 { return "" }
+        let scores: Vec<str> = []
+        let sorts: Vec<str> = []
+        let counts: Vec<str> = []
+        for j in 0..n {
+            scores.push("sum(best[${n-j}]!=0) OVER (PARTITION BY segment) AS score$j")
+            sorts.push("score$j DESC")
+            counts.push("c${n-j} DESC")
+        }
+        let scored = "SELECT best,segment,${std.text.join(scores,",")} FROM ($actors) WHERE notEmpty(best)"
+        actors = "SELECT best,if(dense_rank() OVER (ORDER BY ${std.text.join(sorts,",")},segment)<=$limit,segment,['Other']) AS label FROM ($scored)"
+        bucket_sql = "GROUP BY label ORDER BY ${std.text.join(counts,",")},label"
+    }
+    // steps.rs only appends required events to timings. FunnelUDF.get_query
+    // consumes those deltas positionally, while counts use the actual slots.
+    let metrics: Vec<str> = []
+    let timing: u64 = 1
+    for i in 1..=n {
+        metrics.push("toUInt32(countIf(best[$i]!=0)) AS c$i")
+        if i > 1 && !optional.contains(i) {
+            timing += 1
+            let duration = "(best[$i]-best[${base[i-1]}])/1000000.0"
+            metrics.push("avgOrNullIf($duration,best[$i]!=0 AND $duration>0) AS a$timing")
+            metrics.push("medianOrNullIf($duration,best[$i]!=0 AND $duration>0) AS m$timing")
+        }
+    }
+    // The pinned UDF subtracts optional slots from step_reached, but the
+    // global median requires step_reached >= max_steps - 1.
+    if !optional.is_empty() { metrics.push("NULL AS total") }
+    else if grouped {
+        metrics.push("arrayReduce('medianOrNull',arrayFlatten(groupArray(groupArrayIf((best[$n]-best[1])/1000000.0,length(best)=$n)) OVER ())) AS total")
+    } else {
+        metrics.push("medianOrNullIf((best[$n]-best[1])/1000000.0,length(best)=$n) AS total")
+    }
+    if grouped { metrics.push("label AS breakdown") }
+    "SELECT ${std.text.join(metrics,",")} FROM ($actors) $bucket_sql FORMAT JSONEachRow"
+}
+
+// FunnelQueryContext.breakdown boxes one event key the same way as a list.
+priv fn funnel_breakdown_keys(filter: std.json.Value) -> Option<Vec<str>> {
+    let mode = trend_text(filter,"breakdown_type")
+    if !trend_empty(trend_field(filter,"breakdowns")) || (!mode.is_empty() && mode != "event" && mode != "event_metadata") { return .None }
+    if trend_field(filter,"breakdown_normalize_url") == (.Bool { value: true }) { return .None }
+    let raw = trend_field(filter,"breakdown")
+    if raw.is_null() { return .Some([]) }
+    if raw is .Str { value } { return .Some([value.clone()]) }
+    let keys = std.json.decode<Vec<str>>(raw.encode()) ?? return .None
+    if keys.len() > 3 { return .None }
+    .Some(keys)
+}
+
+// steps.rs::loop_prop_val. For mixed events at the same timestamp, emit
+// one match per positive step, in step order. Only these permutations skip
+// strict resets and exclusions. Identical match lists keep their input order.
+priv fn funnel_ordered_hits() -> str {
+    let batches = "arraySplit((e,d) -> d!=0,hits,arrayDifference(hits.1))"
+    let homogeneous = "arrayAll(x -> x.2=g[1].2 AND x.3=g[1].3,g)"
+    let matches = "arrayFilter(i -> x.2[i],arrayEnumerate(x.2))"
+    let event = "(x.1,arrayMap(j -> toUInt8(i=j),arrayEnumerate(x.2)),x.3,x.4,x.5,toUInt8(0))"
+    let expanded = "arrayFlatten(arrayMap(x -> arrayMap(i -> $event,$matches),g))"
+    let ordered = "arraySort(x -> indexOf(x.2,1),$expanded)"
+    "arrayFlatten(arrayMap(g -> if($homogeneous,g,$ordered),$batches))"
+}
+
+// steps.rs::process_event. Each path holds (time, required event UUID)
+// pairs, padded for missing optional steps. The fold keeps the live paths,
+// the deepest path seen, and (for exclusions) their respective blocked flags.
+priv fn funnel_ordered_fold(window: u64, base: Vec<u64>, optional: Vec<u64>, exclusions: bool, strict: bool, target: u64) -> str {
+    let n = base.len()
+    let hits = funnel_ordered_hits()
+    let empty = "CAST([] AS Array(Tuple(Int64,String)))"
+    let slots = "arrayMap(i -> $empty,range($n))"
+    let previous = "i-1"
+    if !optional.is_empty() {
+        previous = "arrayLastIndex((path,j) -> j<i AND j>=${std.json.encode(base)}[i] AND notEmpty(path) AND e.1-path[1].1<=$window,a.1,arrayEnumerate(a.1))"
+    }
+    let allowed = if target == 0 { "1" } else { "(j!=${target-1} OR e.4=segment)" }
+    // Only required steps consume the UUID. A mixed timestamp can reuse
+    // an event from an optional step, but never from another required step.
+    let uid = if optional.is_empty() { "e.5" } else { "if(has(${std.json.encode(optional)},i),'',e.5)" }
+    let distinct = "(e.6 OR NOT arrayExists(t -> t.2=e.5,a.1[j]))"
+    let eligible = "j>0 AND notEmpty(a.1[j]) AND e.1-a.1[j][1].1<=$window AND a.1[i][1].1!=a.1[j][1].1 AND $distinct"
+    let extend = "arrayPushBack(arrayResize(a.1[j],i-1,(toInt64(0),'')),(e.1,$uid))"
+    let advance = "if(e.2[i] AND $allowed,multiIf(i=1,[(e.1,e.5)],$eligible,$extend,$empty),$empty)"
+    let candidates = "arrayMap(i -> arrayMap(j -> ($advance,j),[$previous])[1],range(1,$n+1))"
+    let retain = if strict { "if(e.6 AND NOT e.2[i],$empty,a.1[i])" } else { "a.1[i]" }
+    let winner = "length(p.1)>length(a.2)"
+    let best = "arrayLast(c -> notEmpty(c.1),candidates)"
+    let current = "arrayMap((c,i) -> if(notEmpty(c.1),c.1,$retain),candidates,arrayEnumerate(candidates))"
+    let update = "arrayMap(p -> ($current,if($winner,p.1,a.2)),[$best])[1]"
+    let state = "($slots,$empty)"
+    if exclusions {
+        // A blocked attempt can still set an excluded maximum. Keep the old
+        // live slot until a fresh valid attempt reaches the same step.
+        let gap = "e.3[i] AND path[1].1!=a.1[i+1][1].1"
+        if !optional.is_empty() {
+            // Exclusions walk back over skipped optional steps just like matches.
+            gap = "arrayExists((c,k) -> k>1 AND e.3[k-1] AND c.2=i AND path[1].1!=a.1[k][1].1,candidates,arrayEnumerate(candidates))"
+        }
+        let flags = "arrayMap((path,i) -> toUInt8(a.3[i] OR (e.6 AND notEmpty(path) AND e.1-path[1].1<=$window AND $gap)),a.1,arrayEnumerate(a.1))"
+        let blocked = "toUInt8(a.4 OR (flags[length(a.2)] AND NOT a.3[length(a.2)] AND e.1-a.2[1].1<=$window))"
+        let replace = "($winner OR (notEmpty(p.1) AND length(p.1)=length(a.2) AND $blocked))"
+        let valid = "notEmpty(c.1) AND NOT flags[c.2]"
+        current = "arrayMap((c,i) -> if($valid,c.1,$retain),candidates,arrayEnumerate(candidates))"
+        let next_flags = "arrayMap((c,i) -> toUInt8(NOT ($valid) AND flags[i]),candidates,arrayEnumerate(candidates))"
+        update = "arrayMap(flags -> arrayMap(p -> ($current,if($replace,p.1,a.2),$next_flags,if($replace,flags[p.2],$blocked)),[$best])[1],[$flags])[1]"
+        state = "($slots,$empty,arrayMap(i -> toUInt8(0),range($n)),toUInt8(0))"
+    }
+    "arrayFold((a,e) -> if(length(a.2)=$n AND ${if exclusions { "NOT a.4" } else { "1" }},a,arrayMap(candidates -> $update,[$candidates])[1]),$hits,$state)"
+}
+
+priv fn funnel_response(query: std.json.Value, rows: str, range: InsightDays) -> str fails { std.Malformed } {
+    let keys = funnel_breakdown_keys(trend_field(query,"breakdownFilter")) ?? fail std.Malformed { at: 0 }
+    let grouped = !keys.is_empty()
+    let groups: Vec<str> = []
+    let total = "null"
+    for row in rows.lines() {
+        if row.is_empty() { continue }
+        let metrics = std.json.Value.parse(row) ?? fail std.Malformed { at: 0 }
+        total = trend_field(metrics,"total").encode()
+        groups.push(funnel_steps(query, metrics, grouped)?)
+    }
+    let results = if grouped { "[${std.text.join(groups,",")}]" } else { std.text.join(groups,",") }
+    "{\"results\":$results,\"total_median_conversion_time\":$total,\"resolved_date_range\":${resolved_days(range)}}"
+}
+
+priv fn funnel_steps(query: std.json.Value, metrics: std.json.Value, grouped: bool) -> str fails { std.Malformed } {
+    let bucket = trend_field(metrics,"breakdown").encode()
+    let extra = if grouped { ",\"breakdown\":$bucket,\"breakdown_value\":$bucket" } else { "" }
+    let series = trend_field(query,"series")
+    let results: Vec<str> = []
+    for index in 0..series.len() {
+        let item = series.at(index) ?? fail std.Malformed { at: 0 }
+        let name = trend_field(item,"event").encode()
+        let custom = trend_field(item,"custom_name").encode()
+        if trend_text(item,"kind") == "GroupNode" {
+            let names: Vec<str> = []
+            let children = trend_field(item,"nodes")
+            for j in 0..children.len() {
+                let child = children.at(j) ?? fail std.Malformed { at: 0 }
+                names.push(trend_field(child,"event").as_str() ?? "All events")
+            }
+            name = std.json.encode(std.text.join(names,", "))
+        }
+        if trend_text(trend_field(query,"funnelsFilter"),"funnelOrderType") == "unordered" {
+            let suffix = if index == 0 { "step" } else { "steps" }
+            name = std.json.encode("Completed ${index+1} $suffix")
+            custom = "null"
+        }
+        let count = trend_field(metrics,"c${index+1}").encode()
+        let avg = trend_field(metrics,"a${index+1}").encode()
+        let median = trend_field(metrics,"m${index+1}").encode()
+        results.push("{\"name\":$name,\"custom_name\":$custom,\"order\":$index,\"people\":[],\"count\":$count,\"average_conversion_time\":$avg,\"median_conversion_time\":$median$extra}")
+    }
+    "[${std.text.join(results,",")}]"
+}
+
+// test_funnel.py::test_funnel_exclusions_invalid_params
+test "PostHog rejects empty, reversed and out-of-range exclusion spans" {
+    let range = InsightDays { first: 1, last: 2, start: .None, end: .None }
+    let pairs: Vec<Vec<u64>> = [[1,1],[1,2],[2,1],[0,2],[0,1]]
+    for pair in pairs {
+        let start = pair[0]
+        let end = pair[1]
+        let query = std.json.Value.parse("{\"series\":[{\"kind\":\"EventsNode\",\"event\":\"A\"},{\"kind\":\"EventsNode\",\"event\":\"B\"}],\"funnelsFilter\":{\"exclusions\":[{\"kind\":\"EventsNode\",\"event\":\"X\",\"funnelFromStep\":$start,\"funnelToStep\":$end}]}}")?
+        assert funnel_statement(query,"test",range).is_empty() == (start != 0 || end != 1)
+    }
+}
+
+test "PostHog funnel breakdown keys preserve boxed event properties and reject unsupported types" {
+    let single = std.json.Value.parse(r#"{"breakdown":"channel"}"#)?
+    let boxed = std.json.Value.parse(r#"{"breakdown":["channel"]}"#)?
+    let unsupported = std.json.Value.parse(r#"{"breakdown":"channel","breakdown_type":"person"}"#)?
+    let keys = funnel_breakdown_keys(single) ?? fail std.Malformed { at: 0 }
+    assert keys.len() == 1 && keys[0] == "channel"
+    assert funnel_breakdown_keys(boxed) == .Some(keys)
+    assert funnel_breakdown_keys(unsupported) is .None
+}

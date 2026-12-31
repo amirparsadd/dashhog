@@ -1,0 +1,53 @@
+namespace dashhog
+
+// posthog/hogql/property.py: property_to_expr and _expr_to_compare_op.
+// Scalar event properties, with filter lists joined by AND and exact values by OR.
+priv fn supports_event_filters(filters: std.json.Value) -> bool {
+    if filters.is_null() { return true }
+    if !filters.is_array() { return false }
+    for i in 0..filters.len() {
+        let filter = filters.at(i) ?? return false
+        if trend_text(filter, "type") != "event" || trend_text(filter, "key").is_empty() { return false }
+        let op = trend_text(filter, "operator")
+        if op != "is_set" && op != "is_not_set" && op != "exact" && op != "" { return false }
+    }
+    true
+}
+
+priv fn matches_event_filters(filters: std.json.Value, row: std.json.Value) -> bool {
+    if filters.is_null() { return true }
+    let properties = trend_field(row, "properties")
+    for i in 0..filters.len() {
+        let filter = filters.at(i) ?? return false
+        let actual = trend_field(properties, trend_text(filter, "key"))
+        let op = trend_text(filter, "operator")
+        if op == "is_set" {
+            if actual.is_null() { return false }
+        } else if op == "is_not_set" {
+            if !actual.is_null() { return false }
+        } else {
+            let expected = trend_field(filter, "value")
+            if expected.is_array() {
+                let found = false
+                for j in 0..expected.len() {
+                    if actual == (expected.at(j) ?? .Null) { found = true }
+                }
+                if !found { return false }
+            } else if actual != expected { return false }
+        }
+    }
+    true
+}
+
+// posthog/hogql_queries/test/test_events_query_runner.py::test_is_set_boolean and test_is_not_set_boolean
+test "PostHog distinguishes false from unset and null" {
+    let set = std.json.Value.parse(r#"[{"type":"event","key":"boolean_field","operator":"is_set"}]"#)?
+    let unset = std.json.Value.parse(r#"[{"type":"event","key":"boolean_field","operator":"is_not_set"}]"#)?
+    for value in ["true", "false", "null"] {
+        let row = std.json.Value.parse("{\"properties\":{\"boolean_field\":$value}}")?
+        assert matches_event_filters(set, row) == (value != "null")
+        assert matches_event_filters(unset, row) == (value == "null")
+    }
+    let empty = std.json.Value.parse("{}")?
+    assert !matches_event_filters(set, empty) && matches_event_filters(unset, empty)
+}

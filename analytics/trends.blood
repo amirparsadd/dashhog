@@ -1,0 +1,107 @@
+namespace dashhog
+
+// PostHog at verify/posthog.rev, products/product_analytics/backend/hogql_queries/trends/
+// Daily UTC EventsNode count and active-actor branches. Return "" to the HTTP layer on unsupported queries.
+@derive(std.Json)
+priv struct DailySeries {
+    priv data: Vec<u64>
+    priv labels: Vec<str>
+    priv days: Vec<str>
+    priv count: u64
+    priv label: str
+    priv order: u64
+    priv custom_name: Option<str>
+}
+
+priv fn trend_text(node: std.json.Value, key: str) -> str {
+    let .Some(v) = node.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn trend_field(node: std.json.Value, key: str) -> std.json.Value {
+    node.get(key) ?? .Null
+}
+
+// posthog/hogql_queries/utils/query_date_range.py, QueryDateRange._date_from_unclipped,
+// posthog/utils.py, relative_date_parse_with_delta_mapping. Both bounds are inclusive.
+priv fn trend_day(value: str, today: i64) -> Option<i64> {
+    if value.starts_with("-") && value.ends_with("d") && value.len() > 2 {
+        let n = std.num.parse_u64(value[1..value.len() - 1]) ?? 99999
+        if n > 3660 { return .None }
+        return .Some(today - n.to_i64())
+    }
+    let date = std.time.parse_date(value) catch { std.Malformed { .. } => return .None }
+    .Some(std.time.days_from_civil(date))
+}
+
+priv fn trend_empty(node: std.json.Value) -> bool {
+    if node is .Null { return true }
+    if node is .List { items } { return items.len() == 0 }
+    false
+}
+
+// trends_query_runner.py, resolve_series_custom_name.
+priv fn trend_name(series: std.json.Value, event: str) -> Option<str> {
+    let custom = trend_text(series, "custom_name")
+    if !custom.is_empty() { return .Some(custom) }
+    let name = trend_text(series, "name")
+    if !name.is_empty() && name != event { return .Some(name) }
+    .None
+}
+
+priv fn trends_response(plan: DailyPlan, counts: Vec<u64>) -> str {
+    let first = plan.first
+    let last = plan.last
+    let weekdays = plan.weekdays
+    let cumulative = plan.cumulative
+    let n = day_slots(plan)
+    let results: Vec<DailySeries> = []
+    for index in 0..plan.series.len() {
+        let series = plan.series[index]
+        let event = trend_text(series, "event")
+        // TrendsQueryRunner.build_series_response, _filter_buckets_to_days and
+        // posthog/hogql_queries/utils/timestamp_utils.py format_label_date.
+        let days: Vec<str> = []
+        let labels: Vec<str> = []
+        let data: Vec<u64> = []
+        let count: u64 = 0
+        for i in 0..n {
+            let day = first + i.to_i64()
+            let iso = (((day + 3) % 7 + 7) % 7 + 1).to_u64()
+            if !weekdays.is_empty() && !weekdays.contains(iso) { continue }
+            let date = std.time.civil_from_days(day)
+            days.push(std.time.format_date(date))
+            labels.push("${date.day.to_u64()}-${std.time.month_short(date.month)}-${date.year}")
+            count += counts[index * n + i]
+            data.push(if cumulative { count } else { counts[index * n + i] })
+        }
+        let label = if event.is_empty() { "All events" } else { event.clone() }
+        let order = results.len()
+        results.push(DailySeries { data, labels, days, count, label, order, custom_name: trend_name(series, event) })
+    }
+    let from = std.time.format_date(std.time.civil_from_days(first))
+    let to = std.time.format_date(std.time.civil_from_days(last))
+    "{\"results\":${std.json.encode(results)},\"hasMore\":false,\"resolved_date_range\":{\"date_from\":\"${from}T00:00:00Z\",\"date_to\":\"${to}T23:59:59.999999Z\"}}"
+}
+
+// test/test_trends_query_runner.py::test_days_of_week_filters_events_and_day_buckets
+test "PostHog filters both events and day buckets" {
+    let request = r#"{"query":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"$pageview"}],"dateRange":{"date_from":"2020-01-06","date_to":"2020-01-12","daysOfWeek":[1,2]},"interval":"day"}}"#
+    let plan = daily_plan(insight_source(request), 0) ?? fail std.Malformed { at: 0 }
+    let response = std.json.Value.parse(daily_response(plan, [1,1,0,0,0,1,0]))?
+    let series = trend_field(response, "results").at(0)?
+    assert std.json.encode(trend_field(series, "days")) == r#"["2020-01-06","2020-01-07"]"#
+    assert std.json.encode(trend_field(series, "labels")) == r#"["6-Jan-2020","7-Jan-2020"]"#
+    assert std.json.encode(trend_field(series, "data")) == "[1,1]"
+    assert std.json.encode(trend_field(series, "count")) == "2"
+}
+
+// test/test_trends_query_runner.py::test_trends_aggregation_{dau,wau,mau}
+test "PostHog daily weekly and monthly active users" {
+    let query = std.json.Value.parse(r#"{"kind":"TrendsQuery","dateRange":{"date_from":"2020-01-09","date_to":"2020-01-20"},"series":[{"kind":"EventsNode","event":"$pageview","math":"dau"},{"kind":"EventsNode","event":"$pageview","math":"weekly_active"},{"kind":"EventsNode","event":"$pageview","math":"monthly_active"}]}"#)?
+    let plan = daily_plan(query, 0) ?? fail std.Malformed { at: 0 }
+    assert daily_sql(plan, "team", 0).contains("uniqExact")
+    assert daily_sql(plan, "team", 1).contains("range(7)")
+    assert daily_sql(plan, "team", 2).contains("range(30)")
+    assert day_slots(plan) == 12
+}

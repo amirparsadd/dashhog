@@ -1,0 +1,162 @@
+namespace dashhog
+
+// Optional, private-network Redis. Keep credentials out of diagnostics and
+// never downgrade a rediss URL to a plaintext connection.
+priv struct Redis {
+    priv host: str = ""
+    priv port: u16 = 6379
+    priv auth: Vec<str> = []
+    priv db: u64 = 0
+}
+
+priv struct RedisLookup {
+    priv key: str = ""
+    priv value: str = ""
+}
+
+priv fn redis_url(raw: str) -> Redis fails { std.Malformed } {
+    if !raw.starts_with("redis://") || raw.len() > 4096 { fail std.Malformed { at: 0 } }
+    let url = std.url.parse(raw)?
+    let port = url.port ?? 6379
+    if url.host.is_empty() || port == 0 || url.query is .Some(_) || url.fragment is .Some(_) {
+        fail std.Malformed { at: 0 }
+    }
+    let db: u64 = 0
+    if !url.path.is_empty() && url.path != "/" {
+        if !url.path.starts_with("/") { fail std.Malformed { at: 0 } }
+        db = std.text.parse_u64(url.path[1..]) ?? fail std.Malformed { at: 0 }
+    }
+    let auth: Vec<str> = []
+    if !url.userinfo.is_empty() {
+        let user = ""
+        let password = ""
+        std.url.decode_component(url.username(), mut user)?
+        std.url.decode_component(url.password(), mut password)?
+        if password.is_empty() { fail std.Malformed { at: 0 } }
+        auth.push("AUTH")
+        if !user.is_empty() { auth.push(user) }
+        auth.push(password)
+    }
+    Redis { host: url.host, port, auth, db }
+}
+
+priv fn redis_config() -> Redis needs { std.sys.Env } {
+    redis_url(std.os.env("DASHHOG_REDIS_URL") ?? "") ?? Redis {}
+}
+
+// Match the pinned posthog/hogql_queries/query_runner.py ExecutionMode and
+// get_cache_payload boundaries for our synchronous, admin-only UTC runners.
+// As in posthog/utils.py:generate_cache_key, namespace by team and SHA-256.
+// Hash the entire request, including modifiers and series custom names, since
+// DashHog returns the final serialized response. Bump v1 for schema changes.
+priv fn redis_cacheable(body: str) -> bool {
+    if body.len() > 262144 { return false }
+    let request = std.json.Value.parse(body) ?? return false
+    if !request.is_object() { return false }
+    if request.get_view("refresh") is .Some(refresh) {
+        if !refresh.is_null() && refresh.as_bool() != .Some(false) {
+            let mode = refresh.as_str() ?? return false
+            if mode != "blocking" && mode != "async" && mode != "async_except_on_cache_miss" && mode != "lazy_async" { return false }
+        }
+    }
+    true
+}
+
+priv fn redis_prefix(team: str) -> str {
+    let id = (std.Uuid.parse(team) ?? return "").text()
+    "dashhog:v1:$id"
+}
+
+// An expiring generation prevents stale writers from repopulating a team
+// after capture. NX on cold start and random generations also handle eviction.
+priv fn redis_lookup(redis: Redis, team: str, body: str) -> RedisLookup needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if redis.host.is_empty() || !redis_cacheable(body) { return RedisLookup {} }
+    let prefix = redis_prefix(team)
+    if prefix.is_empty() { return RedisLookup {} }
+    let deadline = std.sys.Clock.now() + 150_000_000
+    let fd = redis_connect(redis, deadline) ?? return RedisLookup {}
+    defer std.sys.Net.close_quiet(move fd)
+    let epoch = "$prefix:generation"
+    let generation = redis_exchange(fd, ["GET", epoch.clone()], deadline) ?? return RedisLookup {}
+    if generation.is_empty() {
+        generation = (std.Uuid.v4() ?? return RedisLookup {}).text()
+        let created = redis_exchange(fd, ["SET", epoch, generation.clone(), "EX", "120", "NX"], deadline) ?? return RedisLookup {}
+        if created != "OK" { return RedisLookup {} }
+    } else {
+        let _ = std.Uuid.parse(generation) ?? return RedisLookup {}
+    }
+    let day = std.time.days_from_civil(std.time.utc(std.sys.Clock.wall()).date)
+    let digest = std.enc.hex_32(std.crypto.sha256(body))
+    let key = "$prefix:query:$generation:$day:$digest"
+    let cached = redis_exchange(fd, ["GET", key.clone()], deadline) ?? return RedisLookup {}
+    let value = redis_unpack(key, cached)
+    RedisLookup { key, value }
+}
+
+// Bind each cached payload to its key, including tenant and generation.
+// This detects corrupt or misplaced entries. Redis must be a trusted service.
+priv fn redis_unpack(key: str, cached: str) -> str {
+    let prefix = "$key\n"
+    if !cached.starts_with(prefix) { return "" }
+    let value = cached[prefix.len()..]
+    if !redis_result(value) { return "" }
+    value.clone()
+}
+
+priv fn redis_result(value: str) -> bool {
+    if value.is_empty() || value.len() > 262144 { return false }
+    let response = std.json.Value.parse(value) ?? return false
+    (response.get_view("results") ?? return false).is_array()
+}
+
+// Best effort only. Redis errors must never change query or capture status.
+priv fn redis_set_ex(redis: Redis, key: str, value: str, ttl: u64) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 150_000_000
+    let fd = redis_connect(redis, deadline) ?? return
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = redis_exchange(fd, ["SET", key.clone(), value.clone(), "EX", "$ttl"], deadline) ?? return
+}
+
+priv fn redis_store(redis: Redis, cache: RedisLookup, result: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if redis.host.is_empty() || cache.key.is_empty() || !cache.value.is_empty() || !redis_result(result) { return }
+    let key = cache.key
+    redis_set_ex(redis, key, "$key\n$result", 30)
+}
+
+priv fn redis_invalidate(redis: Redis, team: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if redis.host.is_empty() { return }
+    let prefix = redis_prefix(team)
+    if prefix.is_empty() { return }
+    let generation = (std.Uuid.v4() ?? return).text()
+    redis_set_ex(redis, "$prefix:generation", generation, 120)
+}
+
+test "Redis URL selects private database and decodes ACL credentials" {
+    let redis = redis_url("redis://client:p%40ss%3Aword@redis:6380/3")?
+    assert redis.host == "redis" && redis.port == 6380 && redis.db == 3
+    assert redis.auth.len() == 3 && redis.auth[1] == "client" && redis.auth[2] == "p@ss:word"
+    let plain = redis_url("redis://127.0.0.1")?
+    assert plain.port == 6379 && plain.db == 0 && plain.auth.is_empty()
+    let password = redis_url("redis://:secret@localhost/")?
+    assert password.auth.len() == 2 && password.auth[1] == "secret"
+    for bad in ["rediss://redis", "redis://", "redis://redis:0", "redis://redis/1/2", "redis://redis/?tls=true", "redis://user@redis"] {
+        assert (try redis_url(bad)) is .Err(_)
+    }
+}
+
+test "Redis forced refresh and malformed requests bypass the cache" {
+    assert redis_cacheable(r#"{"query":{},"refresh":"blocking"}"#)
+    assert !redis_cacheable(r#"{"refresh":true}"#)
+    assert !redis_cacheable(r#"{"refresh":"force_blocking"}"#)
+    assert !redis_cacheable(r#"{"refresh":"force_async"}"#)
+    assert !redis_cacheable("[]")
+    assert !redis_cacheable("invalid")
+    assert redis_prefix("invalid").is_empty()
+}
+
+test "Redis rejects corrupt and misplaced entries" {
+    assert redis_unpack("a", "b\n{\"results\":[]}").is_empty()
+    assert redis_unpack("a", "a\n{\"results\":null}").is_empty()
+    assert redis_unpack("a", "a\n{}").is_empty()
+    assert redis_unpack("a", "a\n{\"results\":[]}\n") == "{\"results\":[]}\n"
+}

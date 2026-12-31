@@ -1,0 +1,103 @@
+namespace dashhog
+
+priv fn survey_sdk(server: Server, req: Request) -> PgResponse needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    if server.token.is_empty() || !std.crypto.ct_eq(server.token,pg_filter(req.query,"token")) { return PgResponse { status: 401, body: "{}" } }
+    let body = pg_query(server.pg,"""
+      SELECT jsonb_build_object('surveys',coalesce(jsonb_agg(
+        (SELECT jsonb_object_agg(key,value) FROM jsonb_each(doc) WHERE key IN
+         ('id','name','type','questions','conditions','appearance','start_date','end_date','current_iteration',
+          'current_iteration_start_date','schedule','enable_partial_responses') OR (key='translations' AND value!='null'))
+        || jsonb_strip_nulls(jsonb_build_object('linked_flag_key',linked_key,'targeting_flag_key',target_key,'internal_targeting_flag_key',internal_key))
+        ORDER BY (doc->>'start_date')::timestamptz,doc->>'created_at',id),'[]'))
+      FROM dashhog.survey_details WHERE team=$$1 AND doc->>'start_date' IS NOT NULL AND doc->>'end_date' IS NULL
+      AND doc->>'type'!='external_survey' AND doc->>'archived'='false'
+    """,[server.instance.team.clone()])?
+    PgResponse { status: 200, body }
+}
+
+priv fn survey_page(server: Server, query: str, suffix: str, limit: u64) -> str {
+    let url = "/api/projects/${server.team_id}/surveys/$suffix?"
+    for pair in query.split("&") {
+        if !pair.is_empty() && !pair.starts_with("offset=") && !pair.starts_with("limit=") { url.push("$pair&") }
+    }
+    url.push("limit=$limit&offset=")
+    url
+}
+
+priv fn survey_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="surveys" { return .None }
+    let team = server.instance.team
+    let query = req.query
+    let id = if parts.len()>5 { parts[5].clone() } else { "" }
+    let action = if parts.len()>6 { parts[6].clone() } else { "" }
+    let missing = PgResponse { status: 404, body: "{}" }
+    let method = req.method
+    if parts.len()==5 && method=="GET" {
+        let state = pg_filter(query,"status")
+        if !state.is_empty() && state!="draft" && state!="running" && state!="complete" { return pg_response(400,"{}") }
+        let limit = std.text.parse_u64(pg_filter(query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(query,"offset")) ?? 0
+        if limit==0 || limit>1000 || offset>2147483647 { return pg_response(400,"{}") }
+        let body = pg_query(server.pg,"""
+          WITH matched AS (SELECT doc FROM dashhog.survey_details WHERE team=$$1
+            AND ($$2='' OR ($$2='draft' AND doc->>'start_date' IS NULL) OR ($$2='complete' AND doc->>'end_date' IS NOT NULL)
+              OR ($$2='running' AND doc->>'start_date' IS NOT NULL AND doc->>'end_date' IS NULL))
+            AND ($$3='' OR doc->>'type'=$$3) AND ($$4='' OR doc->>'archived'=lower($$4))
+            AND ($$5='' OR id::text=ANY(string_to_array($$5,','))) AND ($$6='' OR doc->>'linked_flag_id'=$$6)
+            AND ($$7='' OR strpos(lower(doc->>'name'),lower($$7))>0 OR strpos(lower(doc->>'description'),lower($$7))>0)
+            AND ($$8='' OR doc#>>'{created_by,id}'=$$8))
+          SELECT jsonb_build_object('count',(SELECT count(*) FROM matched),'next',CASE WHEN (SELECT count(*) FROM matched)>${offset+limit} THEN $$9::text||${offset+limit} END,
+            'previous',CASE WHEN $offset>0 THEN $$9::text||greatest($offset-$limit,0) END,
+            'results',coalesce(jsonb_agg(doc),'[]')) FROM
+            (SELECT doc FROM matched ORDER BY doc->>'created_at' DESC LIMIT $limit OFFSET $offset) page
+        """,[team.clone(),state,pg_filter(query,"type"),pg_filter(query,"archived"),pg_filter(query,"ids"),
+             pg_filter(query,"linked_flag_id"),pg_filter(query,"search"),pg_filter(query,"created_by"),survey_page(server,query,"",limit)])?
+        return pg_response(200,body)
+    }
+    if parts.len()==6 && method=="GET" && id=="stats" { return survey_stats(server,query,"",.Null)? }
+    if parts.len()==6 && method=="GET" && id=="responses_count" { return survey_responses(server,query,"")? }
+    if parts.len()==6 && method=="GET" && id=="question_labels" {
+        return pg_response(200,pg_query(server.pg,"""
+          SELECT jsonb_build_object('labels',coalesce(jsonb_agg(jsonb_build_object(
+            'question_id',q->'id','question_text',q->'question','question_index',i-1,
+            'survey_id',id,'survey_name',doc->'name') ORDER BY id,i),'[]'))
+          FROM dashhog.surveys CROSS JOIN LATERAL jsonb_array_elements(nullif(doc->'questions','null')) WITH ORDINALITY a(q,i)
+          WHERE team=$$1 AND q->>'id' IS NOT NULL
+        """,[team.clone()])?)
+    }
+    if parts.len()>5 {
+        let doc = pg_query(server.pg,"SELECT doc FROM dashhog.survey_details WHERE team=$$1 AND id::text=$$2",[team.clone(),id.clone()])?
+        if doc.is_empty() { return .Some(missing) }
+        if method=="GET" {
+            if parts.len()==6 { return pg_response(200,doc) }
+            if parts.len()==7 && action=="stats" { return survey_stats(server,query,id,std.json.Value.parse(doc) ?? .Null)? }
+            if parts.len()==7 && action=="responses" { return survey_responses(server,query,id)? }
+            if parts.len()==7 && action=="archived-response-uuids" {
+                return pg_response(200,pg_query(server.pg,"SELECT coalesce(jsonb_agg(response),'[]') FROM dashhog.survey_archive WHERE team=$$1 AND survey=$$2",[team.clone(),id])?)
+            }
+            return .Some(missing)
+        }
+        if method=="POST" && parts.len()==9 && action=="responses" {
+            if (try std.Uuid.parse(parts[7])) is .Err(_) { return pg_response(400,r#"{"detail":"Invalid UUID format"}"#) }
+            let stmt = if parts[8]=="archive" { "INSERT INTO dashhog.survey_archive VALUES($$1,$$2,$$3) ON CONFLICT DO NOTHING" }
+                else if parts[8]=="unarchive" { "DELETE FROM dashhog.survey_archive WHERE team=$$1 AND survey=$$2 AND response=$$3" }
+                else { return .Some(missing) }
+            let _ = pg_query(server.pg,stmt,[team.clone(),id,parts[7].clone()])?
+            return pg_response(200,"200")
+        }
+    }
+    let op = if parts.len()==5 && method=="POST" { "create" }
+        else if parts.len()==6 && (method=="PUT" || method=="PATCH") { "update" }
+        else if parts.len()==6 && method=="DELETE" { "delete" }
+        else if parts.len()==7 && method=="POST" && (action=="launch" || action=="stop") { action.clone() }
+        else { return pg_response(405,"{}") }
+    let payload = if op=="create" || op=="update" { req.body.clone() } else { "{}" }
+    if !(std.json.Value.parse(payload) ?? .Null).is_object() || payload.contains("\\u0000") { return pg_response(400,"{}") }
+    let body = pg_query(server.pg,"SELECT dashhog.survey_write($$1,$$2,$$3,$$4)",[team.clone(),id,op.clone(),payload])?
+    let row = std.json.Value.parse(body) ?? fail std.Malformed { at: 0 }
+    if row.get_view("detail") is .Some(_) { return pg_response(trend_field(row,"status").as_u64() ?? 400,body) }
+    if op=="delete" { return pg_response(204,"") }
+    pg_response(if op=="create" { 201 } else { 200 },body)
+}
