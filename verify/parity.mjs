@@ -3,7 +3,7 @@
 export const cases = [
     ['rust/capture', 'POST /capture, /batch, /e, /engage', 'rust/capture/src/v0_request.rs', 'rust/capture/tests/events.rs', 'capture', 'restart.mjs', 'Node SDK v5, UTC buckets, forced restart', 'Additional SDKs, replay payloads and quota rules'],
     ['rust/capture', 'POST /i/v1/analytics/events', 'rust/capture/src/v1/analytics/router.rs', 'rust/capture/tests/v1_http_integration.rs', 'capture_v1', 'capture-v1.mjs', 'SDK v6, accepted and invalid event outcomes', 'AI routing and exact retry behavior across all sinks'],
-    ['posthog/api', 'organizations, projects, environments', 'posthog/api/project.py', 'posthog/api/test/test_project.py', 'postgres_scope', 'projects.py', 'Project creation, membership, switching, isolation and deactivation', 'Invites, SSO and multi-user role administration'],
+    ['posthog/api', 'organizations, projects, environments', 'posthog/api/project.py', 'posthog/api/test/test_project.py', 'postgres_scope', 'projects.py', 'Project creation, membership, switching, isolation and deactivation', 'SSO/SAML/OIDC, 2FA and service accounts (invites, members, signup, reset and verification are ported)'],
     ['posthog/api', 'personal_api_keys', 'posthog/api/personal_api_key.py', 'posthog/api/test/test_personal_api_keys.py', 'postgres_keys', 'projects.py', 'Project restrictions, key rotation and revocation', 'Service accounts and the complete upstream scope catalog'],
     ['posthog/api', 'persons', 'posthog/api/person.py', 'posthog/api/test/test_person.py', 'person_api', 'persons.py', 'Identity merges, aliases, property precedence, replay and project isolation', 'Full historical merge and deletion semantics'],
     ['posthog/api', 'cohorts', 'posthog/api/cohort.py', 'posthog/api/test/test_cohort.py', 'cohort_api', 'cohorts.py', 'Static and nested membership, predicates, flag targeting and project isolation', 'Warehouse cohorts and full behavioral predicate set'],
@@ -16,10 +16,10 @@ export const cases = [
     ['posthog/hogql_queries', 'EventsQuery', 'posthog/hogql_queries/events_query_runner.py', 'posthog/hogql_queries/test/test_events_query_runner.py', 'events_query', 'grouped.mjs', 'Event filters and timestamp/UUID cursor pagination', 'General expressions and joins'],
 ]
 for (const [kind, local, test, scope, gap] of [
-    ['trends', 'grouped_queries', 'grouped.mjs', 'UTC totals, active windows and cumulative distincts', 'Formulae, breakdown combinations and timezone parity'],
+    ['trends', 'grouped_queries', 'grouped.mjs', 'UTC totals, active windows and cumulative distincts', 'Formulae and breakdown combinations (project-timezone bucketing is ported)'],
     ['stickiness', 'grouped_queries', 'grouped.mjs', 'Interval counts and cumulative buckets', 'All identity and filter modes'],
     ['retention', 'retention', 'grouped.mjs', 'Daily recurrence, thresholds and matrix values', 'Alternative cohorts and interval modes'],
-    ['lifecycle', 'lifecycle', 'journeys.mjs', 'Lifecycle states and UTC interval boundaries', 'Person creation history and local timezones'],
+    ['lifecycle', 'lifecycle', 'journeys.mjs', 'Lifecycle states and UTC interval boundaries', 'Person creation history (local timezones and week-start are ported)'],
     ['funnels', 'funnels', 'journeys.mjs', 'Ordered, strict and unordered steps, repeated events, exclusions and breakdowns', 'All optional-step and attribution combinations'],
     ['paths', 'paths', 'journeys.mjs', 'Path edges and repeated events', 'Every sessionization and wildcard rule'],
 ]) {

@@ -117,7 +117,7 @@ priv fn person_migrations() -> str {
             seen := (ev->>'timestamp')::timestamptz;
             other := item->>1;
             link := coalesce(other<>did AND person_mergeable(other) AND person_mergeable(did),false);
-            identify := kind='$$identify' OR link;
+            identify := coalesce(link OR (kind='$$identify' AND person_mergeable(did) AND (other='' OR person_mergeable(other))),false);
             SELECT person_id INTO target FROM posthog_persondistinctid WHERE team_id=tid AND distinct_id=did;
             IF link THEN
                 SELECT p.* INTO src FROM posthog_person p JOIN posthog_persondistinctid d
@@ -126,12 +126,21 @@ priv fn person_migrations() -> str {
                     link := false;
                 ELSIF target IS NULL THEN
                     target := src.id;
-                ELSIF src.id<>target THEN
+                ELSIF src.id<>target AND (SELECT count(*) FROM posthog_persondistinctid WHERE team_id=tid AND person_id=src.id) <= 10000 THEN
                     UPDATE posthog_person SET properties=src.properties || properties,
-                        created_at=least(created_at,src.created_at),last_seen_at=greatest(last_seen_at,src.last_seen_at)
+                        created_at=coalesce((SELECT min(v) FROM unnest(ARRAY[created_at,src.created_at]) v WHERE v>'1970-01-01'::timestamptz),least(created_at,src.created_at)),
+                        last_seen_at=greatest(last_seen_at,src.last_seen_at)
                         WHERE team_id=tid AND id=target;
                     UPDATE posthog_persondistinctid SET person_id=target WHERE team_id=tid AND person_id=src.id;
+                    UPDATE posthog_cohort c SET members=(
+                        SELECT array_agg(DISTINCT CASE WHEN u=src.uuid THEN (SELECT uuid FROM posthog_person WHERE team_id=tid AND id=target) ELSE u END)
+                        FROM unnest(c.members) u
+                    ) WHERE c.team_id=tid AND c.is_static AND src.uuid=ANY(c.members);
                     DELETE FROM posthog_person WHERE team_id=tid AND id=src.id;
+                ELSIF src.id<>target THEN
+                    -- Move limit exceeded (upstream defers the source): keep both persons.
+                    link := false;
+                    identify := false;
                 END IF;
             END IF;
             IF target IS NULL THEN
@@ -161,8 +170,7 @@ priv fn person_migrations() -> str {
                     CASE WHEN jsonb_typeof(removed)='array' THEN removed ELSE '[]' END) WHERE jsonb_typeof(value)='string');
             END IF;
             UPDATE posthog_person SET
-                properties=(once_props || properties || set_props) - ARRAY(
-                    SELECT k FROM unnest(keys_to_remove) k WHERE properties ? k),
+                properties=(once_props || properties || set_props) - keys_to_remove,
                 is_identified=is_identified OR identify,
                 last_seen_at=greatest(last_seen_at,date_trunc('hour',seen,'UTC'))
                 WHERE team_id=tid AND id=target;
