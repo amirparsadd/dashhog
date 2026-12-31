@@ -34,12 +34,13 @@ priv fn event_definition_migrations() -> str {
     CREATE OR REPLACE FUNCTION dashhog.event_doc(d dashhog.posthog_eventdefinition)
     RETURNS jsonb LANGUAGE sql STABLE AS $$doc$$
         SELECT (to_jsonb(d)-'team_id'-'project_id') ||
-            jsonb_build_object('is_action',false,'post_to_slack',false,'enforcement_mode','allow')
+            jsonb_build_object('query_usage',NULL,'is_action',false,'post_to_slack',false,'enforcement_mode','allow')
     $$doc$$;
     CREATE OR REPLACE FUNCTION dashhog.event_invalid(attr text, msg text DEFAULT 'Invalid input.')
     RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$invalid$$
         SELECT jsonb_build_object('type','validation_error','code','invalid_input','attr',attr,'detail',msg)
     $$invalid$$;
+    ${event_definition_usage_sql()}
     ${event_definition_list_sql()}
     ${event_definition_write_sql()}
     """
@@ -49,10 +50,11 @@ priv fn event_definition_write_sql() -> str {
     """
     CREATE OR REPLACE FUNCTION dashhog.event_definitions(t bigint, tenant uuid, verb text, pk text, raw text,
         url text, names jsonb, orders jsonb, exact_name text, kind text, term text, tag_filter text,
-        excluded text, stale text, lim text, offval text, fuzzy text)
+        excluded text, stale text, lim text, offval text, fuzzy text, include_usage boolean, metrics boolean, only_stale text)
     RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog AS $$api$$
     DECLARE
         project bigint;
+        zone text;
         d posthog_eventdefinition;
         body jsonb;
         field text;
@@ -61,7 +63,7 @@ priv fn event_definition_write_sql() -> str {
         result jsonb;
         missing constant jsonb := '{"detail":"Not found."}';
     BEGIN
-        SELECT project_id INTO STRICT project FROM posthog_team WHERE id=t AND uuid=tenant;
+        SELECT project_id,timezone INTO STRICT project,zone FROM posthog_team WHERE id=t AND uuid=tenant;
         IF pk='primary_properties' THEN
             SELECT jsonb_object_agg(name,primary_property) INTO result FROM posthog_eventdefinition
             WHERE coalesce(project_id,team_id)=project AND primary_property IS NOT NULL AND
@@ -72,14 +74,21 @@ priv fn event_definition_write_sql() -> str {
             SELECT event_doc(e) INTO result FROM posthog_eventdefinition e WHERE coalesce(project_id,team_id)=project AND name=exact_name;
             RETURN coalesce(result,jsonb_build_object('detail',format('Event definition with name ''%s'' not found',exact_name)));
         ELSIF pk='' AND verb='GET' THEN
-            RETURN event_definition_list(project,url,names,orders,kind,term,tag_filter,excluded,stale,lim,offval,fuzzy);
+            RETURN event_definition_list(project,url,names,orders,kind,term,tag_filter,excluded,stale,lim,offval,fuzzy,t,zone,include_usage,only_stale);
         ELSIF pk NOT IN ('','bulk_update_tags') THEN
             BEGIN
                 SELECT * INTO d FROM posthog_eventdefinition WHERE coalesce(project_id,team_id)=project AND id=pk::uuid FOR UPDATE;
                 IF NOT FOUND THEN RETURN missing; END IF;
             EXCEPTION WHEN invalid_text_representation THEN RETURN missing;
             END;
-            IF verb='GET' THEN RETURN event_doc(d); END IF;
+            IF metrics THEN
+                RETURN jsonb_build_object('query_usage_30_day',(SELECT count(*) FROM event_query_usage
+                    WHERE team_id=t AND name=d.name AND viewed_at>=(((now() AT TIME ZONE zone)-interval '30 days') AT TIME ZONE zone)));
+            END IF;
+            IF verb='GET' THEN
+                IF include_usage THEN RETURN event_doc(d)||jsonb_build_object('query_usage',event_usage(t,d.name,zone,true)); END IF;
+                RETURN event_doc(d);
+            END IF;
             IF verb='DELETE' THEN
                 DELETE FROM posthog_eventdefinition WHERE coalesce(project_id,team_id)=project AND id=d.id;
                 RETURN '{}';

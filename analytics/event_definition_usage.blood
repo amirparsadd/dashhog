@@ -1,0 +1,89 @@
+namespace dashhog
+
+// posthog/hogql_queries/utils/event_usage.py. Tracking is best effort on both
+// cache paths. A failure here must not change a successful query response.
+priv fn event_definition_track(server: Server, body: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let query = insight_source(body)
+    let scene = trend_text(trend_field(query,"tags"),"scene")
+    if scene=="EventDefinition" || scene=="PropertyDefinition" { return }
+    let names = event_definition_hog_names(query)
+    let _ = pg_query(server.pg,"SELECT dashhog.event_track($$1,$$2,$$3)",
+        [server.instance.team.clone(),query.encode(),std.json.encode(names)]) ?? return
+}
+
+// Reuse the restricted runner's lexer so quoted literals cannot inject references.
+priv fn event_definition_hog_names(query: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    if trend_text(query,"kind")!="HogQLQuery" { return names }
+    let tokens = hog_lex(trend_text(query,"query")) ?? return names
+    for i in 0..tokens.len() {
+        if i+2>=tokens.len() || tokens[i+1]!="=" || (hog_name(tokens[i]) ?? "")!="event" { continue }
+        let raw = tokens[i+2]
+        if raw.starts_with("'") {
+            names.push(raw[1..raw.len()-1].clone().replace("''","'"))
+        } else if raw=="{" && i+4<tokens.len() && tokens[i+4]=="}" {
+            names.push(trend_text(trend_field(query,"values"),tokens[i+3]))
+        }
+    }
+    names
+}
+
+priv fn event_definition_usage_sql() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS dashhog.event_query_usage (
+        team_id bigint NOT NULL REFERENCES dashhog.posthog_team ON DELETE CASCADE,
+        name varchar(400) NOT NULL, viewed_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS event_usage_window ON dashhog.event_query_usage(team_id,viewed_at,name);
+    CREATE INDEX IF NOT EXISTS event_usage_name ON dashhog.event_query_usage(team_id,name,viewed_at);
+    CREATE OR REPLACE FUNCTION dashhog.event_track(tenant uuid, body jsonb, hog_names jsonb)
+    RETURNS void LANGUAGE plpgsql SET search_path=dashhog AS $$track$$
+    DECLARE tid bigint;
+    BEGIN
+        SELECT id INTO STRICT tid FROM posthog_team WHERE uuid=tenant;
+        WITH nodes AS (
+            SELECT node FROM jsonb_path_query(body,'strict $$.** ? (@.type() == "object")') node
+            WHERE node->>'kind' IN ('EventsQuery','EventsNode','FunnelExclusionEventsNode')
+        ), refs AS (
+            SELECT node->>'event' AS name FROM nodes WHERE jsonb_typeof(node->'event')='string'
+            UNION
+            SELECT item#>>'{}' FROM nodes CROSS JOIN LATERAL
+                jsonb_array_elements(CASE WHEN jsonb_typeof(node->'events')='array' THEN node->'events' ELSE '[]' END) item
+            WHERE jsonb_typeof(item)='string'
+            UNION
+            SELECT value FROM jsonb_array_elements_text(hog_names)
+            UNION
+            SELECT coalesce(body->'retentionFilter'->entity->>'id','$$pageview')
+            FROM unnest(ARRAY['targetEntity','returningEntity']) entity WHERE body->>'kind'='RetentionQuery'
+        )
+        INSERT INTO event_query_usage(team_id,name)
+            SELECT tid,name FROM refs WHERE length(name) BETWEEN 1 AND 400 ORDER BY name LIMIT 50;
+        IF FOUND THEN
+            DELETE FROM event_query_usage WHERE ctid IN (SELECT ctid FROM event_query_usage
+                WHERE team_id=tid AND viewed_at<now()-interval '68 days' LIMIT 500);
+        END IF;
+    END $$track$$;
+
+    -- posthog/taxonomy/query_usage.py. Compare equal partial days in local time.
+    CREATE OR REPLACE FUNCTION dashhog.event_usage(tid bigint, event_name text, zone text, detail boolean)
+    RETURNS jsonb LANGUAGE sql STABLE SET search_path=dashhog AS $$usage$$
+        WITH local_time AS (SELECT now() AT TIME ZONE zone AS local_now),
+        daily AS (
+            SELECT (viewed_at AT TIME ZONE zone)::date AS day,count(*) AS views
+            FROM event_query_usage,local_time WHERE team_id=tid AND name=event_name
+                AND viewed_at>=((local_now::date-29)::timestamp AT TIME ZONE zone) GROUP BY 1
+        )
+        SELECT jsonb_build_object('total',sum(coalesce(views,0)),
+            'daily',jsonb_agg(jsonb_build_object('date',local_now::date-n,'count',coalesce(views,0)) ORDER BY n DESC),
+            'previous_total',CASE WHEN detail AND EXISTS(
+                SELECT FROM event_query_usage WHERE team_id=tid
+                    AND viewed_at>=((local_now::date-66)::timestamp AT TIME ZONE zone)
+                    AND viewed_at<((local_now::date-59)::timestamp AT TIME ZONE zone))
+                THEN (SELECT count(*) FROM event_query_usage WHERE team_id=tid AND name=event_name
+                    AND viewed_at>=((local_now::date-59)::timestamp AT TIME ZONE zone)
+                    AND viewed_at<((local_now-interval '30 days') AT TIME ZONE zone)) END)
+        FROM local_time CROSS JOIN generate_series(0,29) n LEFT JOIN daily ON day=local_now::date-n
+        GROUP BY local_now
+    $$usage$$;
+    """
+}

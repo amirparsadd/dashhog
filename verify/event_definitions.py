@@ -7,12 +7,16 @@ import tempfile
 from uuid import uuid4
 
 sys.dont_write_bytecode = True
-from stack import App, Stack, check, ME
+from stack import App, Stack, check, ME, QUERY, wait_for
 
 
 def run(stack, binary):
     stack.postgres(('alpha',))
     stack.clickhouse()
+    if '--kafka' in sys.argv:
+        stack.kafka()
+    if '--redis' in sys.argv:
+        stack.redis()
     app = App(stack, binary, 'alpha')
     app.start()
 
@@ -70,12 +74,18 @@ def run(stack, binary):
     batch = [dict(event=name, distinct_id='abc', properties={}, uuid=str(uuid4()), timestamp='2020-01-01T00:00:00Z')
              for name in ['purchase', 'purchase', 'installed_app', 'rated_app', '$pageview', 'entered_free_trial']]
     app.request('/batch/', {'api_key': app.token, 'batch': batch}, auth='')
+    if app.worker:
+        check(app.request(path)['last_seen_at'] is None, 'Deferred until Kafka delivery')
+        app.worker.start()
+        app.worker.ready(lambda: stack.ch_query('SELECT count() FROM dashhog.events') == str(len(batch)))
     app.events.extend(batch)
     seen = app.request(path)
     check(seen['created_at'] and seen['last_seen_at'] and seen['primary_property'] == 'sku', 'First capture')
     send('PATCH', path, {'primary_property': 'product', 'tags': ['edited']})
     before = app.request(path)
     app.request('/batch/', {'api_key': app.token, 'batch': batch}, auth='')
+    if app.worker:
+        wait_for('Kafka replay', lambda: stack.ch_query('SELECT count() FROM dashhog.events') == str(2 * len(batch)))
     check(before == app.request(base + 'by_name/?name=purchase'), 'Retry preserves UUID and edits')
     check(app.request(other + 'by_name/?name=purchase') == foreign, 'Scoped ingestion')
     check(app.request(base + 'primary_properties/?names=x&names=purchase') == {
@@ -105,9 +115,42 @@ def run(stack, binary):
     second = app.request(page['next'])
     check(page['count'] == 6 and not page['count_is_capped'] and
           app.request(second['previous'])['results'] == page['results'], 'Pagination')
+    check(len(names('only_stale=true')) == 5, 'Only stale excludes unseen')
+    check(row['query_usage'] is None, 'Usage opt-in')
+    query = {'query': {'kind': 'EventsQuery', 'after': 'all', 'select': ['uuid'],
+                       'events': ['purchase', 'purchase']}}
+    for _ in range(3):
+        app.request(QUERY, query)
+    if '--redis' in sys.argv:
+        info = stack.redis_cmd('INFO', 'stats')
+        hits = next(int(line.split(':')[1]) for line in info.splitlines() if line.startswith('keyspace_hits:'))
+        check(hits >= 4, 'Redis generation and response hits')
+    app.request(QUERY, {'query': {**query['query'], 'tags': {'scene': 'EventDefinition'}}})
+    app.request(QUERY, {'query': {**query['query'], 'event': 'rated_app'}})
+    app.request(QUERY, {'query': {**query['query'], 'select': ['unsupported']}}, expected=400)
+    check(app.request(path + 'metrics/', auth=reader) == {'query_usage_30_day': 4}, 'Metrics and deduplication')
+    check(app.request(other + foreign['id'] + '/metrics/')['query_usage_30_day'] == 0, 'Foreign metrics')
+    app.request(other + row['id'] + '/metrics/', expected=404)
+    send('DELETE', path + 'metrics/', {}, 405)
+    page = app.request(base + '?ordering=-query_usage&include=unknown&include=x,query_usage&limit=2')
+    check([r['name'] for r in page['results']] == ['purchase', 'rated_app'], 'Most queried')
+    usage = page['results'][0]['query_usage']
+    check(len(usage['daily']) == 30 and usage['daily'][-1]['count'] == usage['total'] == 4 and
+          usage['previous_total'] is None, 'Daily series')
+    check(app.request(page['next'])['results'][0]['query_usage']['total'] == 0, 'Unused definitions')
+    check(names('ordering=query_usage&limit=2&offset=4') == ['rated_app', 'purchase'], 'Least queried')
+    stack.pg_query(stack.databases[app.db], '''
+        INSERT INTO dashhog.event_query_usage(team_id,name,viewed_at)
+        VALUES(1,'purchase',now()-interval '61 days'),(1,'purchase',now()-interval '40 days')
+    ''')
+    check(app.request(path + '?include=query_usage')['query_usage']['previous_total'] == 1, 'Coverage')
     send('PATCH', ME, {'set_current_team': 1})
     app.service.stop()
     app.start()
+    check(app.request(path + 'metrics/')['query_usage_30_day'] == 4, 'Persisted usage')
+    app.request(QUERY, {'query': {'kind': 'HogQLQuery', 'query': 'select count(event) from events where event={e}',
+                                  'values': {'e': 'purchase'}}})
+    check(app.request(path + 'metrics/')['query_usage_30_day'] == 5, 'Bound HogQL event')
     check(app.request(path)['tags'] == ['edited'], 'Restart')
     send('DELETE', path, {}, 204)
     app.request(path, expected=404)
@@ -119,6 +162,9 @@ def run(stack, binary):
         FROM dashhog.posthog_team WHERE id=1 RETURNING id
     """).splitlines()[0]
     staging = f'/api/environments/{env}/event_definitions/'
+    check(app.request(staging + 'by_name/?name=rated_app')['query_usage'] is None, 'Shared taxonomy')
+    rated = app.request(base + 'by_name/?name=rated_app')['id']
+    check(app.request(staging + rated + '/metrics/')['query_usage_30_day'] == 0, 'Separate environment usage')
     stage = send('POST', staging, {'name': 'from_other_env'}, 201)
     check(app.request(base + stage['id'] + '/') == stage, 'Shared project definition')
     stack.pg_query(db, """
@@ -133,7 +179,15 @@ def run(stack, binary):
     large = app.request(base + '?limit=2&offset=10001')
     check(large['count'] == 10000 and large['count_is_capped'] and large['next'], 'Beyond count cap')
     check(app.request(base + '?search=seed&limit=1')['count'] == 50001, 'Exact sparse count')
-    print('PASS  Event definitions, pagination, tags, project isolation, ingestion retries and restart')
+    check(names('ordering=query_usage&offset=50007&limit=2') == ['rated_app'], 'Capped least queried')
+    wide = {'query': {**query['query'], 'events': [f'wide_{i}' for i in range(60)]}}
+    app.request(QUERY, wide)
+    check(stack.pg_query(db, "SELECT count(*) FROM dashhog.event_query_usage WHERE name LIKE 'wide_%'") == '50',
+          'Bound references per query')
+    stack.pg_query(db, 'ALTER TABLE dashhog.event_query_usage RENAME TO unavailable_usage')
+    app.request(QUERY + '?refresh=1', query)
+    print('PASS  Event definitions, retries, restart, team usage, metrics and capped ordering',
+          'Kafka' if app.worker else 'direct', 'Redis' if '--redis' in sys.argv else '')
 
 
 if __name__ == '__main__':

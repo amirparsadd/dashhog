@@ -4,9 +4,12 @@ priv fn event_definition_api(server: Server, req: Request) -> Option<PgResponse>
     let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
     let parts = path.split("/")
     if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="event_definitions" { return .None }
-    if parts.len()>6 { return pg_response(404,"{}") }
-    let key = if parts.len()==6 { parts[5].clone() } else { "" }
+    let metrics = parts.len()==7 && parts[6]=="metrics"
+    if parts.len()>6 && !metrics { return pg_response(404,"{}") }
+    let key = if parts.len()>=6 { parts[5].clone() } else { "" }
     let verb = req.method
+    if metrics && (key.is_empty() || key=="bulk_update_tags" || key=="by_name" || key=="primary_properties") { return pg_response(404,"{}") }
+    if metrics && verb!="GET" { return pg_response(405,"{}") }
     let allowed = if key=="by_name" || key=="primary_properties" { verb=="GET" }
         else if key=="bulk_update_tags" { verb=="POST" }
         else if key.is_empty() { verb=="GET" || verb=="POST" }
@@ -17,10 +20,16 @@ priv fn event_definition_api(server: Server, req: Request) -> Option<PgResponse>
     let url = "/api/$family/$team/event_definitions/?"
     let names: Vec<str> = []
     let orders: Vec<str> = []
+    let usage = false
     for pair in req.query.split("&") {
         if key.is_empty() && verb=="GET" && (pair=="event_type=" || pair=="limit=" || pair=="offset=") {
             let attr = pair[0..pair.len()-1]
             return pg_response(400,"{\"type\":\"validation_error\",\"code\":\"invalid_input\",\"attr\":\"$attr\",\"detail\":\"Invalid input.\"}")
+        }
+        if pair.starts_with("include=") {
+            for item in pg_filter(pair,"include").split(",") {
+                if item.trim()=="query_usage" { usage = true }
+            }
         }
         if pair.starts_with("names=") { names.push(pg_filter(pair,"names")) }
         if pair.starts_with("ordering=") { orders.push(pg_filter(pair,"ordering")) }
@@ -28,11 +37,11 @@ priv fn event_definition_api(server: Server, req: Request) -> Option<PgResponse>
     }
     let q = req.query
     let answer = pg_query(server.pg, """
-        SELECT dashhog.event_definitions($$1,$$2,$$3,$$4,$$5,$$6,$$7,$$8,$$9,$$10,$$11,$$12,$$13,$$14,$$15,$$16,$$17)
+        SELECT dashhog.event_definitions($$1,$$2,$$3,$$4,$$5,$$6,$$7,$$8,$$9,$$10,$$11,$$12,$$13,$$14,$$15,$$16,$$17,$$18,$$19,$$20)
     """, ["$team",server.instance.team.clone(),verb.clone(),key.clone(),req.body.clone(),url,
         std.json.encode(names),std.json.encode(orders),pg_filter(q,"name"),pg_filter(q,"event_type"),
         pg_filter(q,"search"),pg_filter(q,"tags"),pg_filter(q,"excluded_properties"),pg_filter(q,"exclude_stale"),
-        pg_filter(q,"limit"),pg_filter(q,"offset"),pg_filter(q,"fuzzy_search")])?
+        pg_filter(q,"limit"),pg_filter(q,"offset"),pg_filter(q,"fuzzy_search"),"$usage","$metrics",pg_filter(q,"only_stale")])?
     let row = std.json.Value.parse(answer) ?? fail std.Malformed { at: 0 }
     if row.get_view("detail") is .Some(_) { return pg_response(if row.get_view("type") is .Some(_) || (key=="by_name" && pg_filter(q,"name").is_empty()) { 400 } else { 404 },answer) }
     if verb=="DELETE" { return pg_response(204,"") }

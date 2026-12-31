@@ -15,7 +15,7 @@ priv fn event_definition_list_sql() -> str {
         FROM dashhog.event_trigrams(a) x FULL JOIN dashhog.event_trigrams(b) y ON x=y
     $$similarity$$;
     CREATE OR REPLACE FUNCTION dashhog.event_definition_list(project bigint,url text,names jsonb,orders jsonb,
-        kind text,term text,tag_filter text,excluded text,stale text,lim text,offval text,fuzzy text)
+        kind text,term text,tag_filter text,excluded text,stale text,lim text,offval text,fuzzy text,tid bigint,zone text,include_usage boolean,only_stale text)
     RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=dashhog AS $$list$$
     DECLARE
         page_size int:=least(coalesce(nullif(lim,'')::numeric,100),1000);
@@ -25,11 +25,14 @@ priv fn event_definition_list_sql() -> str {
         omit jsonb:=coalesce(nullif(excluded,'')::jsonb,'[]');
         sort_key text;
         ordering text:='';
+        projection text:='event_doc(e)';
         sparse boolean;
         scale bigint:=0;
         total bigint;
         rows_json jsonb;
-        conditions text:=' FROM posthog_eventdefinition e WHERE coalesce(project_id,team_id)=$$1
+        source constant text:=' FROM posthog_eventdefinition e ';
+        usage_join text:='';
+        conditions text:=' WHERE coalesce(project_id,team_id)=$$1
             AND ($$2<>''event_custom'' OR left(name,1)<>''$$'')
             AND ($$2<>''event_posthog'' OR left(name,1)=''$$'')
             AND (cardinality($$3)=0 OR name=ANY($$3))
@@ -40,6 +43,10 @@ priv fn event_definition_list_sql() -> str {
         exact_match constant text:=' AND NOT EXISTS(SELECT FROM regexp_split_to_table(lower($$7),''[[:space:]]+'') word
                 WHERE strpos(lower(name),word)=0)';
     BEGIN
+        IF lower(only_stale)='true' THEN conditions:=conditions||' AND last_seen_at<=now()-interval ''30 days'''; END IF;
+        IF include_usage THEN
+            projection:='event_doc(e)||jsonb_build_object(''query_usage'',event_usage($$10,e.name,$$11,false))';
+        END IF;
         IF kind NOT IN ('','event','all','action_event','event_custom','event_posthog') THEN RETURN event_invalid('event_type'); END IF;
         IF lim !~ '^[0-9]*$$' OR page_size<1 THEN RETURN event_invalid('limit'); END IF;
         IF offval !~ '^[0-9]*$$' OR pos<0 THEN RETURN event_invalid('offset'); END IF;
@@ -59,6 +66,13 @@ priv fn event_definition_list_sql() -> str {
         END IF;
         -- Only whitelisted fields enter dynamic SQL. Bind all filter values.
         FOR sort_key IN SELECT item FROM jsonb_array_elements_text(orders) v,unnest(string_to_array(v,',')) item LOOP
+            IF sort_key IN ('query_usage','-query_usage') THEN
+                usage_join:=' LEFT JOIN (SELECT name AS event_name,count(*) AS views
+                    FROM event_query_usage WHERE team_id=$$10 AND viewed_at>=(((now() AT TIME ZONE $$11)::date-29)::timestamp AT TIME ZONE $$11)
+                    GROUP BY name) usage_totals ON usage_totals.event_name=e.name ';
+                ordering:='coalesce(usage_totals.views,0)'||CASE WHEN sort_key='query_usage' THEN ' ASC,' ELSE ' DESC,' END;
+                EXIT;
+            END IF;
             IF sort_key IN ('name','-name','last_seen_at','-last_seen_at','created_at','-created_at') THEN
                 ordering:=ordering||ltrim(sort_key,'-')||CASE WHEN left(sort_key,1)='-' THEN ' DESC NULLS LAST,' ELSE ' ASC NULLS FIRST,' END;
             END IF;
@@ -66,18 +80,18 @@ priv fn event_definition_list_sql() -> str {
         IF ordering='' AND scale<=100000 THEN ordering:='last_seen_at::date DESC NULLS LAST,'; END IF;
         IF term<>'' AND orders='[]' THEN ordering:='length(name),'||ordering; END IF;
         ordering:=ordering||'name';
-        EXECUTE 'SELECT count(*) FROM (SELECT 1'||conditions||exact_match||CASE WHEN scale>50000 THEN ' LIMIT 10000' ELSE '' END||') n'
+        EXECUTE 'SELECT count(*) FROM (SELECT 1'||source||conditions||exact_match||CASE WHEN scale>50000 THEN ' LIMIT 10000' ELSE '' END||') n'
             INTO total USING project,kind,wanted,omit,tags_filter,lower(stale)='true',term;
         IF lower(fuzzy)='true' AND total=0 AND length(term) BETWEEN 3 AND 200 THEN
             conditions:=conditions||' AND event_similarity(name,$$7)>=0.3::real';
             IF orders='[]' THEN ordering:='event_similarity(name,$$7) DESC,'||ordering; END IF;
-            EXECUTE 'SELECT count(*)'||conditions INTO total USING project,kind,wanted,omit,tags_filter,lower(stale)='true',term;
+            EXECUTE 'SELECT count(*)'||source||conditions INTO total USING project,kind,wanted,omit,tags_filter,lower(stale)='true',term;
         ELSE
             conditions:=conditions||exact_match;
         END IF;
-        EXECUTE 'SELECT coalesce(jsonb_agg(doc),''[]'') FROM (SELECT event_doc(e) doc'||conditions||
+        EXECUTE 'SELECT coalesce(jsonb_agg(doc),''[]'') FROM (SELECT '||projection||' doc'||source||usage_join||conditions||
             ' ORDER BY '||ordering||' LIMIT $$8 OFFSET $$9) p'
-            INTO rows_json USING project,kind,wanted,omit,tags_filter,lower(stale)='true',term,page_size,pos;
+            INTO rows_json USING project,kind,wanted,omit,tags_filter,lower(stale)='true',term,page_size,pos,tid,zone;
         url:=url||'limit='||page_size||'&offset=';
         RETURN jsonb_build_object('count',CASE WHEN scale>50000 THEN least(total,10000) ELSE total END,
             'count_is_capped',scale>50000 AND total>=10000,
