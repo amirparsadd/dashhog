@@ -10,6 +10,7 @@ priv struct Server {
     priv key_hash: str = ""
     priv user_id: str = "1"
     priv tz: str = "UTC"
+    priv week_start: str = "0"
     priv admin: str
     priv web: str
     priv token: str
@@ -323,6 +324,8 @@ priv fn route(fd: std.os.Fd, base: Server, req: Request) needs { std.sys.Env, st
         server.instance.org = field(scope,"org")
         server.team_id = trend_field(scope,"id").as_u64() ?? 0
         server.tz = if field(scope, "timezone").is_empty() { "UTC" } else { field(scope, "timezone") }
+    server.week_start = if field(scope, "week_start_day").is_empty() { "0" } else { field(scope, "week_start_day") }
+        server.week_start = if field(scope, "week_start_day").is_empty() { "0" } else { field(scope, "week_start_day") }
         server.token = if scope.is_null() { "" } else { token.clone() }
         if surveys {
             let response = survey_sdk(server, req) ?? return reply(fd, 503, "{}")?
@@ -428,6 +431,7 @@ priv fn route(fd: std.os.Fd, base: Server, req: Request) needs { std.sys.Env, st
     server.instance.org = field(scope,"org")
     server.team_id = trend_field(scope,"id").as_u64() ?? return reply(fd,503,"{}")?
     server.tz = if field(scope, "timezone").is_empty() { "UTC" } else { field(scope, "timezone") }
+    server.week_start = if field(scope, "week_start_day").is_empty() { "0" } else { field(scope, "week_start_day") }
     server.token = field(scope,"token")
     let normalized = req.clone()
     if position > 0 {

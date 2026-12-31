@@ -31,7 +31,7 @@ priv fn run_insight(server: Server, body: str) -> str needs { std.sys.Clock, std
         return hog_response(plan,sql(server.db,plan.sql)?)
     }
     if kind == "LifecycleQuery" || kind == "PathsQuery" || kind == "FunnelsQuery" {
-        let .Some(range) = insight_days(query, today, server.tz) else { return "" }
+        let .Some(range) = insight_days(query, today, server.tz, server.week_start) else { return "" }
         if kind == "FunnelsQuery" {
             let statement = funnel_statement(query, sql_team(server)?, range)
             if statement.is_empty() { return "" }

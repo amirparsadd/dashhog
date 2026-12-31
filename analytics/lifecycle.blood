@@ -6,6 +6,7 @@ priv struct InsightDays {
     priv start: Option<std.time.Timestamp>
     priv end: Option<std.time.Timestamp>
     priv tz: str = "UTC"
+    priv week_start: str = "0"
 }
 
 // QueryDateRange parses absolute times in the project timezone (UTC here).
@@ -18,7 +19,7 @@ priv fn insight_timestamp(raw: str) -> Option<std.time.Timestamp> {
     .Some(parsed)
 }
 
-priv fn insight_days(query: std.json.Value, today: i64, tz: str) -> Option<InsightDays> needs { std.sys.Clock } {
+priv fn insight_days(query: std.json.Value, today: i64, tz: str, week_start: str) -> Option<InsightDays> needs { std.sys.Clock } {
     if !trend_field(query, "samplingFactor").is_null() || !supports_event_filters(trend_field(query, "properties")) { return .None }
     if trend_text(query,"kind") != "FunnelsQuery" {
         if !trend_field(query, "aggregation_group_type_index").is_null() || !trend_field(query, "breakdownFilter").is_null() { return .None }
@@ -48,7 +49,7 @@ priv fn insight_days(query: std.json.Value, today: i64, tz: str) -> Option<Insig
         else { trend_day(if end.is_empty() { "-0d" } else { end },today) ?? return .None }
     if last < first || last - first > 3660 { return .None }
     if !exact && !hourly { upper = .None }
-    .Some(InsightDays { first, last, start: lower, end: upper, tz: tz.clone() })
+    .Some(InsightDays { first, last, start: lower, end: upper, tz: tz.clone(), week_start: week_start.clone() })
 }
 
 priv fn insight_lower(range: InsightDays) -> str {
@@ -79,21 +80,27 @@ priv struct LifecycleSeries {
 
 // Consecutive integer period keys let the same adjacency calculation handle
 // leap days, calendar months, and weeks starting on PostHog's default Sunday.
-priv fn lifecycle_period(day: i64, interval: str) -> i64 {
+priv fn lifecycle_period(day: i64, interval: str, week_start: str) -> i64 {
     let date = std.time.civil_from_days(day)
     if interval == "month" { return date.year.to_i64() * 12 + date.month.to_i64() - 1 }
-    if interval == "week" { return (day + 4 - ((day + 4) % 7 + 7) % 7) / 7 }
+    if interval == "week" {
+        if week_start == "1" { return (day + 3 - ((day + 3) % 7 + 7) % 7) / 7 }
+        return (day + 4 - ((day + 4) % 7 + 7) % 7) / 7
+    }
     if interval == "hour" { return 24 * day }
     day
 }
 
-priv fn lifecycle_start(period: i64, interval: str) -> str {
+priv fn lifecycle_start(period: i64, interval: str, week_start: str) -> str {
     if interval == "month" {
         let month = period % 12 + 1
         let prefix = if month < 10 { "0" } else { "" }
         return "${period / 12}-$prefix$month-01"
     }
-    if interval == "week" { return std.time.format_date(std.time.civil_from_days(period * 7 - 4)) }
+    if interval == "week" {
+        if week_start == "1" { return std.time.format_date(std.time.civil_from_days(period * 7 - 3)) }
+        return std.time.format_date(std.time.civil_from_days(period * 7 - 4))
+    }
     if interval == "hour" {
         let hour = (period % 24 + 24) % 24
         let prefix = if hour < 10 { "0" } else { "" }
@@ -114,7 +121,7 @@ priv fn lifecycle_hour_date(raw: str, now_hour: i64, end: bool) -> Option<str> {
         if raw.ends_with("d") && !end { return .Some(raw.clone()) }
         period -= n.to_i64() * (if raw.ends_with("d") { 24 } else { 1 })
     } else if !raw.is_empty() { return .Some(raw.clone()) }
-    let prefix = lifecycle_start(period,"hour").replace(" ","T")
+    let prefix = lifecycle_start(period,"hour","0").replace(" ","T")
     if end { return .Some("${prefix[..13]}:59:59.999999Z") }
     .Some("${prefix}Z")
 }
@@ -146,7 +153,11 @@ priv fn lifecycle(server: Server, query: std.json.Value, range: InsightDays) -> 
     if interval == "hour" {
         tick = "(${sql_day(range.tz)}) * 24 + toInt64(toHour(toTimeZone(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC'), ${tz_literal(range.tz)})))"
     } else if interval == "week" {
-        tick = "intDiv((${sql_day(range.tz)}) + 4 - positiveModulo((${sql_day(range.tz)}) + 4,7),7)"
+        if range.week_start == "1" {
+            tick = "intDiv((${sql_day(range.tz)}) + 3 - positiveModulo((${sql_day(range.tz)}) + 3,7),7)"
+        } else {
+            tick = "intDiv((${sql_day(range.tz)}) + 4 - positiveModulo((${sql_day(range.tz)}) + 4,7),7)"
+        }
     } else if interval == "month" {
         tick = "toInt64(toYear(toTimeZone(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC'), ${tz_literal(range.tz)})))*12 + toInt64(toMonth(toTimeZone(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC'), ${tz_literal(range.tz)})))-1"
     } else if !interval.is_empty() && interval != "day" { return "" }
@@ -155,8 +166,8 @@ priv fn lifecycle(server: Server, query: std.json.Value, range: InsightDays) -> 
     let series = items.at(0) ?? return ""
     if trend_text(series, "kind") != "EventsNode" || !supports_event_filters(trend_field(series, "properties")) { return "" }
     let event = trend_text(series, "event")
-    let first = lifecycle_period(range.first, interval)
-    let last = lifecycle_period(range.last, interval)
+    let first = lifecycle_period(range.first, interval, range.week_start)
+    let last = lifecycle_period(range.last, interval, range.week_start)
     let lower = insight_lower(range)
     let upper = insight_upper(range)
     if interval == "hour" {
@@ -168,7 +179,7 @@ priv fn lifecycle(server: Server, query: std.json.Value, range: InsightDays) -> 
     // With explicitDate, to_query then drops buckets starting before date_from.
     let read = first - 1
     if trend_field(trend_field(query,"dateRange"),"explicitDate") == (.Bool { value: true }) {
-        let start = lifecycle_start(first, interval).replace(" ", "T")
+        let start = lifecycle_start(first, interval, range.week_start).replace(" ", "T")
         if interval != "hour" { start.push("T00:00:00") }
         if lower != "${start}Z" { first += 1 }
     }
@@ -189,7 +200,7 @@ priv fn lifecycle(server: Server, query: std.json.Value, range: InsightDays) -> 
     let days: Vec<str> = []
     let labels: Vec<str> = []
     for j in 0..n {
-        let stamp = lifecycle_start(first + j.to_i64(), interval)
+        let stamp = lifecycle_start(first + j.to_i64(), interval, range.week_start)
         labels.push(lifecycle_label(stamp,interval,range)?)
         days.push(stamp)
     }
@@ -207,7 +218,7 @@ priv fn lifecycle(server: Server, query: std.json.Value, range: InsightDays) -> 
         let custom_name = trend_field(series, "custom_name").as_str()
         results.push(LifecycleSeries { data, labels: labels.clone(), days: days.clone(), count, label: "$name - $status", status, order: 0, custom_name })
     }
-    let previous = lifecycle_start(read, interval).replace(" ", "T")
+    let previous = lifecycle_start(read, interval, range.week_start).replace(" ", "T")
     if interval != "hour" { previous.push("T00:00:00") }
     "{\"results\":${std.json.encode(results)},\"resolved_date_range\":{\"date_from\":\"$lower\",\"date_to\":\"$upper\",\"read_from\":\"${previous}Z\"}}"
 }
@@ -215,11 +226,19 @@ priv fn lifecycle(server: Server, query: std.json.Value, range: InsightDays) -> 
 test "PostHog Lifecycle uses calendar weeks and clips labels across years" {
     let first = std.time.days_from_civil(std.time.parse_date("2020-12-29")?)
     let range = InsightDays { first, last: first + 6, start: .None, end: .None }
-    let period = lifecycle_period(first, "week")
-    assert lifecycle_start(period, "week") == "2020-12-27"
+    let period = lifecycle_period(first, "week", "0")
+    assert lifecycle_start(period, "week", "0") == "2020-12-27"
     assert lifecycle_label("2020-12-27","week",range)? == "29-Dec-2020 – 2-Jan-2021"
     assert lifecycle_label("2021-01-03","week",range)? == "3–4 Jan"
-    assert lifecycle_start(lifecycle_period(first,"month")+1,"month") == "2021-01-01"
+    assert lifecycle_start(lifecycle_period(first,"month","0")+1,"month","0") == "2021-01-01"
+    // Monday-start weeks: 2024-01-01 was a Monday; its week starts that day
+    // under week_start=1 but the previous Sunday (2023-12-31) under Sunday.
+    let monday = std.time.days_from_civil(std.time.parse_date("2024-01-01")?)
+    let monday_period = lifecycle_period(monday, "week", "1")
+    assert lifecycle_start(monday_period, "week", "1") == "2024-01-01"
+    assert lifecycle_start(lifecycle_period(monday, "week", "0"), "week", "0") == "2023-12-31"
+    let sunday = std.time.days_from_civil(std.time.parse_date("2023-12-31")?)
+    assert lifecycle_start(lifecycle_period(sunday, "week", "1"), "week", "1") == "2023-12-25"
 }
 
 test "PostHog hourly relative dates span midnight" {
