@@ -1,0 +1,62 @@
+namespace dashhog
+
+// Two-sided normal tail, inverted for the Gaussian credible interval.
+priv fn experiment_normal_critical(alpha: f64) -> f64 {
+    let lo = 0.0
+    let hi = 10.0
+    for _ in 0..60 {
+        let mid = (lo + hi) / 2.0
+        if std.f64.erfc(mid / std.f64.sqrt(2.0)) > alpha { lo = mid } else { hi = mid }
+    }
+    (lo + hi) / 2.0
+}
+
+// Unnormalized Student density. log1p preserves precision at large Welch df.
+priv fn experiment_t_density(x: f64, df: f64) -> f64 {
+    std.f64.exp(-0.5 * (df + 1.0) * std.f64.log1p(x * x / df))
+}
+
+// Ten-point Gauss-Legendre quadrature on a panel at most one unit wide.
+// Each positive node has a negative partner with the same weight.
+priv fn experiment_t_panel(lo: f64, hi: f64, df: f64) -> f64 {
+    let nodes: [f64; 5] = [0.14887433898163122, 0.4333953941292472, 0.6794095682990244, 0.8650633666889845, 0.9739065285171717]
+    let weights: [f64; 5] = [0.29552422471475287, 0.26926671930999635, 0.21908636251598204, 0.1494513491505806, 0.06667134430868814]
+    let center = (lo + hi) / 2.0
+    let half = (hi - lo) / 2.0
+    let area = 0.0
+    for i in 0..nodes.len() {
+        let delta = half * nodes[i]
+        area += weights[i] * (experiment_t_density(center - delta, df) + experiment_t_density(center + delta, df))
+    }
+    half * area
+}
+
+// Both arms have >=50 samples, so df >=49. The omitted two-sided tail
+// past 20 is below 1e-23. Normalize by the integral over the positive half,
+// then invert just the panel containing the requested critical value.
+priv fn experiment_welch(t: f64, df: f64, alpha: f64) -> (f64, f64) {
+    let tails = Vec.filled<f64>(21, 0.0)
+    let observed = 0.0
+    for offset in 0..20 {
+        let i = 19 - offset
+        let lo = i.to_f64()
+        tails[i] = tails[i + 1] + experiment_t_panel(lo, lo + 1.0, df)
+        if t >= lo && t < lo + 1.0 {
+            observed = tails[i + 1] + experiment_t_panel(t, lo + 1.0, df)
+        }
+    }
+    // Match scipy's 2 * (1 - t.cdf(abs(t), df)), including rounding in the far tail.
+    let p = 2.0 * (1.0 - (1.0 - 0.5 * observed / tails[0]))
+    let target = 2.0 * (1.0 - (1.0 - alpha / 2.0)) * tails[0]
+    let index: u64 = 0
+    while index < 19 && tails[index + 1] > target { index += 1 }
+    let lo = index.to_f64()
+    let end = lo + 1.0
+    let hi = end
+    for _ in 0..55 {
+        let mid = (lo + hi) / 2.0
+        let tail = tails[index + 1] + experiment_t_panel(mid, end, df)
+        if tail > target { lo = mid } else { hi = mid }
+    }
+    (p, (lo + hi) / 2.0)
+}

@@ -11,7 +11,9 @@ priv fn experiment_api(server: Server, req: Request) -> Option<PgResponse> needs
         let doc = pg_query(server.pg,"SELECT d.doc FROM dashhog.experiment_details d JOIN dashhog.posthog_team t ON d.team_id=t.id WHERE t.uuid=$$1 AND d.id=$$2",[server.instance.team.clone(),"$eid"])?
         if doc.is_empty() { return pg_response(400,"{}") }
         let exp = std.json.Value.parse(doc) ?? fail std.Malformed { at: 0 }
-        return experiment_results(server,exp,trend_field(query,"metric"))?
+        let metric = trend_field(query,"metric")
+        if !metric.is_object() { return pg_response(400,"{}") }
+        return experiment_results(server,exp,metric)?
     }
     if parts[4]!="experiments" { return .None }
     let id = if parts.len()>5 { parts[5].clone() } else { "" }
@@ -66,10 +68,12 @@ priv fn experiment_results(server: Server, doc: std.json.Value, requested: std.j
     }
     let count = "arrayCount(t -> t>=first_seen$bound, conversions)"
     let threshold = trend_field(metric,"threshold")
-    let value = if math=="dau" { "toUInt64($count>0)" } else if !threshold.is_null() {
-        let minimum = threshold.as_u64() ?? return pg_response(400,"{}")
-        "toUInt64($count>=$minimum)"
-    } else { count.clone() }
+    let value = if math=="dau" { "toUInt64($count>0)" } else { count.clone() }
+    if !threshold.is_null() {
+        let minimum = threshold.as_f64() ?? return pg_response(400,"{}")
+        if !std.f64.is_finite(minimum) { return pg_response(400,"{}") }
+        value = "toUInt64($value >= ${std.json.encode(minimum)})"
+    }
     let keep = if trend_field(metric,"ignore_zeros").as_bool() ?? false { "WHERE $count>0" } else { "" }
     if event.is_empty() || (!direct && metrics.len()!=1) || !supports_event_filters(trend_field(source,"properties")) || trend_text(doc,"start_date").is_empty() { return pg_response(400,"{}") }
     let query = """
@@ -78,7 +82,7 @@ priv fn experiment_results(server: Server, doc: std.json.Value, requested: std.j
         parseDateTime64BestEffortOrNull(JSONExtractString(payload,'timestamp'),6) AS ts,
         JSONExtractString(payload,'properties','$$feature_flag_response') AS variant,
         ev='$$feature_flag_called' AND JSONExtractString(payload,'properties','$$feature_flag')=$key AND variant!='' AS exposed
-        FROM events WHERE team_id='$team' AND actor!='' AND ts>=parseDateTime64BestEffort($start,6)
+        FROM events_with_people WHERE team_id='$team' AND actor!='' AND ts>=parseDateTime64BestEffort($start,6)
           AND ts<=coalesce(parseDateTime64BestEffortOrNull($end,6),now64(6))),
       actors AS (SELECT actor, anyIf(variant,exposed) AS arm,minIf(ts,exposed) AS first_seen,
         groupArrayIf(ts,goal) AS conversions FROM hits GROUP BY actor HAVING uniqExactIf(variant,exposed)=1)
@@ -89,16 +93,15 @@ priv fn experiment_results(server: Server, doc: std.json.Value, requested: std.j
     let rows = trend_field(std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 },"data")
     let answer = pg_query(server.pg,"""
         WITH config AS (SELECT $$1::jsonb AS d), arms AS (
-          SELECT v->>'key' AS k,n,d FROM config,jsonb_array_elements(d#>'{feature_flag,filters,multivariate,variants}') WITH ORDINALITY a(v,n)
+          SELECT v->>'key' AS k,n FROM config,jsonb_array_elements(d#>'{feature_flag,filters,multivariate,variants}') WITH ORDINALITY a(v,n)
           WHERE NOT (coalesce(d->'excluded_variants','[]') ? (v->>'key'))),
-        totals AS (SELECT n,coalesce(r,jsonb_build_object('key',k,'sum',0,'sum_squares',0,'number_of_samples',0)) AS item,
-          row_number() OVER(ORDER BY (k=coalesce(d#>>'{stats_config,baseline_variant_key}','control')) DESC,n) AS pos
+        totals AS (SELECT n,coalesce(r,jsonb_build_object('key',k,'sum',0,'sum_squares',0,'number_of_samples',0)) AS item
           FROM arms LEFT JOIN jsonb_array_elements($$2::jsonb) r ON r->>'key'=k)
-        SELECT CASE WHEN $$3::boolean THEN jsonb_build_object('kind','ExperimentQuery','is_precomputed',false,
-          'baseline',(jsonb_agg(item ORDER BY pos))->0,'variant_results',coalesce(jsonb_agg(item ORDER BY pos) FILTER(WHERE pos>1),'[]'))
-          ELSE jsonb_build_object('variants',coalesce(jsonb_agg(item ORDER BY n),'[]')) END FROM totals
-    """,[doc.encode(),rows.encode(),"$direct"])?
-    pg_response(200,answer)
+        SELECT coalesce(jsonb_agg(item ORDER BY n),'[]') FROM totals
+    """,[doc.encode(),rows.encode()])?
+    if !direct { return pg_response(200,"{\"variants\":$answer}") }
+    let arms = std.json.decode<Vec<ExperimentArm>>(answer) ?? fail std.Malformed { at: 0 }
+    experiment_report(arms, trend_field(doc, "stats_config"), !threshold.is_null())
 }
 
 priv fn experiment_list(server: Server, req: Request, family: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {

@@ -1,0 +1,181 @@
+namespace dashhog
+
+// products/experiments/backend/hogql_queries/utils.py at verify/posthog.rev.
+// ExperimentQuery uses a flat Gaussian prior or a two-sided frequentist test.
+@derive(Copy)
+priv struct ExperimentSettings {
+    priv frequentist: bool
+    priv absolute: bool
+    priv sequential: bool
+    priv level: f64
+    priv tuning: f64
+}
+
+priv fn experiment_setting(config: std.json.Value, key: str, low: f64, high: f64, fallback: f64) -> f64 {
+    let v = trend_field(config, key)
+    let n = v.as_f64() ?? (std.num.parse_f64((v.as_str() ?? "").trim()) ?? fallback)
+    if n >= low && n <= high { n } else { fallback }
+}
+
+priv fn experiment_settings(config: std.json.Value) -> ExperimentSettings {
+    let frequentist = trend_text(config, "method") == "frequentist"
+    let options = trend_field(config, if frequentist { "frequentist" } else { "bayesian" })
+    let level = if frequentist { experiment_setting(options, "alpha", 0.0, 1.0, 0.05) }
+        else { experiment_setting(options, "ci_level", 0.0, 1.0, 0.95) }
+    ExperimentSettings {
+        frequentist, level,
+        absolute: trend_text(options, "difference_type") == "ABSOLUTE"
+        sequential: frequentist && (trend_field(options, "sequential_testing_enabled").as_bool() ?? false)
+        tuning: experiment_setting(options, "sequential_tuning_parameter", 1.0, 1000000000.0, 5000.0)
+    }
+}
+
+@derive(Copy)
+priv struct ExperimentSample {
+    priv n: f64
+    priv sum: f64
+    priv squares: f64
+}
+
+@derive(Copy)
+priv struct ExperimentInference {
+    priv probability: f64
+    priv low: f64
+    priv high: f64
+    priv significant: bool
+}
+
+// stats/shared/statistics.py. A threshold makes the observation Bernoulli.
+// An unthresholded DAU is still a sample mean, with Bessel's correction.
+priv fn experiment_mean_variance(s: ExperimentSample, binary: bool, bayesian: bool) -> Option<f64> {
+    if s.n < 50.0 { return .None }
+    if binary {
+        let p = s.sum / s.n
+        if p < 0.0 || p > 1.0 { return .None }
+        if bayesian && (s.sum < 5.0 || s.n - s.sum < 5.0 || p < 1e-10 || p > 1.0 - 1e-10) { return .None }
+        return .Some(p * (1.0 - p) / s.n)
+    }
+    if bayesian && (std.f64.abs(s.sum) > 1e15 || s.squares > 1e30) { return .None }
+    let spread = s.squares - s.sum * s.sum / s.n
+    if spread < 0.0 { return .None }
+    .Some(spread / (s.n - 1.0) / s.n)
+}
+
+// stats/frequentist/utils.py: invert the e-value in log space.
+priv fn experiment_sequential(effect: f64, variance: f64, n: f64, settings: ExperimentSettings) -> (f64, f64) {
+    let alpha = settings.level
+    let scale = -2.0 * std.f64.ln(alpha)
+    let rho_sq = (scale + std.f64.log1p(scale)) / settings.tuning
+    let factor = n * rho_sq + 1.0
+    let log_e = rho_sq * effect * effect * n / variance / (2.0 * factor) - 0.5 * std.f64.ln(factor)
+    let p = if log_e <= 0.0 { 1.0 } else { std.f64.exp(-log_e) }
+    let margin = std.f64.sqrt(variance * factor * (std.f64.ln(factor) + scale) / (n * rho_sq))
+    (p, margin)
+}
+
+priv fn experiment_compare(control: ExperimentSample, test_arm: ExperimentSample, binary: bool,
+                           settings: ExperimentSettings) -> Option<ExperimentInference> {
+    let c = experiment_mean_variance(control, binary, !settings.frequentist) ?? return .None
+    let t = experiment_mean_variance(test_arm, binary, !settings.frequentist) ?? return .None
+    let base = control.sum / control.n
+    let mean = test_arm.sum / test_arm.n
+    if base == 0.0 || (!settings.absolute && std.f64.abs(base) < 1e-10) { return .None }
+    let effect = mean - base
+    let variance = t + c
+    if !settings.absolute {
+        // Delta method for two independent arms. Welch df still uses the raw variances.
+        effect /= std.f64.abs(base)
+        let squared = base * base
+        variance = t / squared + mean * mean * c / (squared * squared)
+    }
+    if variance <= 0.0 || !std.f64.is_finite(variance) { return .None }
+    let se = std.f64.sqrt(variance)
+    let level = settings.level
+    let (probability, margin) = if !settings.frequentist {
+        let chance = 0.5 * std.f64.erfc(-effect / se / std.f64.sqrt(2.0))
+        (chance, se * experiment_normal_critical(1.0 - level))
+    } else if settings.sequential {
+        experiment_sequential(effect, variance, control.n + test_arm.n, settings)
+    } else {
+        if 1.0 - level / 2.0 == 1.0 { return .None }
+        let df = (t + c) * (t + c) / (t * t / (test_arm.n - 1.0) + c * c / (control.n - 1.0))
+        let (p, critical) = experiment_welch(std.f64.abs(effect / se), df, level)
+        (p, se * critical)
+    }
+    if !std.f64.is_finite(margin) || !std.f64.is_finite(probability) { return .None }
+    let significant = if settings.frequentist { probability < level }
+        else { probability > level || probability < 1.0 - level }
+    .Some(ExperimentInference { probability, low: effect - margin, high: effect + margin, significant })
+}
+
+@derive(std.Json)
+priv struct ExperimentArm {
+    priv key: str
+    priv number_of_samples: u64
+    priv sum: u64
+    priv sum_squares: u64
+}
+
+priv fn experiment_sample(arm: ExperimentArm) -> ExperimentSample {
+    ExperimentSample { n: arm.number_of_samples.to_f64(), sum: arm.sum.to_f64(), squares: arm.sum_squares.to_f64() }
+}
+
+priv fn experiment_arm_fields(arm: ExperimentArm, baseline: bool) -> str {
+    let failures: Vec<str> = []
+    if arm.number_of_samples < 50 { failures.push("not-enough-exposures") }
+    if baseline && arm.sum == 0 { failures.push("baseline-mean-is-zero") }
+    let raw = "\"key\":${std.json.encode(arm.key)},\"number_of_samples\":${arm.number_of_samples},\"sum\":${arm.sum},\"sum_squares\":${arm.sum_squares}"
+    "$raw,\"validation_failures\":${std.json.encode(failures)}"
+}
+
+priv fn experiment_inference_fields(result: Option<ExperimentInference>, frequentist: bool) -> str {
+    let probability = "null"
+    let interval = "null"
+    let significant = "null"
+    if result is .Some(r) {
+        probability = std.json.encode(r.probability)
+        let bounds: Vec<f64> = [r.low, r.high]
+        interval = std.json.encode(bounds)
+        significant = std.json.encode(r.significant)
+    }
+    let fields = if frequentist {
+        "\"method\":\"frequentist\",\"p_value\":$probability,\"confidence_interval\":$interval"
+    } else {
+        "\"method\":\"bayesian\",\"chance_to_win\":$probability,\"credible_interval\":$interval"
+    }
+    "$fields,\"significant\":$significant"
+}
+
+priv fn experiment_report(arms: Vec<ExperimentArm>, config: std.json.Value, binary: bool) -> Option<PgResponse> {
+    let settings = experiment_settings(config)
+    if settings.level == 0.0 || settings.level == 1.0 {
+        return pg_response(400, r#"{"detail":"Alpha and credible interval level must be strictly between zero and one."}"#)
+    }
+    let key = trend_text(config, "baseline_variant_key")
+    if key.is_empty() && arms.is_empty() { key = "control" }
+    if key.is_empty() {
+        for arm in arms {
+            if key.is_empty() || arm.key == "control" { key = arm.key.clone() }
+        }
+    }
+    let baseline: Option<u64> = .None
+    for i in 0..arms.len() {
+        if arms[i].key == key { baseline = .Some(i) }
+    }
+    let .Some(index) = baseline else {
+        let detail = std.json.encode("No exposures for the '$key' variant yet. Results can be calculated once it has data.")
+        return pg_response(400, "{\"code\":\"no_data\",\"detail\":$detail}")
+    }
+    let base = experiment_arm_fields(arms[index], true)
+    let control = experiment_sample(arms[index])
+    let variants: Vec<str> = []
+    for arm in arms {
+        if arm.key == key { continue }
+        let result = experiment_compare(control, experiment_sample(arm), binary, settings)
+        let fields = experiment_arm_fields(arm, false)
+        let inference = experiment_inference_fields(result, settings.frequentist)
+        variants.push("{$fields,$inference}")
+    }
+    let rows = std.text.join(variants, ",")
+    pg_response(200, "{\"kind\":\"ExperimentQuery\",\"is_precomputed\":false,\"baseline\":{$base},\"variant_results\":[$rows]}")
+}

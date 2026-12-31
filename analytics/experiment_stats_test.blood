@@ -1,0 +1,83 @@
+namespace dashhog
+
+// Full-precision outputs from products/experiments/stats at verify/posthog.rev.
+// test_bayesian.py::test_realistic_example and test_frequentist.py::test_two_sided_ttest_with_sample_mean.
+test "PostHog experiment sample mean agrees with Bayesian and Welch reference values" {
+    let control = ExperimentSample { n: 2507.0, sum: 1196.87, squares: 37377.9767 }
+    let treatment = ExperimentSample { n: 2461.0, sum: 1922.7, squares: 94698.29 }
+    let bayes = experiment_settings(.Null)
+    let b = experiment_compare(control, treatment, false, bayes) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(b.probability - 0.9575986091709435) < 1e-12
+    assert std.f64.abs(b.low - -0.08733397602031745) < 1e-12
+    assert std.f64.abs(b.high - 1.3602680753911924) < 1e-12
+    assert b.significant
+    let fixed = experiment_settings(std.json.Value.parse(r#"{"method":"frequentist"}"#)?)
+    let f = experiment_compare(control, treatment, false, fixed) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(f.probability - 0.08487808030253907) < 1e-12
+    assert std.f64.abs(f.low - -0.08754744791751568) < 1e-11
+    assert std.f64.abs(f.high - 1.3604815472883907) < 1e-11
+    assert !f.significant
+}
+
+// test_frequentist.py::test_two_sided_ttest_with_sample_proportion
+test "PostHog experiment thresholded conversion uses proportion variance" {
+    let control = ExperimentSample { n: 1529.0, sum: 87.0, squares: 87.0 }
+    let treatment = ExperimentSample { n: 1471.0, sum: 62.0, squares: 62.0 }
+    let fixed = experiment_settings(std.json.Value.parse(r#"{"method":"frequentist","frequentist":{"alpha":5,"difference_type":"invalid"}}"#)?)
+    let f = experiment_compare(control, treatment, true, fixed) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(f.probability - 0.030960728938889792) < 1e-12
+    assert std.f64.abs(f.low - -0.49475342160153) < 1e-11
+    assert std.f64.abs(f.high - -0.023761624070739368) < 1e-11
+    assert f.significant
+}
+
+// test_frequentist.py::test_matches_reference_values
+test "PostHog experiment sequential boundaries and very small e-value inverse" {
+    let settings = experiment_settings(std.json.Value.parse(r#"{"method":"frequentist","frequentist":{"sequential_testing_enabled":true,"sequential_tuning_parameter":"1000"}}"#)?)
+    let control = ExperimentSample { n: 3000.0, sum: 1400.0, squares: 52000.0 }
+    let treatment = ExperimentSample { n: 3500.0, sum: 2500.0, squares: 135000.0 }
+    let mean = experiment_compare(control, treatment, false, settings) ?? fail std.Malformed { at: 0 }
+    assert mean.probability == 1.0 && !mean.significant
+    assert std.f64.abs(mean.low - -0.5323023363839089) < 1e-12
+    assert std.f64.abs(mean.high - 1.5935268261798274) < 1e-12
+    let defaults = experiment_settings(std.json.Value.parse(r#"{"method":"frequentist","frequentist":{"sequential_testing_enabled":true,"sequential_tuning_parameter":-1}}"#)?)
+    let a = ExperimentSample { n: 3050.0, sum: 1450.0, squares: 1450.0 }
+    let b = ExperimentSample { n: 3500.0, sum: 2600.0, squares: 2600.0 }
+    let prop = experiment_compare(a, b, true, defaults) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(prop.probability / 6.212393028144179e-56 - 1.0) < 1e-12
+    assert std.f64.abs(prop.low - 0.46064109303132994) < 1e-12
+    assert std.f64.abs(prop.high - 0.66448205967803) < 1e-12
+    assert prop.significant
+}
+
+test "PostHog experiment validation at minimum exposures and successes" {
+    let control = ExperimentSample { n: 50.0, sum: 10.0, squares: 10.0 }
+    let treatment = ExperimentSample { n: 50.0, sum: 5.0, squares: 5.0 }
+    let bayes = experiment_settings(.Null)
+    let fixed = experiment_settings(std.json.Value.parse(r#"{"method":"frequentist"}"#)?)
+    let b = experiment_compare(control, treatment, true, bayes) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(b.probability - 0.024930101878453476) < 1e-12
+    let f = experiment_compare(control, treatment, true, fixed) ?? fail std.Malformed { at: 0 }
+    assert std.f64.abs(f.probability - 0.052921645852356036) < 1e-12
+    assert std.f64.abs(f.low - -1.0064381506122022) < 1e-11
+    assert b.significant && !f.significant
+    let sparse = ExperimentSample { n: 50.0, sum: 4.0, squares: 4.0 }
+    let constant = ExperimentSample { n: 50.0, sum: 50.0, squares: 50.0 }
+    let small = ExperimentSample { n: 49.0, sum: 10.0, squares: 10.0 }
+    assert experiment_compare(control, small, false, fixed) is .None
+    assert experiment_compare(control, sparse, true, bayes) is .None
+    assert experiment_compare(constant, treatment, true, bayes) is .None
+    assert experiment_compare(control, sparse, true, fixed) is .Some(_)
+    assert experiment_compare(constant, constant, false, fixed) is .None
+    assert experiment_compare(constant, constant, false, bayes) is .None
+}
+
+// scipy.stats.t at the smallest possible Welch df and at large sample sizes.
+test "PostHog experiment Student tails and critical values across sample sizes" {
+    let (p, critical) = experiment_welch(2.5, 49.0, 0.01)
+    assert std.f64.abs(p - 0.015815788847180157) < 1e-12
+    assert std.f64.abs(critical - 2.679951973631552) < 1e-11
+    let (large_p, large_critical) = experiment_welch(2.5, 100000000.0, 0.001)
+    assert std.f64.abs(large_p - 0.012419332240054537) < 1e-12
+    assert std.f64.abs(large_critical - 3.290526828789235) < 1e-11
+}
