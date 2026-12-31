@@ -192,6 +192,8 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
         if annotation is .Some(res) { return reply(fd, res.status, res.body)? }
         let event_definition = event_definition_api(server, req) ?? return reply(fd, 503, "{}")?
         if event_definition is .Some(res) { return reply(fd, res.status, res.body)? }
+        let action = action_api(server, req) ?? return reply(fd, 503, "{}")?
+        if action is .Some(res) { return reply(fd, res.status, res.body)? }
         let survey = survey_api(server, req) ?? return reply(fd, 503, "{}")?
         if survey is .Some(res) { return reply(fd, res.status, res.body)? }
         let property_definition = property_definition_api(server, req) ?? return reply(fd, 503, "{}")?
