@@ -284,6 +284,42 @@ try {
     assert.equal(logout.status, 302)
     assert.equal(new URL(logout.headers.get('location'), host).pathname, '/login')
     assert.equal((await fetch(host + '/_app_context', { headers: { Cookie: cookieHeader } })).status, 401)
+    // Invite a read-level (Member) user: can read and run queries, cannot
+    // administer the project. Personal-key scopes are checked elsewhere.
+    const ownerCtx = await (await fetch(host + '/_app_context', { headers })).json()
+    const orgId = ownerCtx.app_context.current_team.organization
+    const inviteRes = await fetch(host + `/api/organizations/${orgId}/invites/`, {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_email: 'invitee@dashhog.invalid', first_name: 'Invited', level: 1 }),
+    })
+    assert.equal(inviteRes.status, 201)
+    const inviteId = (await inviteRes.json()).id
+    assert.equal((await fetch(host + `/api/signup/${inviteId}/`)).status, 200)
+    const joined = await fetch(host + `/api/signup/${inviteId}/`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ first_name: 'Invited', password: 'invitee-password-1' }),
+    })
+    assert.equal(joined.status, 201)
+    const inviteeCookies = joined.headers.getSetCookie()
+    const inviteeCookie = inviteeCookies.map((c) => c.split(';')[0]).join('; ')
+    const inviteeCsrf = inviteeCookies.find((c) => c.startsWith('posthog_csrftoken=')).split(';')[0].split('=')[1]
+    const inviteeCtx = await fetch(host + '/_app_context', { headers: { Cookie: inviteeCookie } })
+    assert.equal(inviteeCtx.status, 200)
+    const inviteeBody = await inviteeCtx.json()
+    assert.equal(inviteeBody.app_context.current_user.email, 'invitee@dashhog.invalid')
+    assert.equal(inviteeBody.app_context.current_team.user_access_level, 'member')
+    const memberQuery = await fetch(host + '/api/projects/1/query/', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: inviteeCookie, 'X-CSRFToken': inviteeCsrf }, body: '{}',
+    })
+    assert.equal(memberQuery.status, 400)
+    const memberPatch = await fetch(host + '/api/projects/1/', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json', Cookie: inviteeCookie, 'X-CSRFToken': inviteeCsrf },
+        body: JSON.stringify({ name: 'nope' }),
+    })
+    assert.equal(memberPatch.status, 403)
+    const memberList = await fetch(host + `/api/organizations/${orgId}/members/`, { headers: { Cookie: inviteeCookie } })
+    assert.equal(memberList.status, 200)
+    assert.ok((await memberList.json()).results.some((m) => m.user.email === 'invitee@dashhog.invalid'))
     assert.equal((await fetch(host + '/project/2/_app_context', { headers })).status, 404)
     const denied = await post('/batch/', { api_key: 'phc_other', batch: [pageviews.events[0]] })
     assert.equal(denied.status, 401)
