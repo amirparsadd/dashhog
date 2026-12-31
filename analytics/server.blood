@@ -350,6 +350,14 @@ priv fn route(fd: std.os.Fd, base: Server, req: Request) needs { std.sys.Env, st
         if req.method == "GET" { return auth_invite_prevalidate(fd, base, req, signup_parts[3].clone())? }
         if req.method == "POST" { return auth_invite_accept(fd, base, req, signup_parts[3].clone())? }
     }
+    if req.method == "POST" && endpoint == "/api/reset" { return auth_password_reset_request(fd, base, req)? }
+    if req.method == "POST" && endpoint == "/api/users/verify_email" { return auth_verify_email(fd, base, req)? }
+    if req.method == "POST" && endpoint == "/api/users/request_email_verification" { return auth_request_verification(fd, base, req)? }
+    let reset_parts = signup_endpoint.split("/")
+    if reset_parts.len() == 4 && reset_parts[1] == "api" && reset_parts[2] == "reset" && !reset_parts[3].is_empty() {
+        if req.method == "GET" { return auth_password_reset_validate(fd, base, req, reset_parts[3].clone())? }
+        if req.method == "POST" { return auth_password_reset_confirm(fd, base, req, reset_parts[3].clone())? }
+    }
     if req.method == "GET" && (endpoint == "/signup" || endpoint.starts_with("/signup/") || endpoint == "/reset" || endpoint.starts_with("/reset/") || endpoint.starts_with("/verify_email")) { return auth_login_page(fd, base, req)? }
     if endpoint == "/logout" {
         if req.method != "POST" { return reply(fd, 405, "{}")? }
