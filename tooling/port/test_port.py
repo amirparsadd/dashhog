@@ -125,6 +125,9 @@ class Langs(unittest.TestCase):
         self.assertIsNone(self.langs.const_draft("rust/x.rs", 1, 1, 0, "K", "str", None))
         self.assertIsNone(self.langs.const_draft("rust/x.rs", 1, 1, 0, "N", "int", 2**64))
         self.assertIsNone(self.langs.const_draft("rust/x.rs", 1, 1, 0, "N", "float", 1.5))
+        long_draft = self.langs.const_draft("x.ts", 1, 1, 0, "A" * 300, "int", 64)
+        ident = long_draft.split()[2].rstrip(":")
+        self.assertLessEqual(len(ident.encode()), 128)
 
     def test_escapes_and_negatives_are_explicit(self):
         langs = self.langs

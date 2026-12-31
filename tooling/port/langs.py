@@ -219,7 +219,7 @@ def const_draft(path, line, col, ordinal, name, kind, value):
     if draft_blocker(kind, value, name) is not None:
         return None
     suffix = hashlib.sha256(f"{path}:{line}:{col}:{ordinal}:{name}".encode()).hexdigest()[:16]
-    blood_name = f"{name}_{suffix}"
+    blood_name = f"{name[:100]}_{suffix}"  # Blood identifiers are capped at 128 bytes
     if kind == "str":
         blood_name = blood_name.upper()
         return f"pub const {blood_name}: str = {json.dumps(value).replace('$', '$$')}"
