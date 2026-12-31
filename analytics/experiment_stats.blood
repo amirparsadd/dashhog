@@ -61,15 +61,35 @@ priv fn experiment_mean_variance(s: ExperimentSample, binary: bool, bayesian: bo
     .Some(spread / (s.n - 1.0) / s.n)
 }
 
-// stats/frequentist/utils.py: invert the e-value in log space.
-priv fn experiment_sequential(effect: f64, variance: f64, n: f64, settings: ExperimentSettings) -> (f64, f64) {
-    let alpha = settings.level
+// stats/frequentist/utils.py sequential primitives (Waudby-Smith et al. 2023):
+// rho from eq. 161, the always-valid p-value from the e-value of eq. 155
+// (inverted in log space), and the confidence-sequence half-width of eq. 9.
+// The half-width takes the per-observation variance s2; callers with an
+// estimator variance (SE^2) pass SE^2 * n.
+priv fn experiment_sequential_rho(alpha: f64, tuning: f64) -> Option<f64> {
+    if !(alpha > 0.0 && alpha < 1.0) || tuning <= 0.0 { return .None }
     let scale = -2.0 * std.f64.ln(alpha)
-    let rho_sq = (scale + std.f64.log1p(scale)) / settings.tuning
-    let factor = n * rho_sq + 1.0
-    let log_e = rho_sq * effect * effect * n / variance / (2.0 * factor) - 0.5 * std.f64.ln(factor)
-    let p = if log_e <= 0.0 { 1.0 } else { std.f64.exp(-log_e) }
-    let margin = std.f64.sqrt(variance * factor * (std.f64.ln(factor) + scale) / (n * rho_sq))
+    .Some(std.f64.sqrt((scale + std.f64.log1p(scale)) / tuning))
+}
+
+priv fn experiment_sequential_p_value(effect: f64, pooled_variance: f64, n: f64, tuning: f64, alpha: f64) -> Option<f64> {
+    if pooled_variance <= 0.0 || n < 1.0 { return .None }
+    let rho = experiment_sequential_rho(alpha, tuning) ?? return .None
+    let factor = n * rho * rho + 1.0
+    let log_e = rho * rho * effect * effect * n / pooled_variance / (2.0 * factor) - 0.5 * std.f64.ln(factor)
+    if log_e <= 0.0 { .Some(1.0) } else { .Some(std.f64.min(std.f64.exp(-log_e), 1.0)) }
+}
+
+priv fn experiment_sequential_halfwidth(s2: f64, n: f64, tuning: f64, alpha: f64) -> Option<f64> {
+    if s2 <= 0.0 || n < 1.0 { return .None }
+    let rho = experiment_sequential_rho(alpha, tuning) ?? return .None
+    let factor = n * rho * rho + 1.0
+    .Some(std.f64.sqrt(s2) * std.f64.sqrt(2.0 * factor * std.f64.ln(std.f64.sqrt(factor) / alpha) / (n * rho) / (n * rho)))
+}
+
+priv fn experiment_sequential(effect: f64, variance: f64, n: f64, settings: ExperimentSettings) -> (f64, f64) {
+    let p = experiment_sequential_p_value(effect, variance, n, settings.tuning, settings.level) ?? std.f64.NAN
+    let margin = experiment_sequential_halfwidth(variance * n, n, settings.tuning, settings.level) ?? std.f64.NAN
     (p, margin)
 }
 
@@ -178,4 +198,489 @@ priv fn experiment_report(arms: Vec<ExperimentArm>, config: std.json.Value, bina
     }
     let rows = std.text.join(variants, ",")
     pg_response(200, "{\"kind\":\"ExperimentQuery\",\"is_precomputed\":false,\"baseline\":{$base},\"variant_results\":[$rows]}")
+}
+
+// --- Baseline-aware relative effects (stats/shared/utils.py) -----------------
+// RelativeEffectBaseline carries the raw control moments when CUPED adjusts
+// the arms; without it the baseline is the control itself and the difference
+// covariance is minus the control mean variance.
+@derive(Copy)
+priv struct ExperimentRelativeBaseline {
+    priv mean: f64
+    priv variance: f64
+    priv difference_covariance: f64
+}
+
+priv fn experiment_variance_of_ratios(mean_numerator: f64, var_numerator: f64, mean_denominator: f64,
+                                      var_denominator: f64, covariance: f64) -> Option<f64> {
+    if std.f64.abs(mean_denominator) < 1e-10 { return .None }
+    let d = mean_denominator
+    .Some(var_numerator / (d * d) + mean_numerator * mean_numerator * var_denominator / (d * d * d * d)
+        - 2.0 * mean_numerator * covariance / (d * d * d))
+}
+
+// Comparison core over arm moments (mean and variance of the mean), used by the
+// ratio, quantile and CUPED paths below. t_var/c_var are already divided by
+// their sample sizes; seq_n is the sequential combined sample size, which for
+// quantile statistics counts exposed users, not events, upstream.
+priv fn experiment_compare_moments(t_mean: f64, t_var: f64, t_n: f64, c_mean: f64, c_var: f64, c_n: f64,
+                                   seq_n: f64, settings: ExperimentSettings,
+                                   baseline: Option<ExperimentRelativeBaseline>) -> Option<ExperimentInference> {
+    let (effect, variance) = if settings.absolute {
+        (t_mean - c_mean, t_var + c_var)
+    } else {
+        let b = baseline ?? ExperimentRelativeBaseline { mean: c_mean, variance: c_var, difference_covariance: -c_var }
+        if std.f64.abs(b.mean) < 1e-10 { return .None }
+        let num_var = t_var + (b.variance + c_var + 2.0 * b.difference_covariance)
+        let v = experiment_variance_of_ratios(t_mean + (b.mean - c_mean), num_var, b.mean, b.variance,
+                                              b.variance + b.difference_covariance) ?? return .None
+        ((t_mean - c_mean) / std.f64.abs(b.mean), v)
+    }
+    if variance <= 0.0 || !std.f64.is_finite(variance) { return .None }
+    let se = std.f64.sqrt(variance)
+    let level = settings.level
+    let (probability, margin) = if !settings.frequentist {
+        (experiment_normal_cdf(effect / se), se * experiment_normal_critical(1.0 - level))
+    } else if settings.sequential {
+        experiment_sequential(effect, variance, seq_n, settings)
+    } else {
+        if t_n < 2.0 || c_n < 2.0 || 1.0 - level / 2.0 == 1.0 { return .None }
+        let df = (t_var + c_var) * (t_var + c_var) / (t_var * t_var / (t_n - 1.0) + c_var * c_var / (c_n - 1.0))
+        let (p, critical) = experiment_welch(std.f64.abs(effect / se), df, level)
+        (p, se * critical)
+    }
+    if !std.f64.is_finite(margin) || !std.f64.is_finite(probability) { return .None }
+    let significant = if settings.frequentist { probability < level }
+        else { probability > level || probability < 1.0 - level }
+    .Some(ExperimentInference { probability, low: effect - margin, high: effect + margin, significant })
+}
+
+// --- Gaussian posterior (stats/bayesian/utils.py, priors.py) -----------------
+// Proper-prior conjugate update; a non-informative prior (precision 0) returns
+// the likelihood unchanged. Upstream's hogql path only wires the flat prior
+// today; these helpers expose the stats-level operation for later wiring.
+priv fn experiment_gaussian_posterior(effect: f64, effect_variance: f64, prior_mean: f64, prior_variance: f64,
+                                      proper: bool) -> Option<(f64, f64)> {
+    if effect_variance <= 0.0 || prior_variance <= 0.0 { return .None }
+    let data_precision = 1.0 / effect_variance
+    let prior_precision = if proper { 1.0 / prior_variance } else { 0.0 }
+    let posterior_precision = prior_precision + data_precision
+    if posterior_precision <= 0.0 { return .None }
+    let posterior_mean = if proper {
+        (prior_precision * prior_mean + data_precision * effect) / posterior_precision
+    } else { effect }
+    .Some((posterior_mean, 1.0 / posterior_precision))
+}
+
+priv fn experiment_chance_to_win(posterior_mean: f64, posterior_std: f64, inverse: bool) -> Option<f64> {
+    if posterior_std <= 0.0 { return .None }
+    if inverse { .Some(experiment_normal_cdf(-posterior_mean / posterior_std)) }
+    else { .Some(experiment_normal_cdf(posterior_mean / posterior_std)) }
+}
+
+priv fn experiment_credible_interval(posterior_mean: f64, posterior_std: f64, alpha: f64) -> Option<(f64, f64)> {
+    if !(alpha > 0.0 && alpha < 1.0) || posterior_std <= 0.0 { return .None }
+    let margin = experiment_normal_ppf(1.0 - alpha / 2.0) * posterior_std
+    .Some((posterior_mean - margin, posterior_mean + margin))
+}
+
+// --- Per-observation variance (stats/shared/statistics.py) -------------------
+// SampleMean variance uses Bessel's correction (0 for a single observation);
+// Proportion variance is the population p(1-p).
+priv fn experiment_sample_variance(s: ExperimentSample, binary: bool) -> f64 {
+    if s.n <= 0.0 { return 0.0 }
+    if binary {
+        let p = s.sum / s.n
+        return p * (1.0 - p)
+    }
+    if s.n <= 1.0 { return 0.0 }
+    (s.squares - s.sum * s.sum / s.n) / (s.n - 1.0)
+}
+
+// --- Ratio statistic (stats/shared/statistics.py RatioStatistic) -------------
+// mean is the delta-method ratio M/D; variance is its per-observation delta
+// variance. Numerator and denominator may each be a sample mean or a
+// proportion, selected by the binary flags.
+@derive(Copy)
+priv struct ExperimentRatio {
+    priv n: f64
+    priv mean: f64
+    priv variance: f64
+}
+
+priv fn experiment_ratio(n: f64, m: ExperimentSample, m_binary: bool, d: ExperimentSample, d_binary: bool,
+                         sum_of_products: f64) -> Option<ExperimentRatio> {
+    if n <= 0.0 || m.n != n || d.n != n { return .None }
+    let m_mean = m.sum / n
+    let d_mean = d.sum / n
+    if std.f64.abs(d_mean) < 1e-10 { return .None }
+    let covariance = if n <= 1.0 { 0.0 } else { (sum_of_products - m.sum * d.sum / n) / (n - 1.0) }
+    let variance = experiment_sample_variance(m, m_binary) / (d_mean * d_mean)
+        + m_mean * m_mean * experiment_sample_variance(d, d_binary) / (d_mean * d_mean * d_mean * d_mean)
+        - 2.0 * m_mean * covariance / (d_mean * d_mean * d_mean)
+    .Some(ExperimentRatio { n, mean: m.sum / d.sum, variance })
+}
+
+priv fn experiment_ratio_compare(control: ExperimentRatio, treatment: ExperimentRatio,
+                                 settings: ExperimentSettings) -> Option<ExperimentInference> {
+    experiment_compare_moments(treatment.mean, treatment.variance / treatment.n, treatment.n,
+                               control.mean, control.variance / control.n, control.n,
+                               control.n + treatment.n, settings, .None)
+}
+
+// --- Quantile statistic (stats/shared/statistics.py QuantileStatistic) -------
+// Deng, Knoblich and Lu (2018) clustered delta method: the quantile is pooled
+// over events, users are the clusters. Z_975 is the fixed normal 0.975
+// quantile that turns the outer interval half-width back into a standard
+// error; it must not follow the experiment's alpha.
+priv struct ExperimentQuantile {
+    priv nu: f64
+    priv n: f64
+    priv n_clusters: f64
+    priv quantile: f64
+    priv quantile_lower: f64
+    priv quantile_upper: f64
+    priv n_star: f64
+    priv s_sum: f64
+    priv s_sum_squares: f64
+    priv n_sum: f64
+    priv n_sum_squares: f64
+    priv s_n_sum_of_products: f64
+}
+
+priv fn experiment_quantile_iid_variance(q: ExperimentQuantile) -> f64 {
+    if q.n <= 1.0 { return 0.0 }
+    let width = (q.quantile_upper - q.quantile_lower) / (2.0 * 1.959963984540054)
+    (q.n_star / q.n) * (q.n - 1.0) * width * width
+}
+
+priv fn experiment_quantile_cdf_cluster_variance(q: ExperimentQuantile) -> f64 {
+    let k = q.n_clusters
+    if q.n <= 1.0 || q.nu == 0.0 || k <= 1.0 || q.n_sum <= 0.0 { return 0.0 }
+    let mu_s = q.s_sum / k
+    let mu_n = q.n_sum / k
+    let var_s = (q.s_sum_squares / k - mu_s * mu_s) * k / (k - 1.0)
+    let var_n = (q.n_sum_squares / k - mu_n * mu_n) * k / (k - 1.0)
+    let cov_sn = (q.s_n_sum_of_products / k - mu_s * mu_n) * k / (k - 1.0)
+    (var_s - 2.0 * mu_s * cov_sn / mu_n + mu_s * mu_s * var_n / (mu_n * mu_n)) / (k * mu_n * mu_n)
+}
+
+priv fn experiment_quantile_unfloored_variance(q: ExperimentQuantile) -> f64 {
+    let cdf_iid_variance = if q.n > 0.0 { q.nu * (1.0 - q.nu) / q.n } else { 0.0 }
+    if cdf_iid_variance <= 0.0 { return 0.0 }
+    experiment_quantile_iid_variance(q) * experiment_quantile_cdf_cluster_variance(q) / cdf_iid_variance
+}
+
+priv fn experiment_quantile_variance(q: ExperimentQuantile) -> f64 {
+    let variance = experiment_quantile_unfloored_variance(q)
+    if q.n >= 100.0 { std.f64.max(variance, 1e-5) } else { variance }
+}
+
+priv fn experiment_quantile_has_zero_variance(q: ExperimentQuantile) -> bool {
+    if !(q.nu > 0.0 && q.nu < 1.0) { return true }
+    let z2 = 1.959963984540054 * 1.959963984540054
+    if q.n <= z2 * q.nu / (1.0 - q.nu) || q.n <= z2 * (1.0 - q.nu) / q.nu { return true }
+    experiment_quantile_unfloored_variance(q) <= 0.0
+}
+
+priv fn experiment_quantile_has_tied_bound(q: ExperimentQuantile) -> bool {
+    q.quantile == q.quantile_lower || q.quantile == q.quantile_upper
+}
+
+priv fn experiment_quantile_effective_clusters(q: ExperimentQuantile) -> f64 {
+    if q.n_sum_squares > 0.0 { q.n_sum * q.n_sum / q.n_sum_squares } else { 0.0 }
+}
+
+// Upstream validation messages (_validate_quantile in shared/utils.py).
+priv fn experiment_quantile_validation_errors(q: ExperimentQuantile) -> Vec<str> {
+    let errors: Vec<str> = []
+    if experiment_quantile_has_zero_variance(q) {
+        errors.push("Quantile has zero variance - not enough events or too many tied values")
+    }
+    if experiment_quantile_has_tied_bound(q) {
+        errors.push("Quantile variance is unreliable - too many events tie with the quantile value")
+    }
+    if experiment_quantile_effective_clusters(q) < 50.0 {
+        errors.push("Quantile variance is unreliable - a few users produce most of the events")
+    }
+    errors
+}
+
+priv fn experiment_quantile_compare(control: ExperimentQuantile, treatment: ExperimentQuantile,
+                                    settings: ExperimentSettings) -> Option<ExperimentInference> {
+    if !experiment_quantile_validation_errors(control).is_empty()
+        || !experiment_quantile_validation_errors(treatment).is_empty() { return .None }
+    if control.n < 5.0 || treatment.n < 5.0 { return .None }
+    experiment_compare_moments(treatment.quantile, experiment_quantile_variance(treatment) / treatment.n, treatment.n,
+                               control.quantile, experiment_quantile_variance(control) / control.n, control.n,
+                               control.n_clusters + treatment.n_clusters, settings, .None)
+}
+
+// --- Quantile grid (statistics.py QUANTILE_N_STAR_GRID = 100 * 2^k) ----------
+@derive(Copy)
+priv struct ExperimentQuantileGridLevel {
+    priv n_star: f64
+    priv lower_level: f64
+    priv upper_level: f64
+}
+
+@derive(Copy)
+priv struct ExperimentQuantileBounds {
+    priv n_star: f64
+    priv lower: f64
+    priv upper: f64
+}
+
+priv fn experiment_round_10(x: f64) -> f64 {
+    std.f64.round(x * 10000000000.0) / 10000000000.0
+}
+
+priv fn experiment_quantile_grid_levels(nu: f64) -> Vec<ExperimentQuantileGridLevel> {
+    let levels: Vec<ExperimentQuantileGridLevel> = []
+    if !(nu > 0.0 && nu < 1.0) { return levels }
+    let n_star = 100.0
+    for _ in 0..20 {
+        let se_p = std.f64.sqrt(nu * (1.0 - nu) / n_star)
+        let lower = experiment_round_10(std.f64.max(nu - 1.959963984540054 * se_p, 1e-8))
+        let upper = experiment_round_10(std.f64.min(nu + 1.959963984540054 * se_p, 1.0 - 1e-8))
+        levels.push(ExperimentQuantileGridLevel { n_star, lower_level: lower, upper_level: upper })
+        n_star *= 2.0
+    }
+    levels
+}
+
+// Largest n* <= n (smallest grid size below it), stepping down while the
+// bounds collapse; None when every eligible bound collapses.
+priv fn experiment_choose_quantile_bounds(n: f64, bounds: Vec<ExperimentQuantileBounds>) -> Option<ExperimentQuantileBounds> {
+    if bounds.is_empty() { return .None }
+    let any_eligible = false
+    for b in bounds {
+        if b.n_star <= n { any_eligible = true }
+    }
+    let i = bounds.len()
+    while i > 0 {
+        i -= 1
+        let b = bounds[i]
+        if any_eligible {
+            if b.n_star <= n && b.upper > b.lower { return .Some(b) }
+        } else if i == 0 {
+            if b.upper > b.lower { return .Some(b) }
+        }
+    }
+    .None
+}
+
+// --- CUPED (stats/shared/cuped.py, Deng et al. 2013) --------------------------
+// Pre-exposure covariate per group; sum_of_cross_products is sum(post * pre).
+@derive(Copy)
+priv struct ExperimentCupedCovariate {
+    priv pre: ExperimentSample
+    priv sum_of_cross_products: f64
+}
+
+priv fn experiment_cuped_covariance(n: f64, post_sum: f64, pre_sum: f64, sum_of_cross_products: f64) -> f64 {
+    if n <= 1.0 { return 0.0 }
+    (sum_of_cross_products - post_sum * pre_sum / n) / (n - 1.0)
+}
+
+priv fn experiment_cuped_theta(t_post: ExperimentSample, c_post: ExperimentSample,
+                               t_cuped: ExperimentCupedCovariate, c_cuped: ExperimentCupedCovariate) -> f64 {
+    let n_all = t_post.n + c_post.n
+    if n_all <= 1.0 { return 0.0 }
+    let sum_pre_all = t_cuped.pre.sum + c_cuped.pre.sum
+    let var_pre_pooled = (t_cuped.pre.squares + c_cuped.pre.squares - sum_pre_all * sum_pre_all / n_all) / (n_all - 1.0)
+    if var_pre_pooled < 1e-10 { return 0.0 }
+    let cov_pooled = (t_cuped.sum_of_cross_products + c_cuped.sum_of_cross_products
+        - (t_post.sum + c_post.sum) * sum_pre_all / n_all) / (n_all - 1.0)
+    cov_pooled / var_pre_pooled
+}
+
+priv fn experiment_cuped_adjust_group(post: ExperimentSample, cuped: ExperimentCupedCovariate, theta: f64,
+                                      binary: bool) -> (ExperimentSample, f64) {
+    let n = post.n
+    let post_variance = experiment_sample_variance(post, binary)
+    let pre_mean = if cuped.pre.n > 0.0 { cuped.pre.sum / cuped.pre.n } else { 0.0 }
+    let pre_variance = experiment_sample_variance(cuped.pre, false)
+    let covariance = experiment_cuped_covariance(n, post.sum, cuped.pre.sum, cuped.sum_of_cross_products)
+    let adjusted_mean = post.sum / n - theta * pre_mean
+    let adjusted_variance = std.f64.max(post_variance + theta * theta * pre_variance - 2.0 * theta * covariance, 1e-10)
+    let reduction = if post_variance > 1e-10 { 1.0 - adjusted_variance / post_variance } else { 0.0 }
+    let adj_sum = adjusted_mean * n
+    let adj_squares = if n > 1.0 { adjusted_variance * (n - 1.0) + adj_sum * adj_sum / n } else { adj_sum * adj_sum }
+    (ExperimentSample { n, sum: adj_sum, squares: adj_squares }, reduction)
+}
+
+priv struct ExperimentCupedResult {
+    priv treatment_adjusted: ExperimentSample
+    priv control_adjusted: ExperimentSample
+    priv theta: f64
+    priv variance_reduction_treatment: f64
+    priv variance_reduction_control: f64
+    priv baseline: ExperimentRelativeBaseline
+}
+
+priv fn experiment_cuped_adjust(t_post: ExperimentSample, c_post: ExperimentSample,
+                                t_cuped: ExperimentCupedCovariate, c_cuped: ExperimentCupedCovariate,
+                                binary: bool) -> Option<ExperimentCupedResult> {
+    if c_post.n != c_cuped.pre.n || t_post.n != t_cuped.pre.n { return .None }
+    let theta = experiment_cuped_theta(t_post, c_post, t_cuped, c_cuped)
+    let control_covariance = experiment_cuped_covariance(c_post.n, c_post.sum, c_cuped.pre.sum,
+                                                         c_cuped.sum_of_cross_products)
+    let control_variance = experiment_sample_variance(c_post, binary)
+    let baseline = ExperimentRelativeBaseline {
+        mean: c_post.sum / c_post.n,
+        variance: control_variance / c_post.n,
+        difference_covariance: -(control_variance - theta * control_covariance) / c_post.n,
+    }
+    let (t_adj, vr_t) = experiment_cuped_adjust_group(t_post, t_cuped, theta, binary)
+    let (c_adj, vr_c) = experiment_cuped_adjust_group(c_post, c_cuped, theta, binary)
+    if theta == 0.0 {
+        .Some(ExperimentCupedResult { treatment_adjusted: t_adj, control_adjusted: c_adj, theta: 0.0,
+                                      variance_reduction_treatment: 0.0, variance_reduction_control: 0.0, baseline })
+    } else {
+        .Some(ExperimentCupedResult { treatment_adjusted: t_adj, control_adjusted: c_adj, theta,
+                                      variance_reduction_treatment: vr_t, variance_reduction_control: vr_c, baseline })
+    }
+}
+
+priv fn experiment_cuped_compare(result: ExperimentCupedResult, settings: ExperimentSettings) -> Option<ExperimentInference> {
+    let t = result.treatment_adjusted
+    let c = result.control_adjusted
+    experiment_compare_moments(t.sum / t.n, experiment_sample_variance(t, false) / t.n, t.n,
+                               c.sum / c.n, experiment_sample_variance(c, false) / c.n, c.n,
+                               c.n + t.n, settings, .Some(result.baseline))
+}
+
+// --- Minimum detectable effect / sample size ---------------------------------
+// backend/running_time_calculator.py: z_factor is 16 at 95% confidence
+// (4 * 1.96^2, two-tailed at 80% power) and rescales by the normal quantiles;
+// comparison_sample_size and its inverse comparison_detectable_difference
+// size one variant against the control from traffic shares and variances.
+priv fn experiment_z_factor(confidence_level: f64) -> f64 {
+    let level = if confidence_level > 0.0 && confidence_level < 1.0 { confidence_level } else { 0.95 }
+    let scale = (experiment_normal_ppf((1.0 + level) / 2.0) + experiment_normal_ppf(0.8))
+        / (experiment_normal_ppf(0.975) + experiment_normal_ppf(0.8))
+    16.0 * scale * scale
+}
+
+priv fn experiment_mde_variance(kind: str, baseline_value: f64) -> Option<f64> {
+    let variance = if kind == "mean_count" { 2.0 * baseline_value }
+        else if kind == "mean_sum_or_avg" { 0.25 * baseline_value * baseline_value }
+        else { return .None }
+    if std.f64.is_finite(variance) { .Some(variance) } else { .None }
+}
+
+priv fn experiment_comparison_sample_size(difference: f64, control_variance: f64, variant_variance: f64,
+                                          control_share: f64, variant_share: f64, confidence_level: f64) -> Option<f64> {
+    let denominator = difference * difference
+    if denominator == 0.0 { return .None }
+    let value = experiment_z_factor(confidence_level)
+        * (control_variance / control_share + variant_variance / variant_share) / 2.0 / denominator
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+priv fn experiment_comparison_detectable_difference(samples: f64, control_variance: f64, variant_variance: f64,
+                                                    control_share: f64, variant_share: f64,
+                                                    confidence_level: f64) -> Option<f64> {
+    let squared = experiment_z_factor(confidence_level)
+        * (control_variance / control_share + variant_variance / variant_share) / 2.0
+    if samples <= 0.0 || !(squared > 0.0) { return .None }
+    let value = std.f64.sqrt(squared / samples)
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+// Float noise would otherwise turn an exact 3,200 into 3,201 (upstream).
+priv fn experiment_round_up_samples(samples: f64) -> u64 {
+    let rounded = std.f64.round(samples * 1000000.0) / 1000000.0
+    let ceiled = std.f64.ceil(rounded)
+    if !(ceiled > 0.0) { return 0 }
+    ceiled.to_u64()
+}
+
+priv fn experiment_sample_size(kind: str, baseline_value: f64, mde: f64, variants: u64,
+                               given_variance: Option<f64>, split: Vec<f64>) -> Option<u64> {
+    if mde == 0.0 { return .None }
+    let difference = (mde / 100.0) * baseline_value
+    if difference == 0.0 { return .None }
+    let variance = if given_variance is .Some(v) { v }
+        else if kind == "funnel" { baseline_value * (1.0 - baseline_value) }
+        else { experiment_mde_variance(kind, baseline_value) ?? return .None }
+    let control_share = 0.0
+    let variant_shares: Vec<f64> = []
+    if split.is_empty() {
+        if variants < 2 { return .None }
+        control_share = 1.0 / variants.to_f64()
+        variant_shares.push(control_share)
+    } else {
+        let total = 0.0
+        for share in split {
+            if share <= 0.0 { return .None }
+            total += share
+        }
+        if split.len() < 2 || total <= 0.0 { return .None }
+        let first = true
+        for share in split {
+            if first { control_share = share / total; first = false } else { variant_shares.push(share / total) }
+        }
+    }
+    let largest = 0.0
+    let seen = false
+    for variant_share in variant_shares {
+        let comparison = experiment_comparison_sample_size(difference, variance, variance, control_share,
+                                                           variant_share, 0.95) ?? return .None
+        if !seen || comparison > largest { largest = comparison; seen = true }
+    }
+    let sample_size = experiment_round_up_samples(largest)
+    if sample_size == 0 { .None } else { .Some(sample_size) }
+}
+
+priv fn experiment_detectable_effect(kind: str, baseline_value: f64, control_samples: f64, variant_samples: f64,
+                                     given_variance: Option<f64>, given_variant_variance: Option<f64>) -> Option<f64> {
+    if control_samples <= 0.0 || variant_samples <= 0.0 || baseline_value == 0.0 { return .None }
+    let variance = if given_variance is .Some(v) { v }
+        else if kind == "funnel" && !(0.0 < baseline_value && baseline_value < 1.0) { return .None }
+        else if kind == "funnel" { baseline_value * (1.0 - baseline_value) }
+        else { experiment_mde_variance(kind, baseline_value) ?? return .None }
+    if variance <= 0.0 { return .None }
+    let variant_variance = given_variant_variance ?? variance
+    let difference = std.f64.sqrt(experiment_z_factor(0.95) / 2.0
+        * (variance / control_samples + variant_variance / variant_samples))
+    let value = 100.0 * difference / std.f64.abs(baseline_value)
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+priv fn experiment_running_time_days(sample_size: Option<u64>, exposure_rate: Option<f64>) -> Option<u64> {
+    let size = sample_size ?? return .None
+    let rate = exposure_rate ?? return .None
+    if size == 0 || rate <= 0.0 { return .None }
+    let days = size.to_f64() / rate
+    if !std.f64.is_finite(days) { return .None }
+    .Some(std.f64.ceil(days).to_u64())
+}
+
+// --- Breakdown aggregation (backend/hogql_queries/utils.py) ------------------
+// aggregate_variants_across_breakdowns sums each variant's stats over its
+// breakdown combinations; quantile grids do not add up and are carried by the
+// overall-variant rows upstream, so only the additive fields aggregate here.
+priv fn experiment_aggregate_breakdown_arms(arms: Vec<ExperimentArm>) -> Vec<ExperimentArm> {
+    let keys: Vec<str> = []
+    for arm in arms {
+        if !keys.contains(arm.key.clone()) { keys.push(arm.key.clone()) }
+    }
+    let aggregated: Vec<ExperimentArm> = []
+    for key in keys {
+        let total_samples: u64 = 0
+        let total_sum: u64 = 0
+        let total_squares: u64 = 0
+        for arm in arms {
+            if arm.key == key {
+                total_samples += arm.number_of_samples
+                total_sum += arm.sum
+                total_squares += arm.sum_squares
+            }
+        }
+        aggregated.push(ExperimentArm { key: key.clone(), number_of_samples: total_samples,
+                                        sum: total_sum, sum_squares: total_squares })
+    }
+    aggregated
 }
