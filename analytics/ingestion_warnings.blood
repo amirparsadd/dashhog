@@ -18,7 +18,7 @@ priv fn ingestion_warnings_migrate(db: ClickHouse) needs { std.sys.Dns, std.sys.
             pipeline_step LowCardinality(String) DEFAULT coalesce(nullIf(JSONExtractString(details, 'pipelineStep'), ''), 'unknown'),
             event_uuid Nullable(UUID) DEFAULT toUUIDOrNull(JSONExtractString(details, 'eventUuid')),
             distinct_id Nullable(String) DEFAULT nullIf(JSONExtractString(details, 'distinctId'), ''),
-            group_key Nullable(String) DEFAULT nullIf(JSONExtractString(details, 'groupKey')),
+            group_key Nullable(String) DEFAULT nullIf(JSONExtractString(details, 'groupKey'), ''),
             person_id Nullable(UUID) DEFAULT toUUIDOrNull(JSONExtractString(details, 'personId'))
         ) ENGINE = MergeTree ORDER BY (team_id, timestamp)
     """)?
