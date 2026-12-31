@@ -75,7 +75,7 @@ priv fn token_of(raw: std.json.Value) -> str {
     token
 }
 
-priv fn capture(body: str, token: str, engage: bool, mut events: str) -> u64 needs { std.sys.Clock, std.sys.Random } {
+priv fn capture(body: str, token: str, engage: bool, mut events: str) -> u64 needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll } {
     let request = std.json.Value.parse(body) ?? return 400
     let batched = request.get_view("batch") is .Some(_)
     let payload = request.get("batch") ?? request
@@ -104,6 +104,11 @@ priv fn capture(body: str, token: str, engage: bool, mut events: str) -> u64 nee
             (std.Uuid.parse(id) ?? return 400).text()
         }
         let timestamp = event_time(raw, sent, now)
+        // Legacy capture has no request: cookieless inputs come only from
+        // event properties ($ip/$raw_user_agent/$host), else "".
+        let (resolved_id, resolved_props) = cookieless_apply(token, timestamp, event, CookielessFallbacks { ip: "", user_agent: "", host: "" }, distinct_id, properties)
+        distinct_id = resolved_id
+        properties = resolved_props
         staged.push(std.json.encode(Captured { event, distinct_id, timestamp, properties, uuid }))
         staged.push("\n")
     }
