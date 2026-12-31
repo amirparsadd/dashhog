@@ -239,8 +239,12 @@ priv fn warning_v2_body(rows: Vec<WarningRow>, severity_wanted: str, category_wa
     if order_by == "last_seen" {
         rendered = warning_sort_by_last_seen(move rendered)
     }
-    let shown = if rendered.len() < limit { rendered.len() } else { limit }
-    "{\"results\":[${std.text.join(rendered[0..shown], ",")}]}"
+    let trimmed: Vec<str> = []
+    let taken: u64 = 0
+    for item in rendered {
+        if taken < limit { trimmed.push(move item); taken += 1 }
+    }
+    "{\"results\":[${std.text.join(trimmed, ",")}]}"
 }
 
 priv fn warning_nullable(value: str) -> str {
