@@ -7,6 +7,7 @@ priv fn event_definition_api(server: Server, req: Request) -> Option<PgResponse>
     let metrics = parts.len()==7 && parts[6]=="metrics"
     if parts.len()>6 && !metrics { return pg_response(404,"{}") }
     let key = if parts.len()>=6 { parts[5].clone() } else { "" }
+    if !metrics && (key=="typescript" || key=="python" || key=="golang") { return event_definition_sdk(server,req,key)? }
     let verb = req.method
     if metrics && (key.is_empty() || key=="bulk_update_tags" || key=="by_name" || key=="primary_properties") { return pg_response(404,"{}") }
     if metrics && verb!="GET" { return pg_response(405,"{}") }

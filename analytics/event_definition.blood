@@ -40,6 +40,7 @@ priv fn event_definition_migrations() -> str {
     RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$invalid$$
         SELECT jsonb_build_object('type','validation_error','code','invalid_input','attr',attr,'detail',msg)
     $$invalid$$;
+    ${event_definition_schema_tables()}
     ${event_definition_usage_sql()}
     ${event_definition_list_sql()}
     ${event_definition_write_sql()}

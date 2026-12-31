@@ -1,5 +1,7 @@
 """HTTP cases adapted from posthog/api/test/test_event_definition.py at verify/posthog.rev."""
 from http.client import HTTPConnection
+import hashlib
+import re
 import json
 from pathlib import Path
 import sys
@@ -8,6 +10,83 @@ from uuid import uuid4
 
 sys.dont_write_bytecode = True
 from stack import App, Stack, check, ME, QUERY, wait_for
+
+
+# Pinned test_event_definition_{golang,python,typescript}.py fixtures plus
+# optional-in-types, identifier collisions and collection property types.
+SDK_EVENTS = {
+    '$pageview': [],
+    'file_downloaded': [('file_name', 'String', True), ('file_size', 'Numeric', True),
+                        ('downloaded_at', 'DateTime', True), ('file_extension', 'String', False)],
+    'user_signed_up': [('email', 'String', True), ('plan', 'String', True)],
+    'test_event': [('required_field', 'Numeric', True), ('optional_field', 'String', False)],
+    'optional_event': [('optional_only', 'String', False)],
+    "a'a\\'b\"c>?>%}}%%>c<[[?${{%}}cake'": [("prop'with\\'quotes\"\\slash", 'String', True)],
+    'test-event': [('class', 'Object', True), ('123', 'Array', False), ('a.b', 'Boolean', True, True),
+                   ('a-b', 'String', False), ('extra_props', 'String', False), ('東京', 'String', False)],
+}
+
+# Pinned schema hash and SHA-256 of complete output with the timestamp normalized.
+SDK_OUTPUT = {
+    ('empty', 'posthog-js'): ('d95b257a98205bb2ff8f2b683ba92a44',
+        '44bafb25f65e063e739d57db3b9702775a0983163a8ae9a792b208f1321e16a6'),
+    ('empty', 'none'): ('7f6eb2ba2b34e5070922546848c30362',
+        'be329e4c5015f8ed9aa93bdf3cd373ba309a0d27fd6814951dbd255c98c4cee4'),
+    ('empty', 'python'): ('d95b257a98205bb2ff8f2b683ba92a44',
+        '37956b22772604f7c1aeade889df6834c47f24676b2852fea76e0ff9504e02cd'),
+    ('empty', 'posthog-go'): ('d95b257a98205bb2ff8f2b683ba92a44',
+        '47557271940535a0c754421ce60785942e71188adb924b93276bc5d5650c28f7'),
+    ('empty', 'posthog-go-v2'): ('7e5716efbe08a890af31e2a8ce3490ba',
+        '4f4f36b65f8d02ea3dd9a511b3a4e2a92c8edcb39c8150da874b6b34efd9f1db'),
+    ('full', 'posthog-js'): ('dbe395328c20fa8c0eb6c554619c9451',
+        '64bf7de8b890ff05307dabff19f61681a26781725ea2c52f03ab84fca317c42b'),
+    ('full', 'none'): ('9f60a48eb9d3598113627360622647f8',
+        '6a92d291f73bfd775ac4be90576d5464064ebe7534c4bf9fd279de8275ef9592'),
+    ('full', 'python'): ('dbe395328c20fa8c0eb6c554619c9451',
+        'eae7a17d1766391e5d8260ff8657f0e3390137fcaa95ed32d7b498b60b01010b'),
+    ('full', 'posthog-go'): ('dbe395328c20fa8c0eb6c554619c9451',
+        '350b926c5112237842c3c393d61dd4bfe0760ab35b728d73d4ed3e60a07a6e1f'),
+    ('full', 'posthog-go-v2'): ('42ee8b55a6f714d976f0fdbd543e9aa0',
+        'f355ec7186ac152f5e4009de96e65938d80ead53073317c7f4a09b21335b78ea'),
+}
+
+
+def verify_sdk(app, base, title, auth=None):
+    for path, sdk in [('typescript/', 'posthog-js'), ('typescript/?sdk=none', 'none'), ('python/', 'python'),
+                      ('golang/', 'posthog-go'), ('golang/?sdk=posthog-go-v2', 'posthog-go-v2')]:
+        result = app.request(base + path, auth=auth)
+        check(result.get('sdk', 'python') == sdk, 'SDK echo')
+        check(result['generator_version'] == ('1.0.0' if sdk == 'none' else '1.1.0'), 'SDK version')
+        check(result['event_count'] == (len(SDK_EVENTS) if title == 'full' else 0), 'Eligible events')
+        normalized, replacements = re.subn(r'Generated at: [0-9-]+T[0-9:]+\.\d{6}', 'Generated at: <TIMESTAMP>',
+                                            result['content'], count=1)
+        check(replacements == 1, 'Generated timestamp')
+        if sdk == 'python':
+            compile(normalized, 'posthog_typed.py', 'exec')
+        actual = result['schema_hash'], hashlib.sha256(normalized.encode()).hexdigest()
+        check(actual == SDK_OUTPUT[title, sdk], f'{title} {sdk} generated output {actual}')
+
+
+def seed_sdk(stack, app, send, project, other):
+    for name, props in {**SDK_EVENTS, '$unknown_system_event': [('x', 'String', False)]}.items():
+        event = send('POST', other, {'name': name}, 201)
+        if not props:
+            continue
+        group = uuid4()
+        stack.pg_query(stack.databases[app.db], f"""
+            INSERT INTO dashhog.posthog_schemapropertygroup(id,team_id,project_id,name)
+            VALUES('{group}',{project},{project},'{group}');
+            INSERT INTO dashhog.posthog_eventschema(event_definition_id,property_group_id)
+            VALUES('{event["id"]}','{group}');
+        """)
+        for prop, kind, required, *optional in props:
+            stack.pg_query(stack.databases[app.db], f"""
+                INSERT INTO dashhog.posthog_schemapropertygroupproperty
+                    (property_group_id,name,property_type,is_required,is_optional_in_types)
+                VALUES('{group}',convert_from(decode('{prop.encode().hex()}','hex'),'UTF8'),
+                       '{kind}',{required},{bool(optional and optional[0])})
+            """)
+    verify_sdk(app, other, 'full')
 
 
 def run(stack, binary):
@@ -43,6 +122,10 @@ def run(stack, binary):
     writer = key('event_definition:write')
     app.request(base, {}, 403, auth=reader)
     app.request(base, expected=403, auth=key('project:read'))
+    verify_sdk(app, base, 'empty', reader)
+    for language in ('typescript', 'golang'):
+        send('POST', base + language + '/', {}, 405)
+        check(send('GET', base + language + '/?sdk=bad', {}, 400)['attr'] == 'sdk', 'Invalid SDK')
     row = send('POST', base, {'name': 'purchase', 'tags': ['important']}, 201, writer)
     path = base + row['id'] + '/'
     check(row['created_at'] is None and row['last_seen_at'] is None, 'Manual timestamps')
@@ -155,6 +238,8 @@ def run(stack, binary):
     send('DELETE', path, {}, 204)
     app.request(path, expected=404)
     check(app.request(other)['count'] == 1, 'Delete isolation')
+    seed_sdk(stack, app, send, project['id'], other)
+    check(app.request(base + 'python/')['event_count'] == 1, 'No cross-project SDK exposure')
     db = stack.databases[app.db]
     env = stack.pg_query(db, """
         INSERT INTO dashhog.posthog_team(uuid,organization_id,project_id,name,api_token)

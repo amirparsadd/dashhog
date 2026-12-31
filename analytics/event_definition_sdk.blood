@@ -1,0 +1,135 @@
+namespace dashhog
+
+@derive(std.Json)
+priv struct SdkProperty {
+    priv name: str
+    priv kind: str
+    priv required: bool
+    priv optional: bool
+}
+
+@derive(std.Json)
+priv struct SdkEvent {
+    priv name: str
+    priv props: Vec<SdkProperty>
+}
+
+// products/event_definitions/backend/models/schema.py
+priv fn event_definition_schema_tables() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS dashhog.posthog_schemapropertygroup (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        team_id bigint NOT NULL REFERENCES dashhog.posthog_team ON DELETE CASCADE,
+        project_id bigint REFERENCES dashhog.posthog_project ON DELETE CASCADE,
+        name varchar(400) NOT NULL, description text NOT NULL DEFAULT '',
+        created_by_id bigint REFERENCES dashhog.posthog_user ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE(team_id,name)
+    );
+    CREATE TABLE IF NOT EXISTS dashhog.posthog_schemapropertygroupproperty (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        property_group_id uuid NOT NULL REFERENCES dashhog.posthog_schemapropertygroup ON DELETE CASCADE,
+        name varchar(400) NOT NULL, property_type varchar(50) NOT NULL,
+        is_required boolean NOT NULL DEFAULT false, is_optional_in_types boolean NOT NULL DEFAULT false,
+        description text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now(), UNIQUE(property_group_id,name)
+    );
+    CREATE TABLE IF NOT EXISTS dashhog.posthog_eventschema (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        event_definition_id uuid NOT NULL REFERENCES dashhog.posthog_eventdefinition ON DELETE CASCADE,
+        property_group_id uuid NOT NULL REFERENCES dashhog.posthog_schemapropertygroup ON DELETE CASCADE,
+        created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE(event_definition_id,property_group_id)
+    );
+    CREATE INDEX IF NOT EXISTS event_schema_group ON dashhog.posthog_eventschema(property_group_id);
+    """
+}
+
+// posthog/api/event_definition_generators/base.py. OSS has no verified
+// metadata writes. Never infer a schema from captured property samples.
+priv fn sdk_events_sql() -> str {
+    """
+    WITH eligible AS (
+        SELECT e.id,e.name,t.project_id
+        FROM dashhog.posthog_team t JOIN dashhog.posthog_eventdefinition e
+          ON coalesce(e.project_id,e.team_id)=t.project_id
+        WHERE t.uuid=$$1 AND (e.name IN (
+            '$$pageview','$$pageleave','$$autocapture','$$$$heatmap',
+            '$$copy_autocapture','$$screen','$$set','$$opt_in',
+            '$$feature_flag_called','$$experiment_exposure','$$feature_view','$$feature_interaction',
+            '$$element_viewed','$$feature_enrollment_update','$$capture_metrics','$$identify',
+            '$$create_alias','$$merge_dangerously','$$groupidentify','$$rageclick',
+            '$$dead_click','$$exception','$$web_vitals','$$ai_generation',
+            '$$ai_evaluation','$$ai_tag','$$ai_metric','$$ai_feedback',
+            '$$ai_trace','$$ai_span','$$ai_embedding','$$recording_observed',
+            '$$anomaly_score','$$anomaly_score_shadow','$$csp_violation','Application opened',
+            'Application backgrounded','Application updated','Application installed','Application became active',
+            'Deep link opened','$$mcp_tool_call','$$mcp_tools_list','$$mcp_initialize',
+            '$$mcp_resources_list','$$mcp_resource_read','$$mcp_prompts_list','$$mcp_prompt_get',
+            '$$mcp_custom','$$mcp_auth_failed','$$mcp_missing_capability','$$mcp_feedback',
+            'mcp_tool_call','mcp_tools_list','mcp_initialize','mcp_resources_list',
+            'mcp_resource_read','mcp_prompts_list','mcp_prompt_get','mcp_custom',
+            'posthog_identify','mcp init','mcp_mcpcat:identify','mcp_posthog:identify',
+            'mcp_tool_called','mcp tool call','mcp tool response','mcp project switched',
+            'mcp organization switched','mcp feedback submitted','$$snapshot','$$error_tracking_issue_created',
+            '$$error_tracking_issue_reopened','$$error_tracking_issue_spiking','$$error_tracking_issue_resolved','$$error_tracking_issue_suppressed',
+            '$$error_tracking_issue_assigned','$$error_tracking_issue_unassigned','$$error_tracking_issue_merged','$$error_tracking_issue_split',
+            '$$signals_report_ready','$$conversation_message_sent','$$conversation_private_message_sent','$$conversation_message_received',
+            '$$conversation_ticket_created','$$conversation_ticket_assigned','$$conversation_ticket_status_changed','$$conversation_ticket_priority_changed',
+            '$$conversation_ticket_tag_added','$$slack_message_received','$$workflows_ab_test_assigned','$$workflows_email_sent',
+            '$$workflows_email_delivered','$$workflows_email_failed','$$workflows_email_opened','$$workflows_email_link_clicked',
+            '$$workflows_email_bounced','$$workflows_email_blocked','$$workflows_email_unsubscribed','$$workflows_email_tracking_consent_updated'
+        ) OR (left(e.name,1)<>'$$' AND EXISTS (
+            SELECT FROM dashhog.posthog_eventschema s
+            JOIN dashhog.posthog_schemapropertygroup g ON g.id=s.property_group_id
+            WHERE s.event_definition_id=e.id AND coalesce(g.project_id,g.team_id)=t.project_id)))
+    )
+    SELECT coalesce(json_agg(json_build_object('name',e.name,'props',coalesce((
+        SELECT json_agg(json_build_object('name',p.name,'kind',p.property_type,'required',p.is_required,
+            'optional',p.is_optional_in_types) ORDER BY p.name COLLATE "C",p.property_type,p.is_required,p.is_optional_in_types)
+        FROM dashhog.posthog_eventschema s
+        JOIN dashhog.posthog_schemapropertygroup g ON g.id=s.property_group_id
+        JOIN dashhog.posthog_schemapropertygroupproperty p ON p.property_group_id=g.id
+        WHERE s.event_definition_id=e.id AND coalesce(g.project_id,g.team_id)=e.project_id
+    ),'[]')) ORDER BY e.name COLLATE "C"),'[]') FROM eligible e
+    """
+}
+
+priv fn sdk_hash(events: Vec<SdkEvent>, version: str, sdk: str) -> str {
+    let rows: Vec<str> = []
+    for e in events {
+        let props: Vec<str> = []
+        for p in e.props {
+            props.push("[${std.json.encode(p.name)},${std.json.encode(p.kind)},${p.required},${p.optional}]")
+        }
+        rows.push("[${std.json.encode(e.name)},[${std.text.join(props,",")}]]")
+    }
+    let extra = if sdk=="posthog-go-v2" { ",\"sdk\":\"posthog-go-v2\"" } else { "" }
+    let input = "{\"schemas\":[${std.text.join(rows,",")}]$extra,\"version\":\"$version\"}"
+    std.enc.hex_32(std.crypto.sha256(input))[0..32].clone()
+}
+
+priv fn event_definition_sdk(server: Server, req: Request, language: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    if req.method!="GET" { return pg_response(405,"{}") }
+    let sdk = if language=="typescript" { "posthog-js" } else if language=="golang" { "posthog-go" } else { "" }
+    for pair in req.query.split("&") {
+        if language!="python" && pair.starts_with("sdk=") { sdk = pg_filter(pair,"sdk") }
+    }
+    if (language=="typescript" && sdk!="posthog-js" && sdk!="none") || (language=="golang" && sdk!="posthog-go" && sdk!="posthog-go-v2") {
+        let message = "\"${sdk}\" is not a valid choice."
+        return pg_response(400,"{\"type\":\"validation_error\",\"code\":\"invalid_choice\",\"detail\":${std.json.encode(message)},\"attr\":\"sdk\"}")
+    }
+    let answer = pg_query(server.pg,sdk_events_sql(),[server.instance.team.clone()])?
+    let events = std.json.decode<Vec<SdkEvent>>(answer) ?? fail std.Malformed { at: 0 }
+    let version = if sdk=="none" { "1.0.0" } else { "1.1.0" }
+    let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+    let fraction = stamp[19..].clone().replace("Z","").replace(".","")
+    fraction.push("000000")
+    let now = "${stamp[0..19]}.${fraction[0..6]}"
+    let hash = sdk_hash(events,version,sdk)
+    let extra = if sdk.is_empty() { "" } else { ",\"sdk\":\"$sdk\"" }
+    let content = if language=="typescript" { sdk_typescript(events,now,version,sdk=="none") }
+        else if language=="python" { sdk_python(events,now) }
+        else { sdk_go(events,now,sdk=="posthog-go-v2") }
+    pg_response(200,"{\"content\":${std.json.encode(content)},\"event_count\":${events.len()},\"generator_version\":\"$version\",\"schema_hash\":\"$hash\"$extra}")
+}

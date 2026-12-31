@@ -19,8 +19,16 @@ List and UUID detail expose nullable `query_usage`. Request `include=query_usage
 
 Tracking deduplicates up to 50 names from event queries, event nodes, funnel exclusions, retention entities and simple HogQL event equality predicates with literals or bound values. The extractor does not reproduce full upstream AST metadata, variable substitution or query warming detection. Definition scenes in the resolved query's tags are excluded. There is no ClickHouse app_metrics2 import or upstream usage ordering memory guard.
 
+## SDK generation
+
+The pinned `posthog/api/event_definition.py` exposes GET actions `typescript`, `golang` and `python` under the event definition collection with `event_definition:read`. These actions are outside the enterprise serializer branch. The templates and type mappings follow `posthog/api/event_definition_generators/`. TypeScript accepts `sdk=posthog-js` (default) or `none`. Go accepts `sdk=posthog-go` (default) or `posthog-go-v2`. Python omits the SDK field.
+
+The query includes project-local core events from `posthog/taxonomy/taxonomy.py` and non-system events linked to a schema. Verified metadata is unavailable in this OSS deployment. Generation telemetry is omitted. Properties from multiple groups are flattened in deterministic name order, which can differ from upstream group iteration. The schema hash covers sorted names, types, both requiredness flags, version and the non-default Go SDK. The timestamp only affects content.
+
+The verification suite combines the pinned Go and Python API fixtures with the TypeScript optional and escaped-name cases and extra identifier collisions. For each of five SDK variants it compares empty and populated schema hashes plus SHA-256 of the entire generated module after normalizing only its timestamp. Reference digests came from the pinned generator methods run with in-memory records and compact sorted JSON for the hash input. Python output is syntax-checked. Matching upstream output does not guarantee that every identifier combination compiles.
+
 ## Verification and limits
 
 Run `python3 verify/event_definitions.py build/dashhog` with the native stack prerequisites. Add `--kafka --redis` to check deferred worker delivery, replay and cache hits with disposable services. The suite exercises project isolation, shared environments, legacy null project IDs, scoped keys, duplicate capture and replay after edits, restart, primary properties, tag operations, search, type and stale filters, ordering and paging past a capped count. The large fixture uses 50,001 generated rows.
 
-Pagination uses relative links. Fuzzy fallback uses padded word trigrams in SQL and may differ from pg_trgm for Unicode and large projects. Schema rejection, generated SDK code, stop-ingesting filters, enterprise actions, Scout permissions, activity logs and shared tag catalog cleanup are outside this port. Capture skips names longer than 400 characters. Existing ClickHouse history is not backfilled.
+Pagination uses relative links. Fuzzy fallback uses padded word trigrams in SQL and may differ from pg_trgm for Unicode and large projects. Schema rejection, stop-ingesting filters, enterprise actions, Scout permissions, activity logs and shared tag catalog cleanup are outside this port. Capture skips names longer than 400 characters. Existing ClickHouse history is not backfilled.

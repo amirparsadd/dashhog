@@ -1,0 +1,459 @@
+namespace dashhog
+
+// Output templates from posthog/api/event_definition_generators at verify/posthog.rev.
+priv fn sdk_ts_module(schemas: str) -> str {
+    """
+    import originalPostHog from 'posthog-js'
+    import type { CaptureOptions, CaptureResult, PostHog as OriginalPostHog, Properties } from 'posthog-js'
+    ${schemas}
+    // Type alias for all valid event names
+    export type EventName = keyof EventSchemas
+
+    // Type helper to get properties for a specific event
+    // Intersects the schema with Record<string, any> to allow additional properties
+    export type EventProperties<K extends EventName> = EventSchemas[K] & Record<string, any>
+
+    // Helper type to check if a type has required properties
+    type HasRequiredProperties<K extends EventName> = {} extends EventSchemas[K] ? false : true
+
+    // Helper to detect if T is exactly 'string' (not a literal)
+    type IsExactlyString<T> = string extends T ? (T extends string ? true : false) : false
+
+    // Enhanced PostHog interface with typed capture
+    interface TypedPostHog extends Omit<OriginalPostHog, 'capture'> {
+        /**
+         * Type-safe capture for defined events, or flexible capture for undefined events
+         *
+         * Note: For defined events, wrap properties in a variable to allow additional properties:
+         * const props = { file_size_b: 100, extra: 'data' }
+         * posthog.capture('downloaded_file', props)
+         *
+         * @example
+         * // Defined event with type safety
+         * posthog.capture('uploaded_file', {
+         *   file_name: 'test.txt',
+         *   file_size_b: 100
+         * })
+         *
+         * @example
+         * // For events with all optional properties, properties argument is optional
+         * posthog.capture('logged_out') // no properties needed
+         *
+         * @example
+         * // Undefined events work with arbitrary properties
+         * posthog.capture('custom_event', { whatever: 'data' })
+         * posthog.capture('another_event') // or no properties
+         */
+        // Overload 1: For known events (specific EventName literals)
+        // This should match first for all known event names
+        capture<K extends EventName>(
+            event_name: K,
+            ...args: HasRequiredProperties<K> extends true
+                ? [properties: EventProperties<K>, options?: CaptureOptions]
+                : [properties?: EventProperties<K>, options?: CaptureOptions]
+        ): CaptureResult | undefined
+
+        // Overload 2: For undefined events and blocking string variables
+        // Only matches if event_name is NOT a known EventName
+        // The conditional type rejects broad string type
+        capture<T extends string>(
+            event_name: IsExactlyString<T> extends true ? never : (T extends EventName ? never : T),
+            properties?: Properties | null,
+            options?: CaptureOptions
+        ): CaptureResult | undefined
+
+        /**
+         * Raw capture for any event (original behavior, no type checking)
+         *
+         * Use capture() for type-safe defined events or flexible undefined events.
+         * Use captureRaw() only when you need to bypass all type checking.
+         *
+         * @example
+         * posthog.captureRaw('Any Event Name', { whatever: 'data' })
+         */
+        captureRaw(event_name: string, properties?: Properties | null, options?: CaptureOptions): CaptureResult | undefined
+    }
+
+    // Create the implementation
+    const createTypedPostHog = (original: OriginalPostHog): TypedPostHog => {
+        // Create the enhanced PostHog object
+        const enhanced: TypedPostHog = Object.create(original)
+
+        // Add capture method (type-safe for defined events, flexible for undefined)
+        enhanced.capture = function (event_name: string, ...args: any[]): CaptureResult | undefined {
+            const [properties, options] = args
+            return original.capture(event_name, properties, options)
+        }
+
+        // Add captureRaw method for untyped/flexible event tracking
+        enhanced.captureRaw = function (
+            event_name: string,
+            properties?: Properties | null,
+            options?: CaptureOptions
+        ): CaptureResult | undefined {
+            return original.capture(event_name, properties, options)
+        }
+
+        // Proxy to delegate all other properties/methods to the original
+        return new Proxy(enhanced, {
+            get(target, prop) {
+                if (prop in target) {
+                    return (target as any)[prop]
+                }
+                return (original as any)[prop]
+            },
+            set(_target, prop, value) {
+                ;(original as any)[prop] = value
+                return true
+            },
+        })
+    }
+
+    // Create and export the typed instance
+    const posthog = createTypedPostHog(originalPostHog as OriginalPostHog)
+
+    export default posthog
+    export type { EventSchemas, TypedPostHog }
+
+    // Re-export everything else from posthog-js
+    export * from 'posthog-js'
+
+    /**
+     * USAGE GUIDE
+     * ===========
+     *
+     * For type-safe defined events (recommended):
+     *   posthog.capture('uploaded_file', { file_name: 'test.txt', file_size_b: 100 })
+     *
+     * For undefined events (flexible):
+     *   posthog.capture('Custom Event', { whatever: 'data' })
+     *
+     * For bypassing all type checking (rare):
+     *   posthog.captureRaw('Any Event', { whatever: 'data' })
+     */
+
+    """
+}
+
+priv fn sdk_ts_types(schemas: str) -> str {
+    """
+    ${schemas}
+    // Type alias for all valid event names
+    export type EventName = keyof EventSchemas
+
+    // Type helper to get properties for a specific event
+    // Intersects the schema with Record<string, any> to allow additional properties
+    export type EventProperties<K extends EventName> = EventSchemas[K] & Record<string, any>
+
+    /**
+     * USAGE GUIDE
+     * ===========
+     *
+     * import type { EventName, EventProperties } from './posthog-events'
+     *
+     * function track<K extends EventName>(event: K, properties: EventProperties<K>) {
+     *     posthog.capture(event, properties)
+     * }
+     */
+
+    """
+}
+
+priv fn sdk_python_module(now: str, datetime_import: str, capture_methods_section: str) -> str {
+    """
+    \"\"\"
+    GENERATED FILE - DO NOT EDIT
+
+    This file was auto-generated by PostHog
+    Generated at: ${now}
+    Generator version: 1.1.0
+
+    Provides type-safe event tracking via capture_<event_name>() methods.
+
+    USAGE
+    =====
+        from posthog_typed import PosthogTyped
+
+        client = PosthogTyped(
+            "<ph_project_token>",
+            host="<ph_client_api_host>",
+        )
+
+        # Full autocomplete on method name, properties, and SDK kwargs
+        client.capture_downloaded_file(
+            file_size_b=500,
+            distinct_id="user_123",
+        )
+
+        # All other Posthog methods work as usual
+        client.identify(...)
+        client.flush()
+        client.shutdown()
+    \"\"\"
+    ${datetime_import}from typing import Any, Dict, List, Optional
+
+    from typing_extensions import Unpack
+
+    from posthog import Posthog
+    from posthog.args import OptionalCaptureArgs
+
+
+    class PosthogTyped(Posthog):
+        \"\"\"
+        A type-safe PostHog client with per-event capture methods.
+
+        Drop-in replacement for Posthog that provides IDE autocomplete
+        and type checking via capture_<event_name>() methods.
+        \"\"\"
+
+    ${capture_methods_section}
+
+    """
+}
+
+priv fn sdk_python_empty(method_name: str, escaped_event_name: str) -> str {
+    """
+        def ${method_name}(
+            self,
+            *,
+            extra_properties: Optional[Dict[str, Any]] = None,
+            **kwargs: Unpack[OptionalCaptureArgs],
+        ) -> Optional[str]:
+            \"\"\"Capture a `${escaped_event_name}` event.\"\"\"
+            return self.capture("${escaped_event_name}", properties=extra_properties, **kwargs)
+    """
+}
+
+priv struct SdkPythonMethod {
+    priv method_name: str
+    priv escaped_event_name: str
+    priv params_str: str
+    priv body_str: str
+}
+
+priv fn sdk_python_method(data: SdkPythonMethod) -> str {
+    """
+        def ${data.method_name}(
+            self,
+            *,
+    ${data.params_str}
+            # SDK kwargs (distinct_id, timestamp, etc.)
+            **kwargs: Unpack[OptionalCaptureArgs],
+        ) -> Optional[str]:
+            \"\"\"Capture a `${data.escaped_event_name}` event with type-safe properties.\"\"\"
+    ${data.body_str}
+    """
+}
+
+priv struct SdkGoModule {
+    priv now: str
+    priv label: str
+    priv import_path: str
+    priv other_sdk: str
+    priv other_label: str
+    priv imports_section: str
+    priv blocks: str
+}
+
+priv fn sdk_go_module(data: SdkGoModule) -> str {
+    """
+    // Code generated by PostHog - DO NOT EDIT.
+    //
+    // Generated at: ${data.now}
+    // Generator version: 1.1.0
+    // Built for ${data.label} (${data.import_path}). Request `sdk=${data.other_sdk}` for ${data.other_label}.
+    //
+    // This package provides type-safe helper functions to build posthog.Capture
+    // structs for your defined events. It provides:
+    // - A `<EventName>FromBase` function to allow full control over the `posthog.Capture` object.
+    // - A `<EventName>` function providing sane defaults for the `posthog.Capture` object.
+    //
+    // Optional properties can be passed through the `Option` functions / argument.
+    //
+    // If this code fails to compile:
+    // 1. Check your event/property names in PostHog.
+    // 2. Avoid special characters, reserved keywords, or names starting with numbers.
+    // 3. Use snake_case or kebab-case for best results.
+    // 4. If the above is not possible, please let us know and (for now) manually update the generated code whilst we work on a fix.
+
+    package typed
+
+    import (
+    ${data.imports_section}
+    )
+
+    ${data.blocks}
+    // USAGE GUIDE:
+    //
+    // 1. Please store this file in a folder called `typed` (e.g. `./src/lib/typed`).
+    // 2. Import this package inside your code.
+    // 3. Make use of the typed capture functions. Every event has 2 sets of functions:
+    //    a) func <EventName>Capture
+    //    b) func <EventName>CaptureFromBase
+    //    generally we would recommend to use option A, unless you want to exercise full control over the underlying
+    //    `posthog.Capture` model.
+    //
+    //    Optional properties can be passed through the option pattern, where all available options are type hinted
+    //    as: <EventName>Option.
+    //    Finally, any untyped optional parameters can be passed through the `<EventName>WithExtraProps` function.
+    // 4. Pass the typed object to `posthog.Enqueue`. For example:
+    // ```
+    // err := posthog.Enqueue(typed.UserSignedUpCapture("user_456", "user@example.com", "premium"))
+    // ```
+
+    """
+}
+
+priv fn sdk_go_empty(event_name: str, func_name: str, func_name_from_base: str) -> str {
+    """
+    // ${func_name} creates a capture for the ${event_name} event.
+    // This event has no defined schema properties.
+    func ${func_name}(distinctId string, properties ...posthog.Properties) posthog.Capture {
+    \tprops := posthog.Properties{}
+    \tfor _, p := range properties {
+    \t\tfor k, v := range p {
+    \t\t\tprops[k] = v
+    \t\t}
+    \t}
+
+    \treturn posthog.Capture{
+    \t\tDistinctId: distinctId,
+    \t\tEvent:      ${event_name},
+    \t\tProperties: props,
+    \t}
+    }
+
+    // ${func_name_from_base} creates a posthog.Capture for the ${event_name} event
+    // starting from an existing base capture. The event name is overridden, and
+    // any additional properties can be passed via the properties parameter.
+    func ${func_name_from_base}(base posthog.Capture, properties ...posthog.Properties) posthog.Capture {
+    \tprops := posthog.Properties{}
+    \tfor _, p := range properties {
+    \t\tfor k, v := range p {
+    \t\t\tprops[k] = v
+    \t\t}
+    \t}
+
+    \tbase.Event = ${event_name}
+    \tif base.Properties == nil {
+    \t\tbase.Properties = posthog.Properties{}
+    \t}
+    \tbase.Properties = base.Properties.Merge(props)
+
+    \treturn base
+    }
+
+
+    """
+}
+
+priv struct SdkGoOption {
+    priv event_name: str
+    priv func_name: str
+    priv prop_name: str
+    priv param_name: str
+    priv param_type: str
+    priv option_type_name: str
+}
+
+priv fn sdk_go_option(data: SdkGoOption) -> str {
+    """
+    // ${data.func_name} sets the ${data.prop_name} property on a ${data.event_name} event.
+    func ${data.func_name}(${data.param_name} ${data.param_type}) ${data.option_type_name} {
+    \treturn func(c *posthog.Capture) {
+    \t\tif c.Properties == nil {
+    \t\t\tc.Properties = posthog.Properties{}
+    \t\t}
+    \t\tc.Properties[${data.prop_name}] = ${data.param_name}
+    \t}
+    }
+
+    """
+}
+
+priv struct SdkGoCapture {
+    priv event_name: str
+    priv func_name: str
+    priv base_name: str
+    priv params_str: str
+    priv option_type_name: str
+    priv initializers: str
+}
+
+priv fn sdk_go_capture(data: SdkGoCapture) -> str {
+    """
+    // ${data.func_name} is a wrapper for the ${data.event_name} event.
+    // It manages the creation of the `posthog.Capture`. If you need control over this, please make use of
+    // the ${data.func_name}FromBase function.
+    // Required properties from the schema are explicit parameters; optional properties
+    // should be passed via ${data.base_name}With* option functions.
+    func ${data.func_name}(
+    \t${data.params_str},
+    \toptions ...${data.option_type_name},
+    ) posthog.Capture {
+    \tprops := posthog.Properties{
+    ${data.initializers}
+    \t}
+
+    \tc := posthog.Capture{
+    \t\tDistinctId: distinctId,
+    \t\tEvent:      ${data.event_name},
+    \t\tProperties: props,
+    \t}
+
+    \tfor _, opt := range options {
+    \t\topt(&c)
+    \t}
+
+    \treturn c
+    }
+
+    """
+}
+
+priv fn sdk_go_from_base(data: SdkGoCapture) -> str {
+    """
+    // ${data.func_name} creates a posthog.Capture for the ${data.event_name} event
+    // starting from an existing base capture. The event name is overridden, and
+    // required properties from the schema are merged on top. Optional properties
+    // should be passed via ${data.base_name}With* option functions.
+    func ${data.func_name}(
+    \t${data.params_str},
+    \toptions ...${data.option_type_name},
+    ) posthog.Capture {
+    \tprops := posthog.Properties{
+    ${data.initializers}
+    \t}
+
+    \tbase.Event = ${data.event_name}
+    \tif base.Properties == nil {
+    \t\tbase.Properties = posthog.Properties{}
+    \t}
+    \tbase.Properties = base.Properties.Merge(props)
+
+    \tfor _, opt := range options {
+    \t\topt(&base)
+    \t}
+
+    \treturn base
+    }
+
+    """
+}
+
+priv fn sdk_go_extra(event_name: str, func_name_extra: str, option_type_name: str) -> str {
+    """
+    // ${func_name_extra} adds additional properties to a ${event_name} event.
+    func ${func_name_extra}(props posthog.Properties) ${option_type_name} {
+    \treturn func(c *posthog.Capture) {
+    \t\tif c.Properties == nil {
+    \t\t\tc.Properties = posthog.Properties{}
+    \t\t}
+    \t\tfor k, v := range props {
+    \t\t\tc.Properties[k] = v
+    \t\t}
+    \t}
+    }
+
+    """
+}
