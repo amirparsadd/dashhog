@@ -9,9 +9,19 @@ priv fn supports_event_filters(filters: std.json.Value) -> bool {
         let filter = filters.at(i) ?? return false
         if trend_text(filter, "type") != "event" || trend_text(filter, "key").is_empty() { return false }
         let op = trend_text(filter, "operator")
-        if op != "is_set" && op != "is_not_set" && op != "exact" && op != "" { return false }
+        if op != "is_set" && op != "is_not_set" && op != "exact" && op != "" && op != "is_not"
+            && op != "icontains" && op != "not_icontains" && op != "starts_with" && op != "not_starts_with"
+            && op != "ends_with" && op != "not_ends_with" && op != "regex" && op != "not_regex"
+            && op != "gt" && op != "gte" && op != "lt" && op != "lte" { return false }
+        let value = trend_field(filter, "value")
+        if (op == "regex" || op == "not_regex") && value.is_array() && value.len() > 1 { return false }
+        if (op == "gt" || op == "gte" || op == "lt" || op == "lte") && (value.is_object() || value.is_null()) { return false }
     }
     true
+}
+
+priv fn filter_value_text(value: std.json.Value) -> str {
+    value.as_str() ?? value.encode()
 }
 
 priv fn matches_event_filters(filters: std.json.Value, row: std.json.Value) -> bool {
@@ -25,15 +35,58 @@ priv fn matches_event_filters(filters: std.json.Value, row: std.json.Value) -> b
             if actual.is_null() { return false }
         } else if op == "is_not_set" {
             if !actual.is_null() { return false }
+        } else if op == "regex" || op == "not_regex" {
+            // No regex engine in the Blood standard library; ClickHouse SQL
+            // paths implement regex. This in-memory matcher is only used for
+            // unit-level checks, so it stays conservative.
+            if op == "regex" { return false }
+        } else if op == "gt" || op == "gte" || op == "lt" || op == "lte" {
+            let expected = trend_field(filter, "value")
+            let ok = false
+            if expected.is_number() {
+                let lhs = actual.as_f64() ?? (std.num.parse_f64(filter_value_text(actual)) ?? return false)
+                let rhs = expected.as_f64() ?? return false
+                ok = (op == "gt" && lhs > rhs) || (op == "gte" && lhs >= rhs) || (op == "lt" && lhs < rhs) || (op == "lte" && lhs <= rhs)
+            } else {
+                let lhs = filter_value_text(actual)
+                let rhs = filter_value_text(expected)
+                let numeric: Option<f64> = try std.num.parse_f64(lhs)
+                let numeric_rhs: Option<f64> = try std.num.parse_f64(rhs)
+                if numeric is .Some(a) && numeric_rhs is .Some(b) {
+                    ok = (op == "gt" && a > b) || (op == "gte" && a >= b) || (op == "lt" && a < b) || (op == "lte" && a <= b)
+                } else {
+                    ok = (op == "gt" && lhs > rhs) || (op == "gte" && lhs >= rhs) || (op == "lt" && lhs < rhs) || (op == "lte" && lhs <= rhs)
+                }
+            }
+            if !ok { return false }
+        } else if op == "icontains" || op == "not_icontains" || op == "starts_with" || op == "not_starts_with" || op == "ends_with" || op == "not_ends_with" {
+            let haystack = std.text.ascii_lower_str(filter_value_text(actual))
+            let expected = trend_field(filter, "value")
+            let values: Vec<std.json.Value> = if expected.is_array() { std.json.decode<Vec<std.json.Value>>(expected.encode()) ?? [] } else { [expected.clone()] }
+            let found = false
+            for v in values {
+                let needle = std.text.ascii_lower_str(filter_value_text(v))
+                if op.starts_with("starts") || op == "not_starts_with" {
+                    if haystack.starts_with(needle) { found = true }
+                } else if op.starts_with("ends") || op == "not_ends_with" {
+                    if haystack.ends_with(needle) { found = true }
+                } else if haystack.contains(needle) {
+                    found = true
+                }
+            }
+            if op.starts_with("not_") {
+                if found { return false }
+            } else if !found { return false }
         } else {
             let expected = trend_field(filter, "value")
-            if expected.is_array() {
-                let found = false
-                for j in 0..expected.len() {
-                    if actual == (expected.at(j) ?? .Null) { found = true }
-                }
-                if !found { return false }
-            } else if actual != expected { return false }
+            let values: Vec<std.json.Value> = if expected.is_array() { std.json.decode<Vec<std.json.Value>>(expected.encode()) ?? [] } else { [expected.clone()] }
+            let found = false
+            for v in values {
+                if actual == v { found = true }
+            }
+            if op == "is_not" {
+                if actual.is_null() || found { return false }
+            } else if !found { return false }
         }
     }
     true
@@ -50,4 +103,19 @@ test "PostHog distinguishes false from unset and null" {
     }
     let empty = std.json.Value.parse("{}")?
     assert !matches_event_filters(set, empty) && matches_event_filters(unset, empty)
+}
+
+test "event filter operators mirror property.py semantics" {
+    let row = std.json.Value.parse(r#"{"properties":{"$browser":"Chrome","count":3,"email":"a@example.com"}}"#)?
+    assert matches_event_filters(std.json.Value.parse(r#"[{"type":"event","key":"$browser","value":"chrome","operator":"icontains"}]"#)?, row)
+    assert !matches_event_filters(std.json.Value.parse(r#"[{"type":"event","key":"$browser","value":"fire","operator":"icontains"}]"#)?, row)
+    assert matches_event_filters(std.json.Value.parse(r#"[{"type":"event","key":"$browser","value":"Chr","operator":"starts_with"}]"#)?, row)
+    assert matches_event_filters(std.json.Value.parse(r#"[{"type":"event","key":"email","value":"@EXAMPLE.com","operator":"ends_with"}]"#)?, row)
+    assert matches_event_filters(std.json.Value.parse(r#"[{"type":"event","key":"$browser","value":"Safari","operator":"is_not"}]"#)?, row)
+    assert !matches_event_filters(std.json.Value.parse(r#"[{"type":"event","key":"$browser","value":"Chrome","operator":"is_not"}]"#)?, row)
+    assert matches_event_filters(std.json.Value.parse(r#"[{"type":"event","key":"count","value":2,"operator":"gt"}]"#)?, row)
+    assert matches_event_filters(std.json.Value.parse(r#"[{"type":"event","key":"count","value":3,"operator":"gte"}]"#)?, row)
+    assert !matches_event_filters(std.json.Value.parse(r#"[{"type":"event","key":"count","value":3,"operator":"lt"}]"#)?, row)
+    assert supports_event_filters(std.json.Value.parse(r#"[{"type":"event","key":"$browser","value":"x","operator":"regex"}]"#)?)
+    assert !supports_event_filters(std.json.Value.parse(r#"[{"type":"event","key":"$browser","value":"x","operator":"bogus"}]"#)?)
 }

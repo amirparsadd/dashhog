@@ -75,8 +75,14 @@ priv fn sql_text(value: str) -> str {
     "unhex('${std.enc.hex_str(value)}')"
 }
 
-// posthog/hogql/property.py scalar property_to_expr. Compare JSON tokens,
-// keeping false, 0, the empty string, and the absence of a value separate.
+// posthog/hogql/property.py scalar property_to_expr + _expr_to_compare_op.
+// Compare JSON tokens, keeping false, 0, the empty string, and the absence
+// of a value separate. Ordered comparisons are numeric when the filter value
+// is (or parses as) a number, lexical over the extracted string otherwise.
+priv fn filter_scalar_text(value: std.json.Value) -> str {
+    value.as_str() ?? value.encode()
+}
+
 priv fn sql_properties(filters: std.json.Value) -> str {
     let clause = ""
     if filters.is_null() { return clause }
@@ -84,11 +90,71 @@ priv fn sql_properties(filters: std.json.Value) -> str {
         let filter = filters.at(i) ?? .Null
         let key = sql_text(trend_text(filter, "key"))
         let raw = "JSONExtractRaw(payload,'properties',$key)"
+        let sval = "JSONExtractString(payload,'properties',$key)"
         let op = trend_text(filter, "operator")
         if op == "is_set" {
             clause.push(" AND $raw NOT IN ('','null')")
         } else if op == "is_not_set" {
             clause.push(" AND $raw IN ('','null')")
+        } else if op == "is_not" {
+            let expected = trend_field(filter, "value")
+            let values: Vec<std.json.Value> = if expected.is_array() { std.json.decode<Vec<std.json.Value>>(expected.encode()) ?? [] } else { [expected.clone()] }
+            if values.is_empty() { clause.push(" AND 0"); continue }
+            let options: Vec<str> = []
+            for v in values {
+                if v.is_null() { options.push("''") }
+                options.push(sql_text(v.encode()))
+            }
+            clause.push(" AND $raw NOT IN ('','null') AND $raw NOT IN (${std.text.join(options,",")})")
+        } else if op == "icontains" || op == "not_icontains" {
+            let expected = trend_field(filter, "value")
+            let values: Vec<std.json.Value> = if expected.is_array() { std.json.decode<Vec<std.json.Value>>(expected.encode()) ?? [] } else { [expected.clone()] }
+            if values.is_empty() { clause.push(" AND 0"); continue }
+            let checks: Vec<str> = []
+            for v in values {
+                let needle = sql_text(filter_scalar_text(v))
+                checks.push("positionCaseInsensitive($raw,$needle) > 0")
+            }
+            let joined = std.text.join(checks, " OR ")
+            if op == "icontains" {
+                clause.push(" AND ($joined)")
+            } else {
+                clause.push(" AND NOT ($joined)")
+            }
+        } else if op == "starts_with" || op == "not_starts_with" || op == "ends_with" || op == "not_ends_with" {
+            let needle = sql_text(std.text.ascii_lower_str(filter_scalar_text(trend_field(filter, "value"))))
+            let lowered = "lower($sval)"
+            let check_expr = if op.starts_with("starts") { "startsWith($lowered,lower($needle))" } else { "endsWith($lowered,lower($needle))" }
+            if op.starts_with("not_") {
+                clause.push(" AND NOT $check_expr")
+            } else {
+                clause.push(" AND $check_expr")
+            }
+        } else if op == "regex" || op == "not_regex" {
+            let expected = trend_field(filter, "value")
+            let pattern = sql_text(filter_scalar_text(if expected.is_array() { expected.at(0) ?? .Null } else { expected }))
+            let expr = "multiIf(JSONType($raw)='String',match($sval,$pattern),match($raw,$pattern))"
+            if op == "regex" {
+                clause.push(" AND $expr")
+            } else {
+                clause.push(" AND NOT $expr")
+            }
+        } else if op == "gt" || op == "gte" || op == "lt" || op == "lte" {
+            let expected = trend_field(filter, "value")
+            let cmp = if op == "gt" { ">" } else if op == "gte" { ">=" } else if op == "lt" { "<" } else { "<=" }
+            if expected.is_number() {
+                let bound = expected.encode()
+                clause.push(" AND toFloat64OrNull($raw) $cmp $bound")
+            } else {
+                let text = filter_scalar_text(expected)
+                let bound = sql_text(text)
+                let parsed: Option<f64> = try std.num.parse_f64(text)
+                if parsed is .Some(_) {
+                    clause.push(" AND toFloat64OrNull($raw) $cmp toFloat64OrNull($bound)")
+                } else {
+                    clause.push(" AND $sval $cmp $bound")
+                }
+            }
         } else {
             let expected = trend_field(filter, "value")
             let values: Vec<std.json.Value> = if expected.is_array() { std.json.decode<Vec<std.json.Value>>(expected.encode()) ?? [] } else { [expected.clone()] }
