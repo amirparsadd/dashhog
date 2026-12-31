@@ -1,0 +1,574 @@
+namespace dashhog
+
+// products/error_tracking/backend (models.py ErrorTrackingIssue Status
+// active|resolved|suppressed|archived|pending_release, issue_serializers.py,
+// presentation/views/issues.py ErrorTrackingIssueViewSet) and
+// rust/cymbal/src/modes/processing/fingerprinting/mod.rs (FingerprintVersion
+// V1/V2: SHA-512 over selected exception chains/frames; V2 normalizes paths
+// and messages). Bounded vertical only: this file fingerprints $exception
+// events synchronously into one PG row per (team, fingerprint). No
+// symbolication, sourcemaps, Sentry migration, Cymbal workers, grouping
+// rules, embeddings, alerts, summaries, merge/split, or cohort/tag rules.
+//
+// $exception shapes handled (rust/capture + SDKs): $exception_list[0]
+// {type|exception_type, value|message, stacktrace:{frames:[{filename|source,
+// function|resolved_name|mangled_name}]}}, plus flat $exception_type(s),
+// $exception_message|$exception_value(s), $exception_stacktrace (string,
+// {frames:[...]}, or frame list).
+//
+// Fingerprint (bounded, diverges from Cymbal): sha256 hex over
+// normalize(type) + "|" + truncate(normalize(message),200) + "|" +
+// first-3-frames "basename(file-no-query)|normalize(function)" lines,
+// truncated to 32 hex chars. Normalization = trim + collapse whitespace.
+// This is NOT bit-compatible with Cymbal V1/V2 fingerprints.
+
+priv fn error_tracking_normalize(raw: str) -> str {
+    let out = ""
+    let pending: bool = false
+    for c in raw.chars() {
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if !out.is_empty() { pending = true }
+        } else {
+            if pending { out.push(" "); pending = false }
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn error_tracking_truncate(raw: str, limit: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in raw.chars() {
+        if count == limit { break }
+        std.text.push_char(mut out, c)
+        count += 1
+    }
+    out
+}
+
+priv fn error_tracking_frame_file(raw: str) -> str {
+    let before_query = ""
+    for c in raw.chars() {
+        if c == 63 { break }
+        std.text.push_char(mut before_query, c)
+    }
+    let base = ""
+    for c in before_query.chars() {
+        if c == 47 || c == 92 { base = "" } else { std.text.push_char(mut base, c) }
+    }
+    error_tracking_normalize(base)
+}
+
+priv fn error_tracking_frames_key(raw: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for line in raw.lines() {
+        if count >= 3 { break }
+        let parts = line.split("|")
+        let file = error_tracking_frame_file(if parts.len() > 0 { parts[0].clone() } else { "" })
+        let func = if parts.len() > 1 { error_tracking_normalize(parts[1].clone()) } else { "" }
+        if !out.is_empty() { out.push("\n") }
+        out.push("$file|$func")
+        count += 1
+    }
+    out
+}
+
+priv fn error_tracking_fingerprint(typ: str, message: str, frames: str) -> str {
+    let material = "${error_tracking_normalize(typ)}|${error_tracking_truncate(error_tracking_normalize(message),200)}|${error_tracking_frames_key(frames)}"
+    std.enc.hex_32(std.crypto.sha256(material))[0..32].clone()
+}
+
+priv fn error_tracking_title(typ: str, message: str) -> str {
+    let kind = error_tracking_normalize(typ)
+    let kind = if kind.is_empty() { "Unknown" } else { kind }
+    let detail = error_tracking_normalize(message)
+    let title = if detail.is_empty() { kind.clone() } else { "$kind: $detail" }
+    error_tracking_truncate(title, 200)
+}
+
+priv fn error_tracking_text(node: std.json.Value) -> str {
+    node.as_str() ?? if node.is_null() { "" } else { node.encode() }
+}
+
+priv fn error_tracking_first_text(obj: std.json.Value, a: str, b: str, c: str) -> str {
+    let va = error_tracking_text(trend_field(obj, a))
+    if !va.is_empty() { return va }
+    let vb = error_tracking_text(trend_field(obj, b))
+    if !vb.is_empty() { return vb }
+    error_tracking_text(trend_field(obj, c))
+}
+
+priv fn error_tracking_frame_line(frame: std.json.Value) -> str {
+    if frame.is_str() { return "${error_tracking_frame_file(frame.as_str() ?? "")}|" }
+    let junk = trend_field(trend_field(frame, "junk_drawer"), "raw_frame")
+    let file = error_tracking_first_text(frame, "filename", "source", "file")
+    if file.is_empty() { file = error_tracking_first_text(junk, "filename", "source", "file") }
+    let func = error_tracking_first_text(frame, "function", "resolved_name", "mangled_name")
+    if func.is_empty() { func = error_tracking_first_text(junk, "function", "resolved_name", "name") }
+    "${error_tracking_frame_file(file)}|${error_tracking_normalize(func)}"
+}
+
+priv fn error_tracking_frames_value(node: std.json.Value) -> str {
+    let frames = if node.is_object() { trend_field(node, "frames") } else { node.clone() }
+    let out = ""
+    let count: u64 = 0
+    if frames.is_array() {
+        for i in 0..frames.len() {
+            if count >= 3 { break }
+            let line = error_tracking_frame_line(frames.at(i) ?? .Null)
+            if !out.is_empty() { out.push("\n") }
+            out.push(line)
+            count += 1
+        }
+        return out
+    }
+    if frames.is_str() {
+        let text = error_tracking_normalize(frames.as_str() ?? "")
+        if !text.is_empty() { out.push("${error_tracking_frame_file(text)}|") }
+    }
+    out
+}
+
+priv fn error_tracking_list_first(node: std.json.Value) -> str {
+    if node.is_array() {
+        if node.len() == 0 { return "" }
+        return error_tracking_text(node.at(0) ?? .Null)
+    }
+    error_tracking_text(node)
+}
+
+// Pure extraction: {type,message,frames,title,fingerprint} for one event.
+priv fn error_tracking_extract(ev: std.json.Value) -> std.json.Value {
+    let props = trend_field(ev, "properties")
+    let typ = ""
+    let message = ""
+    let frames = ""
+    let list = trend_field(props, "$$exception_list")
+    if list.is_array() && list.len() > 0 {
+        let exc = list.at(0) ?? .Null
+        typ = error_tracking_first_text(exc, "type", "exception_type", "")
+        message = error_tracking_first_text(exc, "value", "message", "exception_message")
+        frames = error_tracking_frames_value(trend_field(exc, "stacktrace"))
+    }
+    if typ.is_empty() {
+        typ = error_tracking_list_first(trend_field(props, "$$exception_type"))
+        if typ.is_empty() { typ = error_tracking_list_first(trend_field(props, "$$exception_types")) }
+    }
+    if message.is_empty() {
+        message = error_tracking_list_first(trend_field(props, "$$exception_message"))
+        if message.is_empty() { message = error_tracking_list_first(trend_field(props, "$$exception_value")) }
+        if message.is_empty() { message = error_tracking_list_first(trend_field(props, "$$exception_values")) }
+    }
+    if frames.is_empty() { frames = error_tracking_frames_value(trend_field(props, "$$exception_stacktrace")) }
+    if typ.is_empty() { typ = "Unknown" }
+    let out = std.json.object()
+    out.push("type", std.json.Value.parse(std.json.encode(typ.clone())) ?? .Null)
+    out.push("message", std.json.Value.parse(std.json.encode(message.clone())) ?? .Null)
+    out.push("frames", std.json.Value.parse(std.json.encode(frames.clone())) ?? .Null)
+    out.push("title", std.json.Value.parse(std.json.encode(error_tracking_title(typ, message))) ?? .Null)
+    out.push("fingerprint", std.json.Value.parse(std.json.encode(error_tracking_fingerprint(typ, message, frames))) ?? .Null)
+    out.finish()
+}
+
+// Serializer: raw error_issue row (jsonb) -> API shape. Upstream read shape
+// is {id,status,severity,name,description,first_seen,assignee}; bounded
+// extras (fingerprint,title,event_count,last_seen,snoozed_until,
+// occurrence_uuids) sit alongside it. Stored status "unresolved" is the
+// bounded name for upstream "active" (both accepted on input).
+priv fn error_tracking_record(row: std.json.Value) -> std.json.Value {
+    let title = trend_field(row, "title")
+    let assignee_id = trend_field(row, "assignee_id")
+    let assignee = if assignee_id.is_null() {
+        std.json.Value.Null
+    } else {
+        let entry = std.json.object()
+        entry.push("id", assignee_id)
+        entry.push("type", std.json.Value.parse("\"user\"") ?? .Null)
+        entry.finish()
+    }
+    let out = std.json.object()
+    out.push("id", trend_field(row, "id"))
+    out.push("fingerprint", trend_field(row, "fingerprint"))
+    out.push("status", trend_field(row, "status"))
+    out.push("severity", trend_field(row, "severity"))
+    out.push("name", title)
+    out.push("title", title)
+    out.push("description", trend_field(row, "description"))
+    out.push("exception_type", trend_field(row, "exception_type"))
+    out.push("exception_message", trend_field(row, "exception_message"))
+    out.push("event_count", trend_field(row, "event_count"))
+    out.push("assignee", assignee)
+    out.push("assignee_id", assignee_id)
+    out.push("snoozed_until", trend_field(row, "snoozed_until"))
+    out.push("resolved_at", trend_field(row, "resolved_at"))
+    out.push("first_seen", trend_field(row, "first_seen"))
+    out.push("last_seen", trend_field(row, "last_seen"))
+    out.push("created_at", trend_field(row, "created_at"))
+    out.push("updated_at", trend_field(row, "updated_at"))
+    out.push("occurrence_uuids", trend_field(row, "occurrence_uuids"))
+    out.push("occurrences", trend_field(row, "occurrence_uuids"))
+    out.push("external_issues", std.json.Value.parse("[]") ?? .Null)
+    out.push("cohort", std.json.Value.Null)
+    out.finish()
+}
+
+priv fn error_tracking_stored_status(raw: str) -> str {
+    let value = error_tracking_normalize(raw)
+    if value == "active" { return "unresolved" }
+    value
+}
+
+test "error tracking fingerprint is stable and whitespace-normalized" {
+    let frames = "src/app.ts|loadBilling\nsrc/api.ts|api.get"
+    let base = error_tracking_fingerprint("TypeError", "Cannot read   property\n 'x'", frames)
+    assert base == error_tracking_fingerprint("TypeError", "Cannot read property 'x'", frames)
+    assert base == error_tracking_fingerprint("  TypeError ", "Cannot read property 'x'", "http://h:1/src/app.ts?v=9| loadBilling \n./src/api.ts|api.get")
+    assert base.len() == 32
+    assert base != error_tracking_fingerprint("RangeError", "Cannot read property 'x'", frames)
+    assert base != error_tracking_fingerprint("TypeError", "other failure", frames)
+    assert base != error_tracking_fingerprint("TypeError", "Cannot read property 'x'", "src/other.ts|loadBilling")
+    let four = "src/app.ts|loadBilling\nsrc/api.ts|api.get\nsrc/c.ts|third\nsrc/d.ts|fourth differs"
+    let three = "src/app.ts|loadBilling\nsrc/api.ts|api.get\nsrc/c.ts|third"
+    assert error_tracking_fingerprint("TypeError", "boom", four) == error_tracking_fingerprint("TypeError", "boom", three)
+}
+
+test "error tracking extraction handles exception_list and flat properties" {
+    let ev = std.json.Value.parse(r#"{"event":"$exception","uuid":"u1","timestamp":"2024-01-01T00:00:00Z","properties":{"$exception_list":[{"type":"Error","value":"Non-OK response","stacktrace":{"frames":[{"source":"../src/billing.tsx","resolved_name":"<object>.loadBilling"},{"filename":"http://x/src/api.ts?v=1","function":"api.get"}]}}]}}"#) ?? .Null
+    let got = error_tracking_extract(ev)
+    assert field(got, "type") == "Error"
+    assert field(got, "message") == "Non-OK response"
+    assert field(got, "title") == "Error: Non-OK response"
+    assert field(got, "frames") == "billing.tsx|<object>.loadBilling\napi.ts|api.get"
+    assert field(got, "fingerprint").len() == 32
+    let flat = std.json.Value.parse(r#"{"event":"$exception","properties":{"$exception_types":["TypeError"],"$exception_values":["bad  thing"],"$exception_stacktrace":"src/x.ts"}}"#) ?? .Null
+    let got2 = error_tracking_extract(flat)
+    assert field(got2, "type") == "TypeError" && field(got2, "title") == "TypeError: bad thing"
+}
+
+test "error tracking serializer shape" {
+    let row = std.json.Value.parse(r#"{"id":"abc","fingerprint":"fp1","status":"unresolved","severity":null,"title":"Error: boom","description":null,"exception_type":"Error","exception_message":"boom","event_count":3,"assignee_id":1,"snoozed_until":null,"occurrence_uuids":["u1"],"first_seen":"2024-01-01T00:00:00Z","last_seen":"2024-01-02T00:00:00Z"}"#) ?? .Null
+    let rec = error_tracking_record(row)
+    assert field(rec, "name") == "Error: boom" && field(rec, "title") == "Error: boom"
+    assert field(rec, "status") == "unresolved" && field(rec, "fingerprint") == "fp1"
+    assert trend_field(rec, "event_count").as_u64() == .Some(3)
+    assert field(trend_field(rec, "assignee"), "type") == "user"
+    assert trend_field(rec, "assignee_id").as_u64() == .Some(1)
+    assert trend_field(rec, "occurrence_uuids").len() == 1
+    assert trend_field(rec, "external_issues").len() == 0
+    assert error_tracking_stored_status("active") == "unresolved"
+}
+
+priv fn error_tracking_migrations() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS dashhog.error_issue (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        team_id bigint NOT NULL REFERENCES dashhog.posthog_team ON DELETE CASCADE,
+        fingerprint text NOT NULL,
+        title text NOT NULL,
+        exception_type text NOT NULL DEFAULT '',
+        exception_message text NOT NULL DEFAULT '',
+        description text,
+        severity text CHECK (severity IS NULL OR severity IN ('low','medium','high','critical')),
+        status text NOT NULL DEFAULT 'unresolved'
+            CHECK (status IN ('unresolved','resolved','suppressed','archived')),
+        assignee_id bigint REFERENCES dashhog.posthog_user ON DELETE SET NULL,
+        snoozed_until timestamptz,
+        resolved_at timestamptz,
+        event_count bigint NOT NULL DEFAULT 0,
+        occurrence_uuids jsonb NOT NULL DEFAULT '[]'::jsonb,
+        first_seen timestamptz NOT NULL,
+        last_seen timestamptz NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (team_id, fingerprint)
+    );
+    CREATE INDEX IF NOT EXISTS error_issue_team_status
+        ON dashhog.error_issue(team_id, status, last_seen DESC);
+    CREATE INDEX IF NOT EXISTS error_issue_team_assignee
+        ON dashhog.error_issue(team_id, assignee_id) WHERE assignee_id IS NOT NULL;
+    CREATE OR REPLACE FUNCTION dashhog.error_tracking_ingest_batch(tid bigint, batch jsonb)
+    RETURNS void LANGUAGE plpgsql SET search_path=dashhog AS $$et_ingest$$
+    DECLARE
+        item jsonb; cur dashhog.error_issue; ts timestamptz; ev_uuid text;
+        new_uuids jsonb; new_status text; new_snooze timestamptz; new_resolved timestamptz;
+    BEGIN
+        FOR item IN SELECT value FROM jsonb_array_elements(batch) LOOP
+            BEGIN
+                ts := nullif(item->>'timestamp','')::timestamptz;
+            EXCEPTION WHEN OTHERS THEN ts := now();
+            END;
+            ts := coalesce(ts, now());
+            ev_uuid := coalesce(nullif(item->>'uuid',''), gen_random_uuid()::text);
+            SELECT * INTO cur FROM error_issue
+                WHERE team_id=tid AND fingerprint=item->>'fingerprint' FOR UPDATE;
+            IF NOT FOUND THEN
+                INSERT INTO error_issue(team_id,fingerprint,title,exception_type,exception_message,
+                    event_count,occurrence_uuids,first_seen,last_seen,status)
+                VALUES(tid,item->>'fingerprint',item->>'title',item->>'exception_type',
+                    item->>'exception_message',1,jsonb_build_array(ev_uuid),ts,ts,'unresolved');
+            ELSIF cur.occurrence_uuids @> jsonb_build_array(ev_uuid) THEN
+                UPDATE error_issue SET first_seen=least(first_seen,ts), last_seen=greatest(last_seen,ts),
+                    updated_at=now() WHERE id=cur.id;
+            ELSE
+                new_uuids := cur.occurrence_uuids || jsonb_build_array(ev_uuid);
+                IF jsonb_array_length(new_uuids) > 100 THEN
+                    SELECT coalesce(jsonb_agg(value ORDER BY ord),'[]'::jsonb) INTO new_uuids FROM (
+                        SELECT value,ord FROM jsonb_array_elements(new_uuids)
+                        WITH ORDINALITY AS e(value,ord) ORDER BY ord DESC LIMIT 100) recent;
+                END IF;
+                new_status := cur.status; new_snooze := cur.snoozed_until; new_resolved := cur.resolved_at;
+                IF cur.status='resolved' THEN
+                    new_status := 'unresolved'; new_resolved := NULL;
+                ELSIF cur.status='suppressed' AND cur.snoozed_until IS NOT NULL AND cur.snoozed_until <= ts THEN
+                    new_status := 'unresolved'; new_snooze := NULL;
+                END IF;
+                UPDATE error_issue SET event_count=event_count+1, occurrence_uuids=new_uuids,
+                    first_seen=least(first_seen,ts), last_seen=greatest(last_seen,ts),
+                    status=new_status, snoozed_until=new_snooze, resolved_at=new_resolved,
+                    updated_at=now() WHERE id=cur.id;
+            END IF;
+        END LOOP;
+    END $$et_ingest$$;
+    CREATE OR REPLACE FUNCTION dashhog.error_tracking_update(tid bigint, tenant uuid, pk text, payload jsonb)
+    RETURNS jsonb LANGUAGE plpgsql SET search_path=dashhog AS $$et_update$$
+    DECLARE cur dashhog.error_issue; new_status text; new_snooze timestamptz; has_snooze boolean;
+    BEGIN
+        IF NOT EXISTS(SELECT FROM posthog_team WHERE id=tid AND uuid=tenant) THEN
+            RETURN '{"detail":"Not found.","status":404}';
+        END IF;
+        BEGIN
+            SELECT * INTO cur FROM error_issue WHERE team_id=tid AND (id::text=pk OR fingerprint=pk) FOR UPDATE;
+        EXCEPTION WHEN invalid_text_representation THEN
+            RETURN '{"detail":"Not found.","status":404}';
+        END;
+        IF NOT FOUND THEN RETURN '{"detail":"Not found.","status":404}'; END IF;
+        IF payload ? 'status' AND payload->>'status' NOT IN ('unresolved','resolved','suppressed','archived','active','pending_release') THEN
+            RETURN '{"detail":"Invalid status.","status":400}';
+        END IF;
+        IF payload ? 'severity' AND payload->>'severity' NOT IN ('low','medium','high','critical') THEN
+            IF payload->'severity' IS DISTINCT FROM 'null'::jsonb THEN
+                RETURN '{"detail":"Invalid severity.","status":400}';
+            END IF;
+        END IF;
+        IF payload ? 'assignee_id' AND payload->'assignee_id' IS DISTINCT FROM 'null'::jsonb
+            AND NOT EXISTS(SELECT FROM posthog_user WHERE id=(payload->>'assignee_id')::bigint) THEN
+            RETURN '{"detail":"Invalid assignee.","status":400}';
+        END IF;
+        new_status := coalesce(nullif(payload->>'status',''), cur.status);
+        IF new_status='active' THEN new_status := 'unresolved'; END IF;
+        IF new_status='pending_release' THEN new_status := 'resolved'; END IF;
+        has_snooze := payload ? 'snoozed_until';
+        BEGIN
+            new_snooze := CASE WHEN NOT has_snooze THEN cur.snoozed_until
+                WHEN payload->'snoozed_until' = 'null'::jsonb THEN NULL
+                ELSE (payload->>'snoozed_until')::timestamptz END;
+        EXCEPTION WHEN OTHERS THEN RETURN '{"detail":"Invalid snoozed_until.","status":400}';
+        END;
+        UPDATE error_issue SET
+            status=new_status,
+            severity=CASE WHEN payload ? 'severity' THEN nullif(payload->>'severity','') ELSE severity END,
+            title=CASE WHEN payload->>'title' IS NOT NULL THEN payload->>'title'
+                       WHEN payload->>'name' IS NOT NULL THEN payload->>'name' ELSE title END,
+            description=CASE WHEN payload ? 'description' THEN payload->>'description' ELSE description END,
+            assignee_id=CASE WHEN payload ? 'assignee_id' THEN nullif(payload->>'assignee_id','')::bigint ELSE assignee_id END,
+            snoozed_until=new_snooze,
+            resolved_at=CASE WHEN new_status='resolved' AND (NOT (payload ? 'status') OR cur.status<>'resolved') THEN now()
+                             WHEN new_status<>'resolved' AND cur.status='resolved' THEN NULL
+                             ELSE resolved_at END,
+            updated_at=now()
+        WHERE id=cur.id RETURNING * INTO cur;
+        RETURN to_jsonb(cur);
+    EXCEPTION WHEN data_exception OR integrity_constraint_violation THEN
+        RETURN '{"detail":"Invalid request.","status":400}';
+    END $$et_update$$;
+    """
+}
+
+// Called from persist_events after person_ingest (wiring reported, not made
+// here): error_tracking_ingest(server.pg, uuid, enriched)
+priv fn error_tracking_ingest(pg: Postgres, team: str, events: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    if events.is_empty() { return }
+    let tid = pg_query(pg, "SELECT id FROM dashhog.posthog_team WHERE uuid=$$1", [team.clone()])?
+    if tid.is_empty() { fail std.Malformed { at: 0 } }
+    let rows: Vec<std.json.Value> = []
+    for line in events.lines() {
+        if line.is_empty() { continue }
+        let ev = std.json.Value.parse(person_json(line)) ?? continue
+        if field(ev, "event") != "$$exception" { continue }
+        let got = error_tracking_extract(ev)
+        let row = std.json.object()
+        row.push("fingerprint", trend_field(got, "fingerprint"))
+        row.push("title", trend_field(got, "title"))
+        row.push("exception_type", trend_field(got, "type"))
+        row.push("exception_message", trend_field(got, "message"))
+        row.push("uuid", std.json.Value.parse(std.json.encode(field(ev, "uuid"))) ?? .Null)
+        row.push("timestamp", std.json.Value.parse(std.json.encode(field(ev, "timestamp"))) ?? .Null)
+        rows.push(row.finish())
+    }
+    if rows.is_empty() { return }
+    let _ = pg_query(pg, "SELECT dashhog.error_tracking_ingest_batch($$1::bigint,$$2)", [tid, std.json.encode(rows)])?
+}
+
+priv fn error_tracking_record_list(raw: str) -> str {
+    let rows = std.json.Value.parse(raw) ?? .Null
+    let rendered: Vec<str> = []
+    if rows.is_array() {
+        for i in 0..rows.len() {
+            rendered.push(error_tracking_record(rows.at(i) ?? .Null).encode())
+        }
+    }
+    "[${std.text.join(rendered, ",")}]"
+}
+
+priv fn error_tracking_patch_payload(body: std.json.Value) -> Option<std.json.Value> {
+    if !body.is_object() { return .None }
+    let out = std.json.object()
+    if body.get_view("status") is .Some(_) {
+        let status = error_tracking_stored_status(field(body, "status"))
+        if status != "unresolved" && status != "resolved" && status != "suppressed" && status != "archived" && status != "pending_release" {
+            return .None
+        }
+        out.push("status", std.json.Value.parse(std.json.encode(status)) ?? .Null)
+    }
+    if body.get_view("severity") is .Some(_) {
+        let severity = field(body, "severity")
+        if severity.is_empty() {
+            out.push("severity", std.json.Value.Null)
+        } else if severity == "low" || severity == "medium" || severity == "high" || severity == "critical" {
+            out.push("severity", std.json.Value.parse(std.json.encode(severity)) ?? .Null)
+        } else { return .None }
+    }
+    for key in ["title", "name", "description"] {
+        if body.get_view(key) is .Some(_) {
+            let value = trend_field(body, key)
+            if value.is_null() {
+                out.push(key, std.json.Value.Null)
+            } else if value.is_str() {
+                if error_tracking_normalize(value.as_str() ?? "").len() > 2000 { return .None }
+                out.push(key, std.json.Value.parse(std.json.encode(value.as_str() ?? "")) ?? .Null)
+            } else { return .None }
+        }
+    }
+    let assignee = trend_field(body, "assignee")
+    if !assignee.is_null() {
+        if !assignee.is_object() { return .None }
+        let kind = field(assignee, "type")
+        if kind != "user" && !kind.is_empty() { return .None }
+        let id_value = trend_field(assignee, "id")
+        if id_value.is_null() {
+            out.push("assignee_id", std.json.Value.Null)
+        } else if id_value.is_number() {
+            out.push("assignee_id", std.json.Value.parse(id_value.encode()) ?? .Null)
+        } else if id_value.is_str() {
+            let parsed = std.text.parse_u64(id_value.as_str() ?? "") ?? return .None
+            out.push("assignee_id", std.json.Value.parse("$parsed") ?? .Null)
+        } else { return .None }
+    }
+    if body.get_view("assignee_id") is .Some(_) {
+        let id_value = trend_field(body, "assignee_id")
+        if id_value.is_null() {
+            out.push("assignee_id", std.json.Value.Null)
+        } else if id_value.is_number() {
+            out.push("assignee_id", std.json.Value.parse(id_value.encode()) ?? .Null)
+        } else if id_value.is_str() {
+            let parsed = std.text.parse_u64(id_value.as_str() ?? "") ?? return .None
+            out.push("assignee_id", std.json.Value.parse("$parsed") ?? .Null)
+        } else { return .None }
+    }
+    if body.get_view("snoozed_until") is .Some(_) {
+        let value = trend_field(body, "snoozed_until")
+        if value.is_null() {
+            out.push("snoozed_until", std.json.Value.Null)
+        } else if value.is_str() {
+            out.push("snoozed_until", std.json.Value.parse(std.json.encode(value.as_str() ?? "")) ?? .Null)
+            if body.get_view("status") is .None {
+                out.push("status", std.json.Value.parse("\"suppressed\"") ?? .Null)
+            }
+        } else { return .None }
+    }
+    .Some(out.finish())
+}
+
+// GET  /api/projects/1/error_tracking/issues/ (+ /environments/1/...)
+// GET  /api/projects/1/error_tracking/issues/{uuid|fingerprint}/
+// PATCH same detail (status, assignee_id|assignee{id,type:"user"},
+//       snoozed_until, severity, name|title, description)
+// PATCH .../{id}/assign/ {assignee:{id,type:"user"}|null}
+// DELETE detail -> 405 (upstream ForbidDestroyModel; use status=archived)
+priv fn error_tracking_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<6 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="error_tracking" || parts[5]!="issues" { return .None }
+    let missing = PgResponse { status: 404, body: r#"{"detail":"Not found."}"# }
+    let bad = PgResponse { status: 400, body: r#"{"detail":"Invalid request."}"# }
+    let team = server.instance.team
+    let tid = "${server.team_id}"
+    let method = req.method
+    let query = req.query
+    if parts.len()==6 {
+        if method != "GET" { return pg_response(405,"{}") }
+        let status_filter = error_tracking_stored_status(pg_filter(query, "status"))
+        if !status_filter.is_empty() && status_filter != "unresolved" && status_filter != "resolved" && status_filter != "suppressed" && status_filter != "archived" && status_filter != "pending_release" {
+            return .Some(bad)
+        }
+        let limit = std.text.parse_u64(pg_filter(query, "limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(query, "offset")) ?? 0
+        if limit==0 || limit>1000 || offset>2147483647 { return .Some(bad) }
+        let assignee = pg_filter(query, "assignee_id")
+        let assignee = if assignee.is_empty() { pg_filter(query, "assignee") } else { assignee }
+        if !assignee.is_empty() && (std.text.parse_i64(assignee) ?? 0) == 0 { return .Some(bad) }
+        let severity = pg_filter(query, "severity")
+        if !severity.is_empty() && severity != "low" && severity != "medium" && severity != "high" && severity != "critical" { return .Some(bad) }
+        let search = pg_filter(query, "search")
+        let raw = pg_query(server.pg, """
+            WITH matched AS (
+                SELECT to_jsonb(i) row FROM dashhog.error_issue i
+                WHERE i.team_id=$$1 AND ($$2='' OR i.status=$$2)
+                  AND ($$3='' OR i.assignee_id::text=$$3)
+                  AND ($$4='' OR i.severity=$$4)
+                  AND ($$5='' OR strpos(lower(i.title),lower($$5))>0)
+            ), page AS (SELECT row FROM matched ORDER BY (row->>'last_seen')::timestamptz DESC LIMIT $limit OFFSET $offset)
+            SELECT jsonb_build_object('results',coalesce((SELECT jsonb_agg(row) FROM page),'[]'::jsonb),
+                'count',(SELECT count(*) FROM matched))
+        """, [tid.clone(), status_filter, assignee, severity, search])?
+        let env = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+        let count = trend_field(env, "count").as_u64() ?? 0
+        let body = "{\"count\":$count,\"next\":null,\"previous\":null,\"results\":${error_tracking_record_list(trend_field(env, "results").encode())}}"
+        return pg_response(200, body)
+    }
+    if parts.len()>8 { return .Some(missing) }
+    let pk = parts[6].clone()
+    if pk.is_empty() { return .Some(missing) }
+    if method == "DELETE" { return pg_response(405,"{}") }
+    if method == "GET" {
+        if parts.len()==8 { return .Some(missing) }
+        let raw = pg_query(server.pg, """
+            SELECT to_jsonb(i) FROM dashhog.error_issue i
+            WHERE i.team_id=$$1 AND (i.id::text=$$2 OR i.fingerprint=$$2)
+        """, [tid.clone(), pk.clone()])?
+        if raw.is_empty() { return .Some(missing) }
+        let row = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+        return pg_response(200, error_tracking_record(row).encode())
+    }
+    if method == "PATCH" || method == "PUT" {
+        if parts.len()==8 && parts[7] != "assign" { return .Some(missing) }
+        let assign_only = parts.len()==8
+        let parsed = std.json.Value.parse(req.body) ?? return .Some(bad)
+        let payload = error_tracking_patch_payload(parsed) ?? return .Some(bad)
+        if assign_only && payload.get_view("assignee_id") is .None && parsed.get_view("assignee") is .None && parsed.get_view("assignee_id") is .None {
+            return .Some(bad)
+        }
+        let raw = pg_query(server.pg, "SELECT dashhog.error_tracking_update($$1::bigint,$$2::uuid,$$3,$$4)", [tid.clone(), team.clone(), pk.clone(), payload.encode()])?
+        let row = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+        if row.get_view("detail") is .Some(_) {
+            let code = trend_field(row, "status").as_u64() ?? 400
+            if code == 404 { return .Some(missing) }
+            return pg_response(code, raw)
+        }
+        if assign_only { return pg_response(200, "{\"success\":true}") }
+        return pg_response(200, error_tracking_record(row).encode())
+    }
+    pg_response(405,"{}")
+}
