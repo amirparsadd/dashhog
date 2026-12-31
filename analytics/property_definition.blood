@@ -1,0 +1,105 @@
+namespace dashhog
+
+// products/event_definitions/backend/models/property_definition.py. Legacy rows
+// have no project_id. The lookup and conflict expressions must agree.
+priv fn property_definition_migrations() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS posthog_propertydefinition (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+        project_id bigint REFERENCES posthog_project ON DELETE CASCADE,
+        name varchar(400) NOT NULL, type smallint NOT NULL DEFAULT 1 CHECK (type BETWEEN 1 AND 4),
+        group_type_index int CHECK (group_type_index BETWEEN 0 AND 4),
+        CHECK ((type=3)=(group_type_index IS NOT NULL)),
+        is_numerical boolean NOT NULL DEFAULT false,
+        property_type text CHECK (property_type IN ('Numeric','Boolean','String','DateTime','Duration')),
+        warehouse_origin jsonb, tags text[] NOT NULL DEFAULT '{}'
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS posthog_propdef_proj_uniq ON posthog_propertydefinition
+        (coalesce(project_id,team_id),name,type,coalesce(group_type_index,-1));
+    CREATE INDEX IF NOT EXISTS property_definition_list ON posthog_propertydefinition
+        (coalesce(project_id,team_id),type,coalesce(group_type_index,-1),name);
+    CREATE TABLE IF NOT EXISTS posthog_eventproperty (
+        team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+        project_id bigint REFERENCES posthog_project ON DELETE CASCADE,
+        event varchar(400) NOT NULL, property varchar(400) NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS property_event_unique ON posthog_eventproperty
+        (coalesce(project_id,team_id),property,event);
+
+    ${property_definition_taxonomy()}
+    ${property_definition_capture_schema()}
+    ${property_definition_usage_schema()}
+    ${property_definition_detail_schema()}
+    ${property_definition_list_schema()}
+    """
+}
+
+// rust/property-defs-rs/src/types.rs and batch_ingestion.rs
+priv fn property_definition_capture_schema() -> str {
+    """
+    CREATE OR REPLACE FUNCTION property_value_type(k text, v jsonb) RETURNS text
+    LANGUAGE sql STABLE AS $$classify$$
+        SELECT CASE
+            WHEN starts_with(lower(k),'utm_') OR starts_with(lower(k),'$$initial_utm_')
+                OR starts_with(lower(k),'$$feature/') OR starts_with(lower(k),'$$survey_response')
+                OR lower(k) IN ('$$feature_flag_response','$$feature_flag_variant_key','$$mcp_protocol_version')
+                THEN 'String'
+            WHEN jsonb_typeof(v)='number' THEN
+                CASE WHEN lower(k) ~ '(time|date|_at|-at|createdat|updatedat)' AND v::text ~ '^[0-9]+$$'
+                    AND v::numeric >= floor(extract(epoch FROM now()))-15768000 THEN 'DateTime' ELSE 'Numeric' END
+            WHEN jsonb_typeof(v)='boolean' OR trim(v #>> '{}') IN ('TRUE','FALSE','true','false') THEN 'Boolean'
+            WHEN jsonb_typeof(v)='string' THEN
+                CASE WHEN trim(v #>> '{}') ~ '^([0-9]{4}[/-][0-2][0-9][/-][0-3][0-9]|[0-2][0-9][/-][0-3][0-9][/-][0-9]{4})([ T][0-2][0-9]:[0-6][0-9]:[0-6][0-9].*)?$$'
+                    OR trim(v #>> '{}') ~ '^([A-Za-z]{3}, )?[0-9]{1,2} [A-Za-z]{3} [0-9]{4} [0-9]{2}:[0-9]{2}'
+                    THEN 'DateTime' ELSE 'String' END
+        END
+    $$classify$$;
+
+    CREATE OR REPLACE FUNCTION property_definition_ingest(scope uuid, batch text) RETURNS void
+    LANGUAGE plpgsql SET search_path=dashhog AS $$ingest$$
+    DECLARE tid bigint; pid bigint;
+    BEGIN
+        SELECT id,project_id INTO STRICT tid,pid FROM posthog_team WHERE uuid=scope;
+        WITH events AS (
+            SELECT ord,doc->>'event' AS event,doc->'properties' AS props
+            FROM unnest(string_to_array(batch,chr(10))) WITH ORDINALITY AS lines(line,ord)
+            CROSS JOIN LATERAL (SELECT nullif(line,'')::jsonb AS doc) e
+            WHERE line<>'' AND octet_length(doc->>'event')<=200 AND doc->>'event'<>'$$$$plugin_metrics'
+        ), sources AS (
+            SELECT ord,event,1 AS kind,NULL::int AS idx,props AS attrs FROM events WHERE event<>'$$groupidentify'
+            UNION ALL
+            SELECT ord,event,2,NULL,props->setter FROM events CROSS JOIN unnest(ARRAY['$$set','$$set_once']) setter
+                WHERE event<>'$$groupidentify'
+            UNION ALL
+            SELECT ord,event,3,g.group_type_index,props->'$$group_set' FROM events
+                JOIN posthog_grouptypemapping g ON g.project_id=pid AND g.group_type=props->>'$$group_type'
+                WHERE event='$$groupidentify' AND jsonb_typeof(props->'$$group_type')='string'
+        ), attrs AS (
+            SELECT ord,event,kind,idx,k,v,
+                kind=1 AND NOT starts_with(k,'$$feature/') AND NOT starts_with(k,'$$feature_enrollment/') AS paired
+            FROM sources CROSS JOIN LATERAL jsonb_each(CASE WHEN jsonb_typeof(attrs)='object' THEN attrs ELSE '{}' END) kv(k,v)
+            WHERE octet_length(k)<=200
+                AND (kind<>1 OR k NOT IN ('$$set','$$set_once','$$unset','$$groups','$$group_0','$$group_1','$$group_2','$$group_3','$$group_4'))
+                AND (kind<>2 OR NOT starts_with(k,'$$device_push_subscription_'))
+        ), eligible AS (
+            SELECT *,property_value_type(k,v) AS inferred FROM attrs
+            WHERE ord IN (SELECT ord FROM attrs GROUP BY ord HAVING sum(1+paired::int)<10000)
+        ), associations AS (
+            INSERT INTO posthog_eventproperty(team_id,project_id,property,event)
+            SELECT DISTINCT tid,pid,k,event FROM eligible WHERE paired ORDER BY k,event ON CONFLICT DO NOTHING
+        )
+        INSERT INTO posthog_propertydefinition(team_id,project_id,name,type,group_type_index,is_numerical,property_type)
+        SELECT DISTINCT ON (k,kind,idx) tid,pid,k,kind,idx,inferred IS NOT DISTINCT FROM 'Numeric',inferred
+        FROM eligible ORDER BY k,kind,idx,(inferred IS NOT NULL) DESC,(inferred='Numeric') DESC,ord
+        ON CONFLICT (coalesce(project_id,team_id),name,type,coalesce(group_type_index,-1)) DO UPDATE
+            SET property_type=excluded.property_type,is_numerical=excluded.is_numerical
+            WHERE posthog_propertydefinition.property_type IS NULL AND excluded.property_type IS NOT NULL;
+    END $$ingest$$;
+    """
+}
+
+priv fn property_definition_ingest(pg: Postgres, team: str, events: str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    if events.is_empty() { return }
+    let _ = pg_query(pg,"SELECT dashhog.property_definition_ingest($$1,$$2)",[team.clone(),person_json(events)])?
+}
