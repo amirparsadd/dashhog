@@ -162,7 +162,7 @@ priv fn tz_literal(tz: str) -> str {
 // is DST-safe for day-granular math. 40587 is the epoch's modified Julian day.
 priv fn sql_day(tz: str) -> str {
     let zone = tz_literal(tz)
-    "toInt64(toModifiedJulianDay(toDate(toTimeZone(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC'), $zone)))) - 40587"
+    "toInt64(toModifiedJulianDay(toString(toDate(toTimeZone(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC'), $zone))))) - 40587"
 }
 
 test "project timezone literals are validated before interpolation" {

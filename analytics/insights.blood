@@ -22,7 +22,7 @@ priv fn run_insight(server: Server, body: str) -> str needs { std.sys.Clock, std
         utc_today
     } else {
         let zone = tz_literal(server.tz)
-        let raw = sql(server.db, "SELECT toInt64(toModifiedJulianDay(toDate(toTimeZone(now(), $zone)))) - 40587 FORMAT TabSeparatedRaw") ?? return ""
+        let raw = sql(server.db, "SELECT toInt64(toModifiedJulianDay(toString(toDate(toTimeZone(now(), $zone))))) - 40587 FORMAT TabSeparatedRaw") ?? return ""
         let parsed = std.text.parse_u64(raw.trim()) ?? utc_today.to_u64()
         parsed.to_i64()
     }
