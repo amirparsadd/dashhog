@@ -274,7 +274,13 @@ def main():
             except Exception:
                 for service in stack.services:
                     if service.log.exists():
-                        tail = service.log.read_text(errors='replace')[-1000:]
+                        log = service.log.read_text(errors='replace')
+                        tail = log[-1000:]
+                        if service is getattr(stack, 'ch', None):
+                            # A single ClickHouse backtrace can push the exception out of the tail.
+                            errors = [line for line in log.splitlines() if '<Error>' in line]
+                            if errors:
+                                tail = errors[-1][:500] + '\n' + tail
                         for key, value in service.env.items():
                             if key.startswith('DASHHOG_') and key.endswith(('TOKEN', 'PASSWORD', 'URL')):
                                 tail = tail.replace(value, '***')

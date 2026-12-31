@@ -136,7 +136,8 @@ class Stack:
 <profiles><default><max_threads>2</max_threads></default></profiles>
 <quotas><default/></quotas>
 <mark_cache_size>16777216</mark_cache_size><uncompressed_cache_size>8388608</uncompressed_cache_size>
-<max_server_memory_usage>536870912</max_server_memory_usage>
+<!-- Allow for Linux RSS accounting after ClickHouse samples its resident set during broker startup. -->
+<max_server_memory_usage>2147483648</max_server_memory_usage>
 </clickhouse>""")
         self.ch.start()
         self.ch.ready(lambda: http(self.ch_port, '/ping')[0] == 200)
