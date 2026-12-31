@@ -282,7 +282,7 @@ try {
         body: new URLSearchParams({ csrfmiddlewaretoken: csrfToken }),
     })
     assert.equal(logout.status, 302)
-    assert.equal(new URL(logout.headers.get('location')).pathname, '/login')
+    assert.equal(new URL(logout.headers.get('location'), host).pathname, '/login')
     assert.equal((await fetch(host + '/_app_context', { headers: { Cookie: cookieHeader } })).status, 401)
     assert.equal((await fetch(host + '/project/2/_app_context', { headers })).status, 404)
     const denied = await post('/batch/', { api_key: 'phc_other', batch: [pageviews.events[0]] })
