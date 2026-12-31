@@ -19,13 +19,21 @@ List and UUID detail expose nullable `query_usage`. Request `include=query_usage
 
 Tracking deduplicates up to 50 names from event queries, event nodes, funnel exclusions, retention entities and simple HogQL event equality predicates with literals or bound values. The extractor does not reproduce full upstream AST metadata, variable substitution or query warming detection. Definition scenes in the resolved query's tags are excluded. There is no ClickHouse app_metrics2 import or upstream usage ordering memory guard.
 
+## Schema management
+
+The OSS views in `posthog/api/schema_property_group.py` and `posthog/api/event_schema.py` both use the event definition scope. In the personal-key dispatcher map `schema_property_groups` and `event_schemas` to `event_definition` alongside `event_definitions`. The existing handler and bootstrap registration include both collections under project and environment URLs.
+
+- Schema property groups support list, create, retrieve, update, partial update and delete. Each group has a team-unique name, optional description, creator, linked event summaries and name-ordered properties. Omit properties to retain them. Supplying the array replaces all children atomically with new IDs. Property names allow special characters and up to 200 characters. Types are String, Numeric, Boolean, DateTime, Array and Object.
+- Event schemas support list, create, update, partial update and delete. The upstream viewset omits individual GET. Filter the list by `event_definition`. Writes take `event_definition` and `property_group_id`. The response embeds the property group. Both references must belong to the selected team. The database enforces unique pairs and cascades deletions.
+- Group management is team-local even when two environments share definitions. The SDK reads eligible schemas across their project. The HTTP tests adapt `posthog/api/test/test_schema_property_group.py` and exercise this boundary, scoped keys, invalid input, transaction rollback, replacement, deletion and restart. Error wording and type coercion can differ from DRF.
+
 ## SDK generation
 
 The pinned `posthog/api/event_definition.py` exposes GET actions `typescript`, `golang` and `python` under the event definition collection with `event_definition:read`. These actions are outside the enterprise serializer branch. The templates and type mappings follow `posthog/api/event_definition_generators/`. TypeScript accepts `sdk=posthog-js` (default) or `none`. Go accepts `sdk=posthog-go` (default) or `posthog-go-v2`. Python omits the SDK field.
 
 The query includes project-local core events from `posthog/taxonomy/taxonomy.py` and non-system events linked to a schema. Verified metadata is unavailable in this OSS deployment. Generation telemetry is omitted. Properties from multiple groups are flattened in deterministic name order, which can differ from upstream group iteration. The schema hash covers sorted names, types, both requiredness flags, version and the non-default Go SDK. The timestamp only affects content.
 
-The verification suite combines the pinned Go and Python API fixtures with the TypeScript optional and escaped-name cases and extra identifier collisions. For each of five SDK variants it compares empty and populated schema hashes plus SHA-256 of the entire generated module after normalizing only its timestamp. Reference digests came from the pinned generator methods run with in-memory records and compact sorted JSON for the hash input. Python output is syntax-checked. Matching upstream output does not guarantee that every identifier combination compiles.
+The verification suite creates all SDK schemas through the management APIs. It combines the pinned Go and Python API fixtures with the TypeScript optional and escaped-name cases and extra identifier collisions. For each of five SDK variants it compares empty and populated schema hashes plus SHA-256 of the entire generated module after normalizing only its timestamp. Reference digests came from the pinned generator methods run with in-memory records and compact sorted JSON for the hash input. Python output is syntax-checked. Matching upstream output does not guarantee that every identifier combination compiles.
 
 ## Verification and limits
 

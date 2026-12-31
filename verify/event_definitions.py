@@ -67,26 +67,72 @@ def verify_sdk(app, base, title, auth=None):
         check(actual == SDK_OUTPUT[title, sdk], f'{title} {sdk} generated output {actual}')
 
 
-def seed_sdk(stack, app, send, project, other):
+def seed_sdk(app, send, project, other):
+    prefix = f'/api/environments/{project}/'
     for name, props in {**SDK_EVENTS, '$unknown_system_event': [('x', 'String', False)]}.items():
         event = send('POST', other, {'name': name}, 201)
         if not props:
             continue
-        group = uuid4()
-        stack.pg_query(stack.databases[app.db], f"""
-            INSERT INTO dashhog.posthog_schemapropertygroup(id,team_id,project_id,name)
-            VALUES('{group}',{project},{project},'{group}');
-            INSERT INTO dashhog.posthog_eventschema(event_definition_id,property_group_id)
-            VALUES('{event["id"]}','{group}');
-        """)
-        for prop, kind, required, *optional in props:
-            stack.pg_query(stack.databases[app.db], f"""
-                INSERT INTO dashhog.posthog_schemapropertygroupproperty
-                    (property_group_id,name,property_type,is_required,is_optional_in_types)
-                VALUES('{group}',convert_from(decode('{prop.encode().hex()}','hex'),'UTF8'),
-                       '{kind}',{required},{bool(optional and optional[0])})
-            """)
+        properties = [{'name': prop, 'property_type': kind, 'is_required': required,
+                       'is_optional_in_types': bool(optional and optional[0])}
+                      for prop, kind, required, *optional in props]
+        group = send('POST', prefix + 'schema_property_groups/', {'name': name, 'properties': properties}, 201)
+        send('POST', prefix + 'event_schemas/', {'property_group_id': group['id'], 'event_definition': event['id']}, 201)
     verify_sdk(app, other, 'full')
+
+
+def verify_schema(app, send, reader, writer, event, foreign, project):
+    # posthog/api/test/test_schema_property_group.py
+    groups = '/api/projects/1/schema_property_groups/'
+    links = '/api/projects/1/event_schemas/'
+    other = f'/api/environments/{project}/'
+    app.request(groups, {}, 403, auth=reader)
+    app.request(links, {}, 403, auth=reader)
+    for name, reason in [('   ', 'required'), ('x' * 201, '200 characters or less')]:
+        bad = send('POST', groups, {'name': 'User Info', 'properties': [{'name': name, 'property_type': 'String'}]}, 400)
+        check(reason in bad['detail'], 'Property length')
+    props = [{'name': 'user_id', 'property_type': 'Array', 'is_required': True, 'is_optional_in_types': True},
+             {'name': ' email ', 'property_type': 'String'}]
+    group = send('POST', groups, {'name': 'User Info', 'properties': props}, 201, writer)
+    path = groups + group['id'] + '/'
+    check(app.request(path, auth=reader) == group and group['created_by']['id'] == 1, 'Group read')
+    check([p['name'] for p in group['properties']] == ['email', 'user_id'], 'Property ordering')
+    check(group['properties'][1]['is_optional_in_types'], 'Optional type')
+    send('POST', groups, {'name': 'User Info'}, 400)
+    send('PATCH', path, {'name': 'Invalid', 'properties': [props[0], props[0]]}, 400)
+    check(app.request(path) == group, 'Atomic rollback')
+    send('PATCH', path, {'properties': [{'name': 'x', 'property_type': 'unknown'}]}, 400)
+    updated = send('PATCH', path, {'properties': [group['properties'][0]]})
+    check(len(updated['properties']) == 1 and updated['properties'][0]['id'] != group['properties'][0]['id'],
+          'Read-only nested IDs and replacement')
+    check(send('PUT', path, {'name': 'Updated'})['properties'] == updated['properties'], 'Omitted properties')
+    payload = {'event_definition': event['id'], 'property_group_id': group['id']}
+    foreign_group = send('POST', other + 'schema_property_groups/', {'name': 'User Info'}, 201)
+    for bad in [{**payload, 'event_definition': foreign['id']}, {**payload, 'property_group_id': foreign_group['id']}]:
+        check('does not exist' in send('POST', links, bad, 400)['detail'], 'Scoped relation')
+    link = send('POST', links, payload, 201, writer)
+    detail = links + link['id'] + '/'
+    check(link['property_group']['events'] == [{'id': event['id'], 'name': event['name']}], 'Reverse relation')
+    check('unique' in send('POST', links, payload, 400)['detail'], 'Unique schema link')
+    app.request(detail, expected=405)
+    send('PUT', detail, payload, 400)
+    app.request(other + 'schema_property_groups/' + group['id'] + '/', expected=404)
+    send('DELETE', other + 'event_schemas/' + link['id'] + '/', {}, 404)
+    check(app.request(links + '?event_definition=' + event['id'], auth=reader)['results'] == [link], 'Filtered schemas')
+    check(app.request(links + '?event_definition=' + foreign['id'])['count'] == 0, 'Foreign filter')
+    second = send('POST', groups, {'name': 'Second'}, 201)
+    page = app.request(groups + '?limit=1')
+    check(app.request(page['next'])['results'][0]['id'] == group['id'], 'Group pagination')
+    check(send('PATCH', detail, {'property_group_id': second['id']})['property_group']['id'] == second['id'],
+          'Link update')
+    check(send('PUT', detail, payload)['property_group']['id'] == group['id'], 'Link replacement')
+    send('DELETE', detail, {}, 204)
+    send('POST', links, payload, 201)
+    check(app.request('/api/projects/1/event_definitions/python/')['event_count'] == 1, 'Linked custom event')
+    send('DELETE', path, {}, 204)
+    check(app.request(links)['count'] == 0, 'Cascade delete')
+    check(app.request('/api/projects/1/event_definitions/python/')['event_count'] == 0, 'Unlinked event omitted')
+    return groups + second['id'] + '/'
 
 
 def run(stack, binary):
@@ -145,6 +191,7 @@ def run(stack, binary):
     other = f"/api/environments/{project['id']}/event_definitions/"
     app.request(other + row['id'] + '/', expected=404)
     foreign = send('POST', other, {'name': 'purchase'}, 201)
+    group_path = verify_schema(app, send, reader, writer, row, foreign, project['id'])
     bulk = base + 'bulk_update_tags/'
     update = send('POST', bulk, {'ids': [row['id'], foreign['id']], 'action': 'add', 'tags': ['billing']})
     check(update == {'updated': [{'id': row['id'], 'tags': ['billing', 'important']}],
@@ -234,11 +281,12 @@ def run(stack, binary):
     app.request(QUERY, {'query': {'kind': 'HogQLQuery', 'query': 'select count(event) from events where event={e}',
                                   'values': {'e': 'purchase'}}})
     check(app.request(path + 'metrics/')['query_usage_30_day'] == 5, 'Bound HogQL event')
+    check(app.request(group_path)['name'] == 'Second', 'Schema restart')
     check(app.request(path)['tags'] == ['edited'], 'Restart')
     send('DELETE', path, {}, 204)
     app.request(path, expected=404)
     check(app.request(other)['count'] == 1, 'Delete isolation')
-    seed_sdk(stack, app, send, project['id'], other)
+    seed_sdk(app, send, project['id'], other)
     check(app.request(base + 'python/')['event_count'] == 1, 'No cross-project SDK exposure')
     db = stack.databases[app.db]
     env = stack.pg_query(db, """
@@ -250,7 +298,14 @@ def run(stack, binary):
     check(app.request(staging + 'by_name/?name=rated_app')['query_usage'] is None, 'Shared taxonomy')
     rated = app.request(base + 'by_name/?name=rated_app')['id']
     check(app.request(staging + rated + '/metrics/')['query_usage_30_day'] == 0, 'Separate environment usage')
+    stage_groups = f'/api/environments/{env}/schema_property_groups/'
+    stage_links = f'/api/environments/{env}/event_schemas/'
+    check(app.request(stage_groups)['count'] == 0, 'Groups isolated across environments')
+    stage_group = send('POST', stage_groups, {'name': 'Second'}, 201)
+    send('POST', stage_links, {'event_definition': rated, 'property_group_id': stage_group['id']}, 400)
     stage = send('POST', staging, {'name': 'from_other_env'}, 201)
+    send('POST', stage_links, {'event_definition': stage['id'], 'property_group_id': stage_group['id']}, 201)
+    check(app.request(base + 'python/')['event_count'] == 2, 'SDK includes sibling environment schema')
     check(app.request(base + stage['id'] + '/') == stage, 'Shared project definition')
     stack.pg_query(db, """
         INSERT INTO dashhog.posthog_eventdefinition(team_id,name) VALUES(1,'legacy')
@@ -271,7 +326,7 @@ def run(stack, binary):
           'Bound references per query')
     stack.pg_query(db, 'ALTER TABLE dashhog.event_query_usage RENAME TO unavailable_usage')
     app.request(QUERY + '?refresh=1', query)
-    print('PASS  Event definitions, retries, restart, team usage, metrics and capped ordering',
+    print('PASS  Event definitions, schema APIs, SDK snapshots, retries, restart, usage, metrics and capped ordering',
           'Kafka' if app.worker else 'direct', 'Redis' if '--redis' in sys.argv else '')
 
 
