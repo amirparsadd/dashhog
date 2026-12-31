@@ -149,6 +149,7 @@ priv fn trends_breakdown_spec(query: std.json.Value) -> Option<BreakdownSpec> {
     }
     if prop.is_empty() { return .Some(BreakdownSpec { prop: "", limit: 25 }) }
     if prop.len() > 256 { return .None }
+    if trend_field(filter, "breakdown_hide_other_aggregation") == (.Bool { value: true }) { return .None }
     if !trend_field(filter, "breakdown_histogram_bin_count").is_null() { return .None }
     if trend_field(filter, "breakdown_normalize_url") == (.Bool { value: true }) { return .None }
     if trend_field(filter, "breakdown_path_cleaning") == (.Bool { value: true }) { return .None }
