@@ -1,0 +1,40 @@
+namespace dashhog
+
+priv fn event_definition_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="event_definitions" { return .None }
+    if parts.len()>6 { return pg_response(404,"{}") }
+    let key = if parts.len()==6 { parts[5].clone() } else { "" }
+    let verb = req.method
+    let allowed = if key=="by_name" || key=="primary_properties" { verb=="GET" }
+        else if key=="bulk_update_tags" { verb=="POST" }
+        else if key.is_empty() { verb=="GET" || verb=="POST" }
+        else { verb=="GET" || verb=="PATCH" || verb=="PUT" || verb=="DELETE" }
+    if !allowed { return pg_response(405,"{}") }
+    let team = server.team_id
+    let family = parts[2]
+    let url = "/api/$family/$team/event_definitions/?"
+    let names: Vec<str> = []
+    let orders: Vec<str> = []
+    for pair in req.query.split("&") {
+        if key.is_empty() && verb=="GET" && (pair=="event_type=" || pair=="limit=" || pair=="offset=") {
+            let attr = pair[0..pair.len()-1]
+            return pg_response(400,"{\"type\":\"validation_error\",\"code\":\"invalid_input\",\"attr\":\"$attr\",\"detail\":\"Invalid input.\"}")
+        }
+        if pair.starts_with("names=") { names.push(pg_filter(pair,"names")) }
+        if pair.starts_with("ordering=") { orders.push(pg_filter(pair,"ordering")) }
+        if !pair.is_empty() && !pair.starts_with("limit=") && !pair.starts_with("offset=") { url.push("$pair&") }
+    }
+    let q = req.query
+    let answer = pg_query(server.pg, """
+        SELECT dashhog.event_definitions($$1,$$2,$$3,$$4,$$5,$$6,$$7,$$8,$$9,$$10,$$11,$$12,$$13,$$14,$$15,$$16,$$17)
+    """, ["$team",server.instance.team.clone(),verb.clone(),key.clone(),req.body.clone(),url,
+        std.json.encode(names),std.json.encode(orders),pg_filter(q,"name"),pg_filter(q,"event_type"),
+        pg_filter(q,"search"),pg_filter(q,"tags"),pg_filter(q,"excluded_properties"),pg_filter(q,"exclude_stale"),
+        pg_filter(q,"limit"),pg_filter(q,"offset"),pg_filter(q,"fuzzy_search")])?
+    let row = std.json.Value.parse(answer) ?? fail std.Malformed { at: 0 }
+    if row.get_view("detail") is .Some(_) { return pg_response(if row.get_view("type") is .Some(_) || (key=="by_name" && pg_filter(q,"name").is_empty()) { 400 } else { 404 },answer) }
+    if verb=="DELETE" { return pg_response(204,"") }
+    pg_response(if verb=="POST" && key.is_empty() { 201 } else { 200 },answer)
+}
