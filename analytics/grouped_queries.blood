@@ -12,6 +12,7 @@ priv struct DailyPlan {
     priv weekdays: Vec<u64>
     priv sticky: bool
     priv cumulative: bool
+    priv names: Vec<str>
 }
 
 priv fn daily_plan(query: std.json.Value, today: i64) -> Option<DailyPlan> {
@@ -49,14 +50,19 @@ priv fn daily_plan(query: std.json.Value, today: i64) -> Option<DailyPlan> {
     }
     let items = std.json.decode<Vec<std.json.Value>>(trend_field(query, "series").encode()) ?? return .None
     if items.is_empty() || items.len() > 100 { return .None }
+    let names: Vec<str> = []
     for series in items {
-        if trend_text(series, "kind") != "EventsNode" || !supports_event_filters(trend_field(series, "properties")) { return .None }
+        names.push("")
+        let series_kind = trend_text(series, "kind")
+        if series_kind == "ActionsNode" {
+            if trend_field(series, "id").as_u64() is .None || !supports_event_filters(trend_field(series, "properties")) { return .None }
+        } else if series_kind != "EventsNode" || !supports_event_filters(trend_field(series, "properties")) { return .None }
         let math = trend_text(series, "math")
         if math == "unique_group" && trend_field(series, "math_group_type_index").as_u64() is .None { return .None }
         if sticky && math == "hogql" { return .None }
         if !sticky && !math.is_empty() && math != "total" && math != "dau" && math != "weekly_active" && math != "monthly_active" && math != "unique_session" && math != "unique_group" { return .None }
     }
-    .Some(DailyPlan { first, last, width, series: items, filters, weekdays, sticky, cumulative })
+    .Some(DailyPlan { first, last, width, series: items, filters, weekdays, sticky, cumulative, names })
 }
 
 priv fn day_slots(plan: DailyPlan) -> u64 {
@@ -98,6 +104,40 @@ priv fn sql_properties(filters: std.json.Value) -> str {
     clause
 }
 
+// posthog/hogql/property.py action_to_expr: steps are OR-ed, fields within a
+// step AND-ed; empty steps match everything, missing actions match nothing.
+priv fn sql_action_steps(steps: std.json.Value) -> str {
+    if !steps.is_array() { return " AND 0" }
+    if steps.len() == 0 { return " AND 1" }
+    let clauses: Vec<str> = []
+    for i in 0..steps.len() {
+        let step = steps.at(i) ?? return " AND 0"
+        if !action_steps_valid(std.json.Value.parse("[${step.encode()}]") ?? .Null) { return " AND 0" }
+        let clause = "1"
+        let event = trend_text(step, "event")
+        if !event.is_empty() && event != "$$autocapture" {
+            let wanted = sql_text(event)
+            clause.push(" AND JSONExtractString(payload,'event') = $wanted")
+        }
+        clause.push(sql_properties(trend_field(step, "properties")))
+        let url = trend_text(step, "url")
+        if !url.is_empty() {
+            let current = sql_text("$$current_url")
+            let wanted_url = sql_text(url)
+            let matching = trend_text(step, "url_matching")
+            if matching == "exact" {
+                clause.push(" AND JSONExtractString(payload,'properties',$current) = $wanted_url")
+            } else if matching == "regex" {
+                clause.push(" AND match(JSONExtractString(payload,'properties',$current), $wanted_url)")
+            } else {
+                clause.push(" AND positionCaseInsensitive(JSONExtractString(payload,'properties',$current), $wanted_url) > 0")
+            }
+        }
+        clauses.push("($clause)")
+    }
+    " AND (${std.text.join(clauses, " OR ")})"
+}
+
 priv fn sql_event(event: str, filters: std.json.Value) -> str {
     let clause = sql_properties(filters)
     if !event.is_empty() { clause.push(" AND JSONExtractString(payload,'event') = ${sql_text(event)}") }
@@ -114,7 +154,7 @@ priv fn sql_actor() -> str {
     "resolved_person_id"
 }
 
-priv fn daily_sql(plan: DailyPlan, team: str, index: u64) -> str {
+priv fn daily_sql(plan: DailyPlan, team: str, index: u64, action_clause: str) -> str {
     let series = plan.series[index]
     let math = trend_text(series, "math")
     let first = plan.first
@@ -129,7 +169,12 @@ priv fn daily_sql(plan: DailyPlan, team: str, index: u64) -> str {
     }
     let predicate = "team_id = '$team'"
     predicate.push(sql_properties(plan.filters))
-    predicate.push(sql_event(trend_text(series, "event"), trend_field(series, "properties")))
+    if trend_text(series, "kind") == "ActionsNode" {
+        predicate.push(action_clause)
+        predicate.push(sql_properties(trend_field(series, "properties")))
+    } else {
+        predicate.push(sql_event(trend_text(series, "event"), trend_field(series, "properties")))
+    }
     let day = sql_day()
     if plan.sticky {
         // StickinessQueryRunner._events_query: distinct actor/interval pairs,
@@ -159,13 +204,37 @@ priv fn daily_sql(plan: DailyPlan, team: str, index: u64) -> str {
     "SELECT $index, $bucket AS bucket, uniqExact($actor) FROM events_with_people WHERE $predicate GROUP BY bucket"
 }
 
-priv fn grouped_counts(server: Server, plan: DailyPlan) -> Vec<u64> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+priv fn grouped_counts(server: Server, plan: DailyPlan) -> Vec<u64> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
     let team = sql_team(server)?
+    let names: Vec<str> = []
+    let clauses: Vec<str> = []
+    for series in plan.series {
+        if trend_text(series, "kind") == "ActionsNode" {
+            let action_id = trend_field(series, "id").as_u64() ?? 0
+            let raw = pg_query(server.pg, """
+                SELECT jsonb_build_object('name',name,'steps',steps_json)::text
+                FROM dashhog.posthog_action
+                WHERE team_id=$$1::bigint AND id=$$2::bigint AND NOT deleted
+            """, ["${server.team_id}", "$action_id"])?
+            if raw.is_empty() {
+                names.push("")
+                clauses.push(" AND 0")
+            } else {
+                let row = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+                names.push(field(row, "name"))
+                clauses.push(sql_action_steps(trend_field(row, "steps")))
+            }
+        } else {
+            names.push("")
+            clauses.push("")
+        }
+    }
+    let resolved = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names }
     let parts: Vec<str> = []
-    for index in 0..plan.series.len() { parts.push(daily_sql(plan, team, index)) }
+    for index in 0..resolved.series.len() { parts.push(daily_sql(resolved, team, index, clauses[index].clone())) }
     let statement = std.text.join(parts, " UNION ALL ")
     let rows = sql(server.db, "$statement FORMAT TabSeparatedRaw")?
-    decode_counts(rows, plan.series.len(), day_slots(plan))?
+    decode_counts(rows, resolved.series.len(), day_slots(resolved))?
 }
 
 priv fn decode_counts(rows: str, size: u64, n: u64) -> Vec<u64> fails { std.Malformed } {

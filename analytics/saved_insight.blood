@@ -63,7 +63,7 @@ priv fn saved_insight_sql() -> str {
 // DashboardsViewSet.run_insights, raw JSON branch. Select only tiles already
 // resolved by the scoped dashboard query. Validate every requested id before
 // running anything and preserve order across text tiles and filtered subsets.
-priv fn dashboard_run(server: Server, query: str, body: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.Malformed } {
+priv fn dashboard_run(server: Server, query: str, body: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     let board = std.json.Value.parse(body) ?? fail std.Malformed { at: 0 }
     let tiles = trend_field(board,"tiles")
     let filters = dashboard_filters(query,trend_field(board,"filters")) ?? return pg_response(400,"{}")

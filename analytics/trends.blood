@@ -75,7 +75,7 @@ priv fn trends_response(plan: DailyPlan, counts: Vec<u64>) -> str {
             count += counts[index * n + i]
             data.push(if cumulative { count } else { counts[index * n + i] })
         }
-        let label = if event.is_empty() { "All events" } else { event.clone() }
+        let label = if !event.is_empty() { event.clone() } else if index < plan.names.len() && !plan.names[index].is_empty() { plan.names[index].clone() } else { "All events" }
         let order = results.len()
         results.push(DailySeries { data, labels, days, count, label, order, custom_name: trend_name(series, event) })
     }
@@ -100,8 +100,8 @@ test "PostHog filters both events and day buckets" {
 test "PostHog daily weekly and monthly active users" {
     let query = std.json.Value.parse(r#"{"kind":"TrendsQuery","dateRange":{"date_from":"2020-01-09","date_to":"2020-01-20"},"series":[{"kind":"EventsNode","event":"$pageview","math":"dau"},{"kind":"EventsNode","event":"$pageview","math":"weekly_active"},{"kind":"EventsNode","event":"$pageview","math":"monthly_active"}]}"#)?
     let plan = daily_plan(query, 0) ?? fail std.Malformed { at: 0 }
-    assert daily_sql(plan, "team", 0).contains("uniqExact")
-    assert daily_sql(plan, "team", 1).contains("range(7)")
-    assert daily_sql(plan, "team", 2).contains("range(30)")
+    assert daily_sql(plan, "team", 0, "").contains("uniqExact")
+    assert daily_sql(plan, "team", 1, "").contains("range(7)")
+    assert daily_sql(plan, "team", 2, "").contains("range(30)")
     assert day_slots(plan) == 12
 }

@@ -13,7 +13,7 @@ priv fn insight_source(body: str) -> std.json.Value {
     .Null
 }
 
-priv fn run_insight(server: Server, body: str) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+priv fn run_insight(server: Server, body: str) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
     let query = insight_source(body)
     let kind = trend_text(query, "kind")
     let now = std.sys.Clock.wall()
@@ -89,7 +89,7 @@ priv fn stickiness_response(plan: DailyPlan, counts: Vec<u64>) -> str {
         if cumulative {
             for i in 1..n { data[n - i - 1] += data[n - i] }
         }
-        let label = if event.is_empty() { "All events" } else { event.clone() }
+        let label = if !event.is_empty() { event.clone() } else if order < plan.names.len() && !plan.names[order].is_empty() { plan.names[order].clone() } else { "All events" }
         let custom_name = trend_field(series, "custom_name").as_str()
         results.push(StickySeries { count, data, days, order, custom_name, label, labels })
     }

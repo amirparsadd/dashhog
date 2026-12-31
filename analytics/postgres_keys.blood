@@ -42,7 +42,7 @@ priv fn pg_key_schema() -> str {
             OR jsonb_typeof(cfg->'scoped_teams')<>'array' OR jsonb_typeof(cfg->'scoped_organizations')<>'array'
             THEN RETURN '{}'; END IF;
         IF EXISTS (SELECT FROM jsonb_array_elements_text(cfg->'scopes') s WHERE s IS NULL OR
-            (s<>'*' AND s !~ '^((project|feature_flag|person|dashboard|insight|cohort|experiment|survey|group|annotation|event_definition|property_definition):(read|write)|(organization|user|query):read)$$'))
+            (s<>'*' AND s !~ '^((project|feature_flag|person|dashboard|insight|cohort|experiment|survey|group|annotation|event_definition|property_definition|action):(read|write)|(organization|user|query):read)$$'))
             OR EXISTS (SELECT FROM jsonb_array_elements(cfg->'scoped_teams') x WHERE NOT EXISTS
                 (SELECT 1 ${pg_access("1")} AND to_jsonb(t.id)=x))
             OR EXISTS (SELECT FROM jsonb_array_elements(cfg->'scoped_organizations') x WHERE NOT EXISTS
@@ -135,6 +135,7 @@ priv fn key_permitted(scopes: std.json.Value, req: Request) -> bool {
         else if resource=="surveys" { "survey" }
         else if resource=="annotations" { "annotation" }
         else if resource=="event_definitions" { "event_definition" }
+        else if resource=="actions" { "action" }
         else if resource=="groups" || resource=="groups_types" || resource=="group_types" { "group" }
         else { return false }
     let endpoint = parts[parts.len()-1]

@@ -113,6 +113,7 @@ priv fn pg_migrations() -> str {
     ${cohort_migrations()}
     ${property_definition_migrations()}
     ${event_definition_migrations()}
+    ${action_migrations()}
     COMMIT;
     """
 }
