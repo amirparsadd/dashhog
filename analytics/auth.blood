@@ -188,7 +188,10 @@ priv fn auth_login_page(fd: std.os.Fd, server: Server, req: Request) needs { std
         let anonymous = "{\"anonymous\":true,\"run_mode\":\"HOBBY\",\"current_user\":null,\"current_team\":null,\"current_project\":null,\"preflight\":{},\"persisted_feature_flags\":[],\"default_event_name\":\"$$pageview\",\"has_pageview\":false,\"has_screen\":false,\"has_person_email\":false,\"homepage\":null,\"posthog_ai_access\":false,\"switched_team\":null,\"project_access_denied\":null}"
         return reply_cookies(fd, 200, html.replace("\"__DASHHOG_APP_CONTEXT__\"", anonymous), CookiePair { session: "", csrf }, "text/html; charset=utf-8")?
     }
-    reply(fd, 404, "{}")?
+    // Bundle-less native runs still get a working login form; packaged
+    // installs always take the SPA branches above.
+    let form = "<!doctype html><title>Log in to DashHog</title><h1>Log in to DashHog</h1><form id=\"f\"><label>Email <input name=\"email\" type=\"email\" required></label> <label>Password <input name=\"password\" type=\"password\" required></label> <button>Log in</button></form><p id=\"e\" hidden>Invalid email or password.</p><script>document.getElementById('f').onsubmit=async function(ev){ev.preventDefault();const d=new FormData(ev.target);const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:d.get('email'),password:d.get('password')})});if(r.ok){location.href='/'}else{document.getElementById('e').hidden=false}};</script>"
+    reply_cookies(fd, 200, form, CookiePair { session: "", csrf }, "text/html; charset=utf-8")?
 }
 
 test "Django PBKDF2 password format verifies and rejects" {
