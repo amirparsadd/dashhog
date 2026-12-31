@@ -85,8 +85,13 @@ priv fn survey_stats(server: Server, query: str, id: str, doc: std.json.Value) -
     pg_response(200,body)
 }
 
-// TestSurveyStatsPerQuestion. Only configured choices and rating values may
-// become distribution keys. Never expose a free-text "other" answer here.
+// TestSurveyStatsPerQuestion (test_survey.py:8825-9083). Only configured
+// choices and rating values may become distribution keys. Never expose a
+// free-text "other" answer here. Translated choice answers fold onto the
+// base choice (per_question_stats.py:149-181); NPS questions (rating scale
+// 10, survey.py:744-747) additionally report detractor/passive/promoter
+// buckets (score_lte=6 / score_gte=9, survey.py:1121-1128), which upstream
+// leaves to clients computing from the distribution.
 priv fn survey_breakdown(server: Server, doc: std.json.Value, source: str, exclude: str, body: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     let questions = trend_field(doc,"questions")
     let stats = "["
@@ -99,24 +104,46 @@ priv fn survey_breakdown(server: Server, doc: std.json.Value, source: str, exclu
         if kind=="rating" {
             bucket = "if(match(value,'^[0-9]{1,3}$$'),value,'')"
         } else if kind=="single_choice" || kind=="multiple_choice" {
-            bucket = "if(has(JSONExtract(${sql_text(choices)},'Array(String)'),value),value,'<other>')"
+            // Fold translated answers onto their base choice in-store; keys
+            // stay configured values only. indexOf on the map key array
+            // (empty when no aligned translation) falls through to <other>.
+            let map_keys: Vec<str> = []
+            let map_vals: Vec<str> = []
+            let cmap = survey_choice_map(q)
+            if cmap is .Object { keys, values } {
+                for mi in 0..keys.len() {
+                    map_keys.push(keys[mi].clone())
+                    map_vals.push((values[mi].as_str() ?? "").clone())
+                }
+            }
+            let mkeys = std.json.encode(map_keys)
+            let mvals = std.json.encode(map_vals)
+            let map_idx = "indexOf(JSONExtract(${sql_text(mkeys)},'Array(String)'),value)"
+            bucket = "if(has(JSONExtract(${sql_text(choices)},'Array(String)'),value),value,if($map_idx>0,JSONExtract(${sql_text(mvals)},'Array(String)')[$map_idx],'<other>'))"
         }
         let result = sql(server.db,"""
           SELECT $bucket AS label,count() AS frequency,countIf(idx=1) AS responses FROM (
             SELECT vals[idx] AS value,idx FROM (
-              SELECT if(startsWith(raw,'['),JSONExtract(raw,'Array(String)'),[trim(BOTH '"' FROM raw)]) AS vals
+              SELECT if(startsWith(raw,'['),JSONExtract(raw,'Array(String)'),[trim(BOTH ' "' FROM raw)]) AS vals
               FROM (SELECT JSONExtractRaw(latest,'properties',${sql_text("$$survey_response_$key")}) AS raw
                     FROM $source WHERE kind='survey sent' AND $exclude)
-              WHERE raw NOT IN ('','null','""','[]'))
+              WHERE raw NOT IN ('','null','""','[]') AND trim(BOTH ' "' FROM raw) NOT IN ('','null','[]'))
             ARRAY JOIN arrayEnumerate(vals) AS idx)
           GROUP BY label SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSON
         """) ?? return pg_response(503,"{}")
+        let nps_fields = ""
+        if survey_is_nps(q) {
+            let detractors = "coalesce(sum(CASE WHEN label~'^[0-9]+$$' THEN CASE WHEN label::bigint<=6 THEN frequency ELSE 0 END ELSE 0 END),0)"
+            let passives = "coalesce(sum(CASE WHEN label~'^[0-9]+$$' THEN CASE WHEN label::bigint>=7 AND label::bigint<=8 THEN frequency ELSE 0 END ELSE 0 END),0)"
+            let promoters = "coalesce(sum(CASE WHEN label~'^[0-9]+$$' THEN CASE WHEN label::bigint>=9 THEN frequency ELSE 0 END ELSE 0 END),0)"
+            nps_fields = ",'nps_detractors',$detractors,'nps_passives',$passives,'nps_promoters',$promoters,'nps_score',CASE WHEN ($detractors+$passives+$promoters)=0 THEN NULL ELSE round(100.0*($promoters-$detractors)/($detractors+$passives+$promoters),2) END"
+        }
         let row = pg_query(server.pg,"""
           SELECT jsonb_build_object('question_id',$$1::text,'question_index',$i,'question_type',$$2::text,
             'question_text',$$3::text,'response_count',coalesce(sum(responses),0),
             'distribution',coalesce(jsonb_object_agg(label,frequency) FILTER(WHERE label!=''),'{}'),
             'average',CASE WHEN $$2='rating' THEN sum(CASE WHEN label~'^[0-9]+$$' THEN label::numeric*frequency END)
-              /nullif(sum(frequency) FILTER(WHERE label!=''),0) END)
+              /nullif(sum(frequency) FILTER(WHERE label!=''),0) END$nps_fields)
           FROM jsonb_to_recordset($$4::jsonb->'data') AS b(label text,frequency bigint,responses bigint)
         """,[key,kind,field(q,"question"),result])?
         if stats.len()>1 { stats.push(",") }

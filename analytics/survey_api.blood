@@ -5,8 +5,14 @@ priv fn survey_sdk(server: Server, req: Request) -> PgResponse needs { std.sys.D
     let body = pg_query(server.pg,"""
       SELECT jsonb_build_object('surveys',coalesce(jsonb_agg(
         (SELECT jsonb_object_agg(key,value) FROM jsonb_each(doc) WHERE key IN
-         ('id','name','type','questions','conditions','appearance','start_date','end_date','current_iteration',
+         ('id','name','type','conditions','appearance','start_date','end_date','current_iteration',
           'current_iteration_start_date','schedule','enable_partial_responses') OR (key='translations' AND value!='null'))
+        -- SurveyAPISerializer.get_questions strips isNpsQuestion: SDKs derive
+        -- NPS from scale 10 (survey.py:4063, test_survey.py:757-787).
+        || jsonb_build_object('questions',CASE WHEN jsonb_typeof(doc->'questions')='array'
+          THEN (SELECT coalesce(jsonb_agg(q - 'isNpsQuestion' ORDER BY a.ord),'[]'::jsonb)
+                FROM jsonb_array_elements(doc->'questions') WITH ORDINALITY AS a(q,ord))
+          ELSE doc->'questions' END)
         || jsonb_strip_nulls(jsonb_build_object('linked_flag_key',linked_key,'targeting_flag_key',target_key,'internal_targeting_flag_key',internal_key))
         ORDER BY (doc->>'start_date')::timestamptz,doc->>'created_at',id),'[]'))
       FROM dashhog.survey_details WHERE team=$$1 AND doc->>'start_date' IS NOT NULL AND doc->>'end_date' IS NULL
@@ -94,7 +100,14 @@ priv fn survey_api(server: Server, req: Request) -> Option<PgResponse> needs { s
         else if parts.len()==7 && method=="POST" && (action=="launch" || action=="stop") { action.clone() }
         else { return pg_response(405,"{}") }
     let payload = if op=="create" || op=="update" { req.body.clone() } else { "{}" }
-    if !(std.json.Value.parse(payload) ?? .Null).is_object() || payload.contains("\\u0000") { return pg_response(400,"{}") }
+    let payload_value = std.json.Value.parse(payload) ?? .Null
+    if !payload_value.is_object() || payload.contains("\\u0000") { return pg_response(400,"{}") }
+    if op=="create" || op=="update" {
+        let question_err = survey_questions_error(payload_value)
+        if !question_err.is_empty() {
+            return pg_response(400,"{\"detail\":${std.json.encode(question_err)}}")
+        }
+    }
     let body = pg_query(server.pg,"SELECT dashhog.survey_write($$1,$$2,$$3,$$4)",[team.clone(),id,op.clone(),payload])?
     let row = std.json.Value.parse(body) ?? fail std.Malformed { at: 0 }
     if row.get_view("detail") is .Some(_) { return pg_response(trend_field(row,"status").as_u64() ?? 400,body) }

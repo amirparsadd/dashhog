@@ -139,3 +139,341 @@ priv fn survey_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.P
     COMMIT;
     """,[])?
 }
+
+// Per-type question validation, ported from the upstream serializers:
+// base type choices survey.py:681-682, open validation rules 705-713 and
+// 1831-1864, link required 716-719 and _validate_and_sanitize_link 1294-1314
+// (schemes 156-157), rating 722-748, choice serializers 751-788 (choices
+// required, 2..20) and runtime validate_questions 1724-1869. CSAT and NPS
+// are not stored question types: CSAT is rating scale 5 (max_tools.py:48)
+// and NPS is rating scale 10 with isNpsQuestion, missing counts as true
+// (survey.py:744-747).
+priv fn survey_question_type_ok(kind: str) -> bool {
+    kind == "open" || kind == "link" || kind == "rating" || kind == "single_choice" || kind == "multiple_choice"
+}
+
+priv fn survey_byte_alpha(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+}
+
+// EMAIL_REGEX (survey.py:157): ^mailto:[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$
+priv fn survey_mailto_ok(link: str) -> bool {
+    let parts = link[7..link.len()].clone().split("@")
+    if parts.len() != 2 || parts[0].is_empty() { return false }
+    for i in 0..parts[0].len() {
+        let b = std.text.byte(parts[0], i)
+        if !(std.text.is_ascii_alnum(b) || b == 46 || b == 95 || b == 37 || b == 43 || b == 45) { return false }
+    }
+    let segs = parts[1].split(".")
+    if segs.len() < 2 { return false }
+    let tld = segs[segs.len() - 1]
+    if tld.len() < 2 { return false }
+    for i in 0..tld.len() {
+        if !survey_byte_alpha(std.text.byte(tld, i)) { return false }
+    }
+    for s in 0..segs.len() - 1 {
+        if segs[s].is_empty() { return false }
+        for i in 0..segs[s].len() {
+            let b = std.text.byte(segs[s], i)
+            if !(std.text.is_ascii_alnum(b) || b == 45) { return false }
+        }
+    }
+    true
+}
+
+// survey.py:1294-1314. Returns "" when valid, else the upstream detail.
+priv fn survey_link_error(link: str) -> str {
+    if link.starts_with("mailto:") {
+        if survey_mailto_ok(link) { return "" }
+        return "Invalid mailto link. Please enter a valid mailto link (e.g., mailto:example@domain.com)."
+    }
+    if link.starts_with("https://") {
+        // urlparse netloc: host runs to the first '/', '#', '?' or space, so
+        // "https://#.com" (test_survey.py:4471-4500) has an empty netloc.
+        let rest = link[8..link.len()].clone()
+        let host_len = 0
+        for i in 0..rest.len() {
+            let b = std.text.byte(rest, i)
+            if b == 47 || b == 35 || b == 63 || b == 32 || b == 9 { break }
+            host_len = i + 1
+        }
+        if host_len > 0 { return "" }
+        return "Invalid HTTPS URL. Please enter a valid HTTPS link."
+    }
+    "Link must be a URL with one of these schemes: [https, mailto]"
+}
+
+
+// JSON numbers may decode as f64 (5.0); accept integral values like DRF's
+// IntegerField, reject negatives/fractions/non-numbers as 0.
+priv fn survey_int_value(v: std.json.Value) -> u64 {
+    if v.as_u64() is .Some(n) { return n }
+    let f = v.as_f64() ?? return 0
+    if f < 0.0 { return 0 }
+    let i = f.to_i64()
+    if i.to_f64() == f { return i.to_u64() }
+    0
+}
+
+// survey.py:1783-1788, 1320-1333 (any present choices) and 753-759/773-779
+// (choice types: required, 2..20 entries).
+priv fn survey_choices_error(q: std.json.Value, required: bool) -> str {
+    let choices = q.get("choices") ?? .Null
+    if choices.is_null() {
+        if required { return "Question choices are required" }
+        return ""
+    }
+    if !choices.is_array() { return "Question choices must be a list of strings" }
+    if required && (choices.len() < 2 || choices.len() > 20) {
+        return "Question choices must contain between 2 and 20 choices"
+    }
+    for i in 0..choices.len() {
+        let value = (choices.at(i) ?? .Null).as_str() ?? return "Question choices must be strings"
+        if value.trim().is_empty() { return "Question choices cannot be empty" }
+    }
+    ""
+}
+
+// survey.py:1831-1864.
+priv fn survey_validation_error(q: std.json.Value) -> str {
+    let rules = q.get("validation") ?? .Null
+    if rules.is_null() { return "" }
+    if !rules.is_array() { return "Question validation must be a list of validation rules" }
+    let have_min = false
+    let have_max = false
+    let min_v: u64 = 0
+    let max_v: u64 = 0
+    for i in 0..rules.len() {
+        let rule = rules.at(i) ?? .Null
+        if !rule.is_object() { return "Each validation rule must be an object" }
+        let kind = field(rule, "type")
+        if kind != "min_length" && kind != "max_length" && kind != "email" {
+            return "Validation rule type must be one of: min_length, max_length, email"
+        }
+        if kind == "min_length" || kind == "max_length" {
+            let value = rule.get("value") ?? .Null
+            if !value.is_null() {
+                let n = survey_int_value(value)
+                if n == 0 { return "Validation rule value for ${kind} must be a positive integer" }
+                if kind == "min_length" { have_min = true; min_v = n } else { have_max = true; max_v = n }
+            }
+        }
+    }
+    if have_min && have_max && min_v > max_v { return "Minimum length cannot be greater than maximum length" }
+    ""
+}
+
+priv fn survey_question_error(q: std.json.Value) -> str {
+    if !q.is_object() { return "Questions must be a list of objects" }
+    if field(q, "question").is_empty() { return "Question text is required" }
+    let kind = field(q, "type")
+    if !survey_question_type_ok(kind) {
+        return "Question type must be one of ['open', 'link', 'rating', 'single_choice', 'multiple_choice']"
+    }
+    let dct = q.get("descriptionContentType") ?? .Null
+    if !dct.is_null() {
+        let value = field(q, "descriptionContentType")
+        if value != "text" && value != "html" {
+            return "Question descriptionContentType must be one of ['text', 'html']"
+        }
+    }
+    let choice_err = survey_choices_error(q, kind == "single_choice" || kind == "multiple_choice")
+    if !choice_err.is_empty() { return choice_err }
+    if kind == "rating" {
+        let display = q.get("display") ?? .Null
+        if !display.is_null() {
+            let value = field(q, "display")
+            if value != "number" && value != "emoji" { return "Rating display must be one of ['number', 'emoji']" }
+        }
+        let scale = q.get("scale") ?? .Null
+        if !scale.is_null() && survey_int_value(scale) < 1 { return "Rating scale must be a positive integer" }
+        let nps = q.get("isNpsQuestion") ?? .Null
+        if !nps.is_null() && nps.as_bool() is .None { return "Question isNpsQuestion must be a boolean" }
+        for name in ["lowerBoundLabel", "upperBoundLabel"] {
+            let value = q.get(name) ?? .Null
+            if !value.is_null() && value.as_str() is .None { return "Question ${name} must be a string" }
+        }
+    }
+    if kind == "link" {
+        let link = q.get("link") ?? .Null
+        if link.is_null() || field(q, "link").is_empty() { return "Question link is required" }
+    }
+    let link = q.get("link") ?? .Null
+    if !link.is_null() {
+        if link.as_str() is .None { return "Question link must be a string" }
+        let link_err = survey_link_error(field(q, "link"))
+        if !link_err.is_empty() { return link_err }
+    }
+    survey_validation_error(q)
+}
+
+// First validation detail for a payload's questions, or "" (survey_write
+// in SQL above remains the backstop and assigns missing question ids).
+priv fn survey_questions_error(payload: std.json.Value) -> str {
+    let questions = payload.get("questions") ?? .Null
+    if questions.is_null() { return "" }
+    if !questions.is_array() { return "Questions must be a list of objects" }
+    for i in 0..questions.len() {
+        let err = survey_question_error(questions.at(i) ?? .Null)
+        if !err.is_empty() { return err }
+    }
+    ""
+}
+
+// responses/per_question_stats.py:149-181 and resolve_question_metadata's
+// choice_map: translated choices fold onto the base choice at the same
+// position, but only when the arrays align in length; a translated value
+// that is itself a base choice stays base (test_survey.py:8917-8953), and
+// the "[Translation needed]" placeholder is never folded (8997-9035).
+priv fn survey_choice_map(q: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let done: Vec<str> = []
+    let base = trend_field(q, "choices")
+    let translations = q.get("translations") ?? .Null
+    if translations is .Object { keys, values } {
+        for li in 0..keys.len() {
+            let translated = values[li].get("choices") ?? .Null
+            if !translated.is_array() || translated.len() != base.len() { continue }
+            for i in 0..base.len() {
+                let text = (translated.at(i) ?? .Null).as_str() ?? ""
+                if text.is_empty() || text == "[Translation needed]" || done.contains(text) { continue }
+                let is_base = false
+                for j in 0..base.len() {
+                    if ((base.at(j) ?? .Null).as_str() ?? "") == text { is_base = true }
+                }
+                if is_base { continue }
+                done.push(text.clone())
+                out.push(text, base.at(i) ?? .Null)
+            }
+        }
+    }
+    out.finish()
+}
+
+// NPS is a rating question with scale 10; a missing isNpsQuestion counts
+// as true (survey.py:744-747). Buckets follow score_lte=6 detractors and
+// score_gte=9 promoters (survey.py:1121-1128). Upstream per-question stats
+// expose only distribution+average; survey_stats adds these buckets.
+priv fn survey_is_nps(q: std.json.Value) -> bool {
+    if field(q, "type") != "rating" { return false }
+    if survey_int_value(q.get("scale") ?? .Null) != 10 { return false }
+    (q.get("isNpsQuestion") ?? .Null).as_bool() != .Some(false)
+}
+
+priv fn survey_nps_bucket(score: u64) -> str {
+    if score >= 9 { "promoter" } else if score >= 7 { "passive" } else { "detractor" }
+}
+
+// test_survey.py question-type cases ported to the pure validators above.
+test "survey question types are the five stored types, not csat/nps aliases" {
+    // survey.py:681-682; csat maps to rating scale 5 in max_tools.py:48.
+    for kind in ["open", "link", "rating", "single_choice", "multiple_choice"] {
+        assert survey_question_type_ok(kind)
+    }
+    assert !survey_question_type_ok("csat")
+    assert !survey_question_type_ok("nps")
+    assert !survey_question_type_ok("")
+    let bad = std.json.Value.parse(r#"{"questions":[{"type":"csat","question":"How satisfied?"}]}"#)?
+    assert survey_questions_error(bad) == "Question type must be one of ['open', 'link', 'rating', 'single_choice', 'multiple_choice']"
+    let missing = std.json.Value.parse(r#"{"questions":[{"type":"open"}]}"#)?
+    assert survey_questions_error(missing) == "Question text is required"
+    let malformed = std.json.Value.parse(r#"{"questions":"this is my question"}"#)?
+    assert survey_questions_error(malformed) == "Questions must be a list of objects"
+    let malformed_q = std.json.Value.parse(r#"{"questions":["this is my question"]}"#)?
+    assert survey_questions_error(malformed_q) == "Questions must be a list of objects"
+}
+
+test "survey choice questions require 2-20 non-empty string choices" {
+    // survey.py:753-759, 773-779; test_survey.py:4603-4643.
+    let not_list = std.json.Value.parse(r#"{"questions":[{"question":"q","type":"multiple_choice","choices":"these are my question choices"}]}"#)?
+    assert survey_questions_error(not_list) == "Question choices must be a list of strings"
+    let empty = std.json.Value.parse(r#"{"questions":[{"question":"q","type":"multiple_choice","choices":["",""]}]}"#)?
+    assert survey_questions_error(empty) == "Question choices cannot be empty"
+    let absent = std.json.Value.parse(r#"{"questions":[{"question":"q","type":"single_choice"}]}"#)?
+    assert survey_questions_error(absent) == "Question choices are required"
+    let one = std.json.Value.parse(r#"{"questions":[{"question":"q","type":"single_choice","choices":["yes"]}]}"#)?
+    assert survey_questions_error(one) == "Question choices must contain between 2 and 20 choices"
+    let ok = std.json.Value.parse(r#"{"questions":[{"question":"q","type":"single_choice","choices":["yes","no"],"hasOpenChoice":true}]}"#)?
+    assert survey_questions_error(ok) == ""
+}
+
+test "survey rating questions validate display, scale and NPS flag" {
+    // survey.py:722-748.
+    let ok = std.json.Value.parse(r#"{"questions":[{"question":"q","type":"rating","display":"emoji","scale":10}]}"#)?
+    assert survey_questions_error(ok) == ""
+    let float_scale = std.json.Value.parse(r#"{"questions":[{"question":"q","type":"rating","scale":5.0}]}"#)?
+    assert survey_questions_error(float_scale) == ""
+    let bad_display = std.json.Value.parse(r#"{"questions":[{"question":"q","type":"rating","display":"stars"}]}"#)?
+    assert survey_questions_error(bad_display) == "Rating display must be one of ['number', 'emoji']"
+    let bad_scale = std.json.Value.parse(r#"{"questions":[{"question":"q","type":"rating","scale":0}]}"#)?
+    assert survey_questions_error(bad_scale) == "Rating scale must be a positive integer"
+    let bad_nps = std.json.Value.parse(r#"{"questions":[{"question":"q","type":"rating","scale":10,"isNpsQuestion":"yes"}]}"#)?
+    assert survey_questions_error(bad_nps) == "Question isNpsQuestion must be a boolean"
+    let bad_dct = std.json.Value.parse(r#"{"questions":[{"question":"q","type":"open","descriptionContentType":"markdown"}]}"#)?
+    assert survey_questions_error(bad_dct) == "Question descriptionContentType must be one of ['text', 'html']"
+}
+
+test "survey link questions require a valid https or mailto link" {
+    // test_survey.py:4427-4500.
+    assert survey_link_error("https://bazinga.com") == ""
+    assert survey_link_error("mailto:example@domain.com") == ""
+    assert survey_link_error("javascript:alert(1)") == "Link must be a URL with one of these schemes: [https, mailto]"
+    assert survey_link_error("mailto:#@%^%#$@#$@#.com") == "Invalid mailto link. Please enter a valid mailto link (e.g., mailto:example@domain.com)."
+    assert survey_link_error("https://#.com") == "Invalid HTTPS URL. Please enter a valid HTTPS link."
+    let missing = std.json.Value.parse(r#"{"questions":[{"question":"q","type":"link"}]}"#)?
+    assert survey_questions_error(missing) == "Question link is required"
+    let ok = std.json.Value.parse(r#"{"questions":[{"question":"q","type":"link","link":"https://bazinga.com"}]}"#)?
+    assert survey_questions_error(ok) == ""
+}
+
+test "survey open question validation rules follow upstream messages" {
+    // survey.py:1831-1864; test_survey.py:4939-5067.
+    let ok = std.json.Value.parse(r#"{"questions":[{"type":"open","question":"What's your feedback?","validation":[{"type":"min_length","value":5},{"type":"max_length","value":100}]}]}"#)?
+    assert survey_questions_error(ok) == ""
+    let bad_type = std.json.Value.parse(r#"{"questions":[{"type":"open","question":"q","validation":[{"type":"invalid_type"}]}]}"#)?
+    assert survey_questions_error(bad_type) == "Validation rule type must be one of: min_length, max_length, email"
+    let negative = std.json.Value.parse(r#"{"questions":[{"type":"open","question":"q","validation":[{"type":"min_length","value":-5}]}]}"#)?
+    assert survey_questions_error(negative) == "Validation rule value for min_length must be a positive integer"
+    let not_list = std.json.Value.parse(r#"{"questions":[{"type":"open","question":"q","validation":{"type":"email"}}]}"#)?
+    assert survey_questions_error(not_list) == "Question validation must be a list of validation rules"
+    let not_object = std.json.Value.parse(r#"{"questions":[{"type":"open","question":"q","validation":["email"]}]}"#)?
+    assert survey_questions_error(not_object) == "Each validation rule must be an object"
+    let crossed = std.json.Value.parse(r#"{"questions":[{"type":"open","question":"q","validation":[{"type":"min_length","value":100},{"type":"max_length","value":50}]}]}"#)?
+    assert survey_questions_error(crossed) == "Minimum length cannot be greater than maximum length"
+}
+
+test "survey choice_map folds translations without remapping base choices" {
+    // test_survey.py:8879-9035.
+    let q = std.json.Value.parse(r#"{"type":"single_choice","question":"Pick one","choices":["yes","no"],"translations":{"zh-cn":{"choices":["是","否"]},"fr":{"choices":["oui","yes"]}}}"#)?
+    let map = survey_choice_map(q)
+    assert (map.get("是") ?? .Null).as_str() == .Some("yes")
+    assert (map.get("否") ?? .Null).as_str() == .Some("no")
+    assert (map.get("oui") ?? .Null).as_str() == .Some("yes")
+    // "yes" is itself a base choice, so the fr entry must not remap it to "no".
+    assert (map.get("yes") ?? .Null).is_null()
+    let desync = std.json.Value.parse(r#"{"type":"single_choice","question":"Pick one","choices":["yes","no","maybe"],"translations":{"fr":{"choices":["oui","non"]}}}"#)?
+    assert (survey_choice_map(desync).get("oui") ?? .Null).is_null()
+    let placeholder = std.json.Value.parse(r#"{"type":"single_choice","question":"Pick one","choices":["yes","no"],"translations":{"fr":{"choices":["oui","[Translation needed]"]}}}"#)?
+    let pmap = survey_choice_map(placeholder)
+    assert (pmap.get("oui") ?? .Null).as_str() == .Some("yes")
+    assert (pmap.get("[Translation needed]") ?? .Null).is_null()
+}
+
+test "survey NPS is rating scale 10 unless explicitly disabled" {
+    // survey.py:744-747, 1121-1128.
+    let implicit = std.json.Value.parse(r#"{"type":"rating","question":"q","scale":10}"#)?
+    assert survey_is_nps(implicit)
+    let explicit = std.json.Value.parse(r#"{"type":"rating","question":"q","scale":10,"isNpsQuestion":true}"#)?
+    assert survey_is_nps(explicit)
+    let disabled = std.json.Value.parse(r#"{"type":"rating","question":"q","scale":10,"isNpsQuestion":false}"#)?
+    assert !survey_is_nps(disabled)
+    let csat = std.json.Value.parse(r#"{"type":"rating","question":"q","scale":5}"#)?
+    assert !survey_is_nps(csat)
+    assert survey_nps_bucket(0) == "detractor"
+    assert survey_nps_bucket(6) == "detractor"
+    assert survey_nps_bucket(7) == "passive"
+    assert survey_nps_bucket(8) == "passive"
+    assert survey_nps_bucket(9) == "promoter"
+    assert survey_nps_bucket(10) == "promoter"
+}
+
