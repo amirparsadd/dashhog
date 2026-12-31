@@ -6,6 +6,7 @@ This is the engineering handoff. Keep the [README](README.md) and [Starlight gui
 
 - DashHog is an independent project that makes PostHog easier to self-host. The goal is to port all eligible backend behavior directly into [Blood](https://github.com/anomalyco/blood). Trace each implementation to the original source, preserve SDK and HTTP behavior, and reuse upstream tests and fixtures. A passing example covers only its inputs.
 - Keep the original TypeScript application in [web/](web/). Apply DashHog artwork and styles through [brand/](brand/) and [the build tooling](tooling/posthog/). Keep product logic upstream. Blood supplies identity, permissions and workspace settings at request time. Never bake user or project defaults into the bundle.
+- Build backend parity foundation-first with [tooling/port/](tooling/port/): inventory every pinned non-`ee/` file (Python, Rust, TypeScript/JavaScript, Go, SQL), generate Blood drafts mechanically (scalar functions, scoped ORM reads, literal constants), and promote only reviewed output to `analytics/posthog_generated.blood`. Browser code stays `web-retain` (served as-is); server wrappers and templates are `blood-target`. Coverage and blockers are counted in `build/port/summary.json`, never inferred from handwritten files.
 - Ship one backend executable. The default installation runs the API, PostgreSQL and ClickHouse. Optional Kafka ingestion runs a second copy of the same executable as a worker. Redis and Kafka must each work independently and together.
 - Prioritize a small installation, low resource use and fast queries. Report measured workloads with hardware, versions, durability, latency and resource usage. The [grouped query experiment](docs/query-benchmark.md) measured two DashHog builds before PostgreSQL integration. It cannot establish a speed advantage over PostHog.
 
@@ -43,6 +44,8 @@ Blood serves the public `standalone.html` shell and authenticates `/_app_context
 ## Implementation and evidence
 
 The [inventory](docs/upstream-inventory.md) at the original pin covers 79,232 entries across 110 product directories. File counts describe source scope. The [behavior ledger](verify/parity.mjs) links individual routes to the source, upstream tests, Blood implementation, local regressions and outstanding differences. The inventory generator checks these paths against the pinned tree.
+
+Known capture-pipeline parity gaps at the pin (verified against `rust/capture`, `rust/common/types`, `nodejs/src/ingestion`): gzip/deflate/br/zstd encodings and the 10/20/25/50 MiB body caps, AI-lane quota/restriction/overflow/historical stages, verified-gateway stamping, heatmap redirect, `/track` + AI/OTEL v0 routes and `/s` session-replay capture, warning/retry response semantics, strict lenient field typing (whole-batch 400), sink Destination routing, and truncation-warning fields. Already covered and not to duplicate: the 200-char event/distinct limits, illegal-distinct list, dedup, option coercion/overrides, SDK-info cap, token rules, v0 core routes, person-property lifting, and the person/group 400 caps. The transpiler inventory in [tooling/port/](tooling/port/README.md) is the machine-readable backlog behind this list.
 
 | Upstream area | Local implementation and checks | Evidence and open work |
 | --- | --- | --- |
