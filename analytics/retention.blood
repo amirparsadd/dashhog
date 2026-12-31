@@ -37,7 +37,7 @@ priv fn retention_predicate(entity: std.json.Value) -> str {
     "1$clause"
 }
 
-priv fn retention_plan(query: std.json.Value, team: str, today: i64) -> Option<RetentionPlan> {
+priv fn retention_plan(query: std.json.Value, team: str, today: i64, tz: str) -> Option<RetentionPlan> {
     let filter = trend_field(query, "retentionFilter")
     let period = trend_text(filter, "period")
     let mode = trend_text(filter, "retentionType")
@@ -76,8 +76,8 @@ priv fn retention_plan(query: std.json.Value, team: str, today: i64) -> Option<R
     // duplicates before collecting the two arrays, so the minimum occurrence
     // filter does not require holding an unbounded array of duplicate timestamps.
     if minimum == 0 { return .None }
-    let predicate = "team_id = '$team' AND (${sql_day()}) BETWEEN $first AND $last${sql_properties(properties)}"
-    let events = "SELECT ${sql_actor()} AS actor, (${sql_day()}) - ($first) AS tick, countIf(${retention_predicate(target)}) AS starts, countIf(${retention_predicate(returning)}) AS returns FROM events_with_people WHERE $predicate GROUP BY actor, tick"
+    let predicate = "team_id = '$team' AND (${sql_day(tz)}) BETWEEN $first AND $last${sql_properties(properties)}"
+    let events = "SELECT ${sql_actor()} AS actor, (${sql_day(tz)}) - ($first) AS tick, countIf(${retention_predicate(target)}) AS starts, countIf(${retention_predicate(returning)}) AS returns FROM events_with_people WHERE $predicate GROUP BY actor, tick"
     let actors = "SELECT groupArrayIf(tick, starts > 0) AS anchors, groupArrayIf(tick, returns >= $minimum) AS active FROM ($events) GROUP BY actor"
     // _get_default_intervals_from_base_expr. Include lag zero once for each
     // start, then retain only future activity inside the requested horizon.
@@ -111,7 +111,7 @@ priv fn retention_response(plan: RetentionPlan, counts: Vec<u64>) -> str {
 // retention/test/test_retention_query_runner.py::test_day_interval
 test "PostHog recurring daily retention with a repeated actor" {
     let query = std.json.Value.parse(r#"{"kind":"RetentionQuery","dateRange":{"date_to":"2020-06-20T06:00:00Z"},"retentionFilter":{"totalIntervals":11}}"#)?
-    let plan = retention_plan(query, "team", 0) ?? fail std.Malformed { at: 0 }
+    let plan = retention_plan(query, "team", 0, "UTC") ?? fail std.Malformed { at: 0 }
     let counts = decode_counts("0\t0\t1\n0\t1\t1\n1\t0\t2\n", 11, 11)?
     let response = std.json.Value.parse(retention_response(plan, counts))?
     let results = trend_field(response, "results")

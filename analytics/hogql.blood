@@ -186,7 +186,7 @@ priv fn hog_predicate(mut p: HogParser, depth: u64) -> Option<str> {
 
 // print_hogql_filters uses typed date masks and parses HogQLPropertyFilter keys
 // as expressions. They use the same restricted parser without nested filters.
-priv fn hog_filters(query: std.json.Value, team_id: u64, today: i64) -> Option<str> {
+priv fn hog_filters(query: std.json.Value, team_id: u64, today: i64, tz: str) -> Option<str> {
     let filters = trend_field(query,"filters")
     let range = trend_field(filters,"dateRange")
     let result = "1"
@@ -195,7 +195,7 @@ priv fn hog_filters(query: std.json.Value, team_id: u64, today: i64) -> Option<s
         let end = trend_text(range,"date_to")
         let first = trend_day(if start.is_empty() { "-7d" } else { start },today) ?? return .None
         let last = trend_day(if end.is_empty() { "-0d" } else { end },today) ?? return .None
-        result.push(" AND (${sql_day()}) BETWEEN $first AND $last")
+        result.push(" AND (${sql_day(tz)}) BETWEEN $first AND $last")
     }
     let properties = trend_field(filters,"properties")
     if !properties.is_null() && (!properties.is_array() || properties.len()>32) { return .None }
@@ -249,10 +249,10 @@ priv fn hog_order(mut p: HogParser, sort: bool) -> Option<str> {
     .Some(std.text.join(parts,","))
 }
 
-priv fn hog_plan(query: std.json.Value, team: str, team_id: u64, today: i64) -> Option<HogPlan> {
+priv fn hog_plan(query: std.json.Value, team: str, team_id: u64, today: i64, tz: str) -> Option<HogPlan> {
     if !trend_empty(trend_field(query,"connectionId")) || trend_field(query,"sendRawQuery") == (.Bool { value:true }) { return .None }
     let tokens = hog_lex(trend_text(query,"query")) ?? return .None
-    let mask = hog_filters(query,team_id,today) ?? return .None
+    let mask = hog_filters(query,team_id,today,tz) ?? return .None
     let p = HogParser {tokens, values:trend_field(query,"values"), variables:trend_field(query,"variables"), mask, aliases:[], team_id}
     if !hog_eat(mut p,"SELECT") { return .None }
     let distinct = hog_eat(mut p,"DISTINCT")
@@ -349,13 +349,13 @@ priv fn hog_response(plan: HogPlan, raw: str) -> str {
 
 test "HogQLQuery rejects unknown syntax and never splices a value into SQL" {
     let query = std.json.Value.parse(r#"{"query":"select count(event) from events where event={e}","values":{"e":"clicky-3"}}"#)?
-    let plan = hog_plan(query,"demo",1,0) ?? fail std.Malformed { at: 0 }
+    let plan = hog_plan(query,"demo",1,0,"UTC") ?? fail std.Malformed { at: 0 }
     assert plan.sql.contains("team_id=unhex('64656d6f')")
     assert !plan.sql.contains("clicky-3")
     assert plan.sql.contains("LIMIT 101")
     for unsupported in ["select * from events","select count() from other","select count() from events; select 1","select event from events join events","select event from events settings max_threads=8"] {
         let obj = std.json.object()
         obj.push("query",.Str {value:unsupported.clone()})
-        assert hog_plan(obj.finish(),"demo",1,0) is .None
+        assert hog_plan(obj.finish(),"demo",1,0,"UTC") is .None
     }
 }

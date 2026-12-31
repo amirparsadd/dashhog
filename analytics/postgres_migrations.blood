@@ -17,7 +17,7 @@ priv fn pg_migrations() -> str {
     );
     DO $$upgrade$$
     BEGIN
-      IF EXISTS (SELECT 1 FROM schema_migrations WHERE version > 5) THEN
+      IF EXISTS (SELECT 1 FROM schema_migrations WHERE version > 6) THEN
           RAISE EXCEPTION 'database newer than server';
       END IF;
       IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 1) THEN
@@ -102,6 +102,10 @@ priv fn pg_migrations() -> str {
             created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
         );
         INSERT INTO schema_migrations(version) VALUES (5);
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 6) THEN
+        ALTER TABLE posthog_team ADD COLUMN week_start_day smallint NOT NULL DEFAULT 0;
+        INSERT INTO schema_migrations(version) VALUES (6);
       END IF;
     END $$upgrade$$;
     ${pg_key_schema()}

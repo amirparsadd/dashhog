@@ -144,17 +144,40 @@ priv fn sql_event(event: str, filters: std.json.Value) -> str {
     clause
 }
 
-// Capture normalizes timestamps to RFC3339 UTC. Use calendar days independently
-// of the ClickHouse host timezone. 40587 is the Unix epoch's modified Julian day.
-priv fn sql_day() -> str {
-    "toInt64(toModifiedJulianDay(substring(JSONExtractString(payload,'timestamp'),1,10))) - 40587"
+// Timezone names come from posthog_team.timezone (validated against
+// pg_timezone_names on PATCH); re-validate the charset before interpolating
+// as a SQL literal and fall back to UTC for anything unexpected.
+priv fn tz_literal(tz: str) -> str {
+    if tz.is_empty() || tz.len() > 64 { return "'UTC'" }
+    for i in 0..tz.len() {
+        let b = tz.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 47 || b == 45 || b == 43
+        if !ok { return "'UTC'" }
+    }
+    "'$tz'"
+}
+
+// Capture normalizes timestamps to RFC3339 UTC; bucket by the project
+// timezone's calendar date (upstream toTimeZone + truncate pattern), which
+// is DST-safe for day-granular math. 40587 is the epoch's modified Julian day.
+priv fn sql_day(tz: str) -> str {
+    let zone = tz_literal(tz)
+    "toInt64(toModifiedJulianDay(toDate(toTimeZone(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC'), $zone)))) - 40587"
+}
+
+test "project timezone literals are validated before interpolation" {
+    assert tz_literal("Asia/Tokyo") == "'Asia/Tokyo'"
+    assert tz_literal("UTC") == "'UTC'"
+    assert tz_literal("x'); DROP TABLE events; --") == "'UTC'"
+    assert tz_literal("") == "'UTC'"
+    assert sql_day("America/New_York").contains("toTimeZone")
 }
 
 priv fn sql_actor() -> str {
     "resolved_person_id"
 }
 
-priv fn daily_sql(plan: DailyPlan, team: str, index: u64, action_clause: str) -> str {
+priv fn daily_sql(plan: DailyPlan, team: str, index: u64, action_clause: str, tz: str) -> str {
     let series = plan.series[index]
     let math = trend_text(series, "math")
     let first = plan.first
@@ -175,7 +198,7 @@ priv fn daily_sql(plan: DailyPlan, team: str, index: u64, action_clause: str) ->
     } else {
         predicate.push(sql_event(trend_text(series, "event"), trend_field(series, "properties")))
     }
-    let day = sql_day()
+    let day = sql_day(tz)
     if plan.sticky {
         // StickinessQueryRunner._events_query: distinct actor/interval pairs,
         // intervals per actor, then the actor histogram. Intervals align to date_to.
@@ -236,7 +259,7 @@ priv fn grouped_counts(server: Server, plan: DailyPlan) -> GroupedCounts needs {
     }
     let resolved = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names }
     let parts: Vec<str> = []
-    for index in 0..resolved.series.len() { parts.push(daily_sql(resolved, team, index, clauses[index].clone())) }
+    for index in 0..resolved.series.len() { parts.push(daily_sql(resolved, team, index, clauses[index], server.tz)) }
     let statement = std.text.join(parts, " UNION ALL ")
     let rows = sql(server.db, "$statement FORMAT TabSeparatedRaw")?
     GroupedCounts { counts: decode_counts(rows, resolved.series.len(), day_slots(resolved))?, names: resolved.names.clone() }
