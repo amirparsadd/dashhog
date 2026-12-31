@@ -1,0 +1,139 @@
+namespace dashhog
+
+// The web editor sends repeated UUID fields and a JSON-encoded filters field.
+// A CSV-only PATCH has no other fields.
+priv struct CohortForm {
+    priv body: std.json.Value
+    priv csv: Option<str> = .None
+}
+
+priv fn cohort_form(req: Request) -> Option<CohortForm> {
+    let content = req.headers.get("content-type") ?? ""
+    if !std.text.ascii_lower_str(content).starts_with("multipart/form-data") {
+        return .Some(CohortForm { body: std.json.Value.parse(req.body) ?? .Null })
+    }
+    let boundary = ""
+    for param in content.split(";") {
+        let p = param.trim()
+        if p.starts_with("boundary=") {
+            boundary=p[9..].clone()
+            if boundary.len()>=2 && boundary.starts_with("\"") && boundary.ends_with("\"") {
+                boundary=boundary[1..boundary.len()-1].clone()
+            }
+        }
+    }
+    if boundary.is_empty() || boundary.len()>70 { return .None }
+    let parts = req.body.split("\r\n--$boundary")
+    if parts.len()<2 || parts.len()>1020 || !parts[0].starts_with("--$boundary\r\n") || parts[parts.len()-1].trim()!="--" { return .None }
+    let obj = std.json.object()
+    let ids: Vec<str> = []
+    let csv: Option<str> = .None
+    let seen: Vec<str> = []
+    for i in 0..parts.len()-1 {
+        let part = parts[i]
+        let end = part.find("\r\n\r\n") ?? return .None
+        let key = ""
+        for line in part[0..end].clone().split("\r\n") {
+            if !std.text.ascii_lower_str(line).starts_with("content-disposition:") { continue }
+            for attr in line.split(";") {
+                let a = attr.trim()
+                if a.starts_with("name=\"") && a.ends_with("\"") && a.len()>7 { key=a[6..a.len()-1].clone(); break }
+            }
+        }
+        let value = part[end+4..].clone()
+        if key=="_create_static_person_ids" { ids.push(value); continue }
+        if key.is_empty() || seen.contains(key) { return .None }
+        seen.push(key.clone())
+        if key=="csv" { csv=.Some(value) }
+        else if key=="name" || key=="description" { obj.push(key,.Str { value }) }
+        else if key=="is_static" || key=="deleted" || key=="filters" || key=="groups" {
+            obj.push(key,std.json.Value.parse(value) ?? return .None)
+        }
+    }
+    if !ids.is_empty() { obj.push("_create_static_person_ids",std.json.Value.parse(std.json.encode(ids)) ?? return .None) }
+    .Some(CohortForm { body: obj.finish(), csv })
+}
+
+priv struct CohortImport {
+    priv kind: str = ""
+    priv ids: Vec<str> = []
+}
+
+// posthog/api/cohort.py _parse_csv_ids. Keep only the selected column after
+// the first record. Scan ASCII delimiters at byte offsets to preserve UTF-8.
+priv fn cohort_csv(raw: [u8], mut error: str) -> Option<CohortImport> {
+    error="CSV file format is invalid. Please check your file format and try again."
+    let pos: u64 = 0
+    if raw.len()>=3 && raw[0]==239 && raw[1]==187 && raw[2]==191 { pos=3 }
+    let kind = ""
+    let selected: u64 = 0
+    let ids: Vec<str> = []
+    while pos<raw.len() {
+        if raw[pos]==0 { return .None }
+        if raw[pos]==13 || raw[pos]==10 { pos+=1; continue }
+        let column: u64 = 0
+        let filled: u64 = 0
+        let priority: u64 = 0
+        let value = ""
+        loop {
+            let quoted = pos<raw.len() && raw[pos]==34
+            if quoted { pos+=1 }
+            let start = pos
+            while pos<raw.len() {
+                let b = raw[pos]
+                if b==0 { return .None }
+                if quoted && b==34 {
+                    if pos+1>=raw.len() || raw[pos+1]!=34 { break }
+                    pos+=2
+                    continue
+                }
+                if !quoted && (b==44 || b==13 || b==10) { break }
+                pos+=1
+            }
+            if pos-start>131072 { return .None }
+            if kind.is_empty() || column==selected {
+                let cell = (std.text.from_utf8_slice(raw[start..pos]) ?? return .None).trim().clone()
+                if quoted { cell=cell.replace("\"\"","\"") }
+                if kind.is_empty() && !cell.is_empty() {
+                    filled+=1
+                    let header = std.text.ascii_lower_str(cell).replace(" ","").replace("\t","")
+                    let rank: u64 = if header=="person_id" || header=="person-id" || header=="person.id" { 3 }
+                        else if header=="distinct_id" || header=="distinct-id" { 2 }
+                        else if header=="email" || header=="e-mail" { 1 } else { 0 }
+                    if rank>priority { priority=rank; selected=column }
+                }
+                if column==0 || !kind.is_empty() { value=cell }
+            }
+            if quoted {
+                if pos==raw.len() { return .None }
+                pos+=1
+            }
+            if pos==raw.len() || raw[pos]==13 || raw[pos]==10 { break }
+            if raw[pos]!=44 { return .None }
+            column+=1
+            pos+=1
+        }
+        if kind.is_empty() {
+            if filled>1 && priority==0 {
+                error="Multi-column CSV must contain a person_id, Person.id, distinct_id, distinct-id or email column."
+                return .None
+            }
+            if filled<=1 && (selected!=0 || priority==2) { selected=0; priority=0 }
+            kind=if priority==3 { "person" } else if priority==1 { "email" } else { "distinct" }
+            if priority>0 { continue }
+        }
+        if !value.is_empty() {
+            if ids.len()>=1000000 {
+                error="CSV file has more than 1,000,000 rows. Split the file into smaller parts and upload them one at a time."
+                return .None
+            }
+            ids.push(value)
+        }
+    }
+    if ids.is_empty() {
+        error=if kind.is_empty() { "CSV file is empty. Please upload a CSV file with at least one row of data." }
+            else { "CSV file contains no valid person IDs, distinct IDs, or email addresses." }
+        return .None
+    }
+    .Some(CohortImport { kind, ids })
+}
