@@ -1,0 +1,135 @@
+name: DashHog CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5-alpine
+        env:
+          POSTGRES_PASSWORD: disposable-ci
+          POSTGRES_USER: ci
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -U ci" --health-interval 5s
+          --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood/blood.tar.gz
+          key: blood-0.0.26-linux-x86_64-48d85595
+      - name: Verify and install Blood 0.0.26
+        run: |
+          archive="$HOME/.cache/blood/blood.tar.gz"
+          mkdir -p "$(dirname "$archive")" "$RUNNER_TEMP/compiler"
+          if [[ ! -f "$archive" ]]; then
+            curl -fsSL --retry 4 https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o "$archive"
+          fi
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/compiler"
+          echo "$RUNNER_TEMP/compiler" >> "$GITHUB_PATH"
+      - name: Test, check and lint
+        working-directory: analytics
+        run: |
+          blood test
+          blood check
+          blood lint
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.0
+      - name: Check pinned upstream fixtures and inventory
+        run: |
+          npm ci --prefix verify --ignore-scripts
+          node verify/run.cjs
+          node verify/inventory.mjs
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17.0.17+10'
+      - name: Exercise base, redis, kafka and scaled
+        env:
+          PGUSER: ci
+          PGPASSWORD: disposable-ci
+          PGPORT: ${{ job.services.postgres.ports['5432'] }}
+        run: bash tooling/ci/stack.sh
+
+  website:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.0
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - run: npm ci
+      - run: npm run check:examples
+      - run: npm run build
+      - run: npm run check:links
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: inputs
+        run: |
+          key=$(git ls-tree HEAD -- web tooling/posthog brand verify/posthog.rev | sha256sum | cut -d' ' -f1)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: frontend
+        with:
+          path: build/frontend
+          key: frontend-linux-amd64-v1-${{ steps.inputs.outputs.key }}
+      - uses: actions/setup-node@v4
+        if: steps.frontend.outputs.cache-hit != 'true'
+        with:
+          node-version-file: web/.nvmrc
+      - uses: pnpm/action-setup@v4
+        if: steps.frontend.outputs.cache-hit != 'true'
+        with:
+          package_json_file: web/package.json
+      - uses: astral-sh/setup-uv@v6
+        if: steps.frontend.outputs.cache-hit != 'true'
+        with:
+          version: '0.8.22'
+      - name: Build frontend on cache miss
+        if: steps.frontend.outputs.cache-hit != 'true'
+        env:
+          TURBO_CONCURRENCY: '1'
+          GOMAXPROCS: '2'
+        run: bash tooling/posthog/build.sh
+      - name: Build and inspect local image
+        run: |
+          (cd build/frontend && sha256sum -c --quiet SHA256SUMS)
+          docker build -t dashhog:ci .
+          docker run --rm --entrypoint sh dashhog:ci -ec '
+            test "$(id -u)" != 0
+            test -s frontend/index.html
+            test -s frontend/standalone.html
+            test -s frontend/static/index.js
+            test -s frontend/static/LICENSE.posthog
+          '
