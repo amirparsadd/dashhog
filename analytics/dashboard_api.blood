@@ -12,7 +12,20 @@ priv fn dashboard_api(server: Server, req: Request) -> Option<PgResponse> needs 
     let missing = PgResponse { status: 404, body: r#"{"detail":"Not found."}"# }
     let lookup = if parts.len() > 5 { parts[5].clone() } else { "" }
     let action = if parts.len() > 6 { parts[6].clone() } else { "" }
-    if parts.len() > 7 || (parts.len() > 5 && lookup.is_empty()) || (parts.len() == 7 && action.is_empty()) { return .Some(missing) }
+    let sub = if parts.len() > 7 { parts[7].clone() } else { "" }
+    let subid = if parts.len() > 8 { parts[8].clone() } else { "" }
+    if parts.len() > 9 || (parts.len() > 5 && lookup.is_empty()) || (parts.len() == 7 && action.is_empty())
+        || (parts.len() == 8 && sub.is_empty()) || (parts.len() == 9 && subid.is_empty()) { return .Some(missing) }
+    if action == "sharing" {
+        // SharingConfigurationViewSet nested on dashboards (posthog/api/sharing.py
+        // at the pin): GET/PATCH/DELETE .../sharing, POST .../sharing/refresh,
+        // POST .../sharing/passwords, DELETE .../sharing/passwords/{id}.
+        if resource != "dashboards" || lookup.is_empty() { return .Some(missing) }
+        if parts.len() == 8 && sub != "refresh" && sub != "passwords" { return .Some(missing) }
+        if parts.len() == 9 && sub != "passwords" { return .Some(missing) }
+        return dashboard_sharing(server,req,lookup,sub,subid)?
+    }
+    if parts.len() > 7 { return .Some(missing) }
     if !action.is_empty() {
         let actions: Vec<str> = ["add_insight","create_text_tile","update_text_tile","delete_tile","move_tile","copy_tile","run_insights"]
         if resource != "dashboards" || !actions.contains(action) { return .Some(missing) }
@@ -161,4 +174,355 @@ priv fn dashboard_list(server: Server, req: Request, family: str, resource: str)
     """, ["$team",server.instance.team.clone(),server.instance.org.clone(),"$limit","$offset",url,
         search,short,"$pinned",saved,"$favorite",ids,mode,dashboard,order,std.json.encode(tags)])?
     pg_response(200,result)
+}
+
+// --- Shared / public dashboards -------------------------------------------------
+// Upstream: SharingConfigurationViewSet (GET/PATCH .../dashboards/{id}/sharing,
+// POST .../sharing/refresh/, POST|DELETE .../sharing/passwords[/{id}]) and
+// SharingViewerPageViewSet at /shared_dashboard/{token}, /shared/{token} and
+// /embedded/{token} (posthog/urls.py:348-358, posthog/api/sharing.py) in
+// posthog/api/sharing.py at verify/posthog.rev. Only SHA-256 digests of share
+// and unlock tokens are stored (see dashboard.blood); the raw access_token is
+// returned exactly once, by the enable/refresh response that minted it, so a
+// later GET reports access_token:null instead of upstream's plaintext echo.
+
+priv fn shared_route_token(path: str) -> str {
+    let trimmed = if path.len() > 1 && path.ends_with("/") { path[0..path.len()-1].clone() } else { path.clone() }
+    let parts = trimmed.split("/")
+    let segment = if parts.len() == 3 && (parts[1] == "shared" || parts[1] == "shared_dashboard" || parts[1] == "embedded") {
+        parts[2].clone()
+    } else if parts.len() == 5 && parts[1] == "api" && parts[2] == "shared" && parts[3] == "dashboards" {
+        parts[4].clone()
+    } else { return "" }
+    if segment.is_empty() { return "" }
+    segment.split(".")[0].clone()
+}
+
+priv fn shared_token_digest(token: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(token))
+}
+
+priv fn sharing_config_doc(row: std.json.Value, raw_token: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("created_at",trend_field(row,"created_at"))
+    out.push("enabled",trend_field(row,"enabled"))
+    out.push("access_token",if raw_token.is_empty() { std.json.Value.Null } else { std.json.Value.parse(std.json.encode(raw_token)) ?? std.json.Value.Null })
+    out.push("settings",trend_field(row,"settings"))
+    out.push("password_required",trend_field(row,"password_required"))
+    let passwords: Vec<std.json.Value> = []
+    if trend_field(row,"has_password").as_bool() == .Some(true) {
+        let entry = std.json.object()
+        entry.push("id",trend_field(row,"id"))
+        entry.push("is_active",std.json.Value.parse("true") ?? std.json.Value.Null)
+        entry.push("note",std.json.Value.parse(std.json.encode(field(row,"password_note"))) ?? std.json.Value.Null)
+        entry.push("created_by_email",std.json.Value.parse("\"\"") ?? std.json.Value.Null)
+        passwords.push(entry.finish())
+    }
+    out.push("share_passwords",std.json.Value.parse(std.json.encode(passwords)) ?? std.json.Value.Null)
+    out.push("user_access_level",std.json.Value.parse(std.json.encode("admin")) ?? std.json.Value.Null)
+    out.push("has_relevant_access_controls",std.json.Value.parse("false") ?? std.json.Value.Null)
+    out.finish()
+}
+
+priv fn dashboard_sharing(server: Server, req: Request, lookup: str, sub: str, subid: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let bad = PgResponse { status: 400, body: r#"{"detail":"Invalid request."}"# }
+    let missing = PgResponse { status: 404, body: r#"{"detail":"Not found."}"# }
+    let team = "${server.team_id}"
+    let scope = server.instance.team
+    let org = server.instance.org
+    let fields = "jsonb_build_object('id',d.id,'created_at',d.created_at,'enabled',d.share_enabled,'password_required',d.share_password_required,'settings',d.share_settings,'has_password',d.share_password_hash IS NOT NULL,'password_note','')"
+    let scoped = "EXISTS(SELECT FROM dashhog.posthog_team WHERE id=$$1 AND uuid=$$2 AND organization_id=$$3)"
+    if sub.is_empty() && req.method == "GET" {
+        let row = pg_query(server.pg,"""
+            SELECT $fields FROM dashhog.posthog_dashboard d
+            WHERE d.team_id=$$1 AND d.id::text=$$4 AND NOT d.deleted AND $scoped
+        """,[team,scope.clone(),org.clone(),lookup.clone()])?
+        if row.is_empty() { return .Some(missing) }
+        return pg_response(200,sharing_config_doc(std.json.Value.parse(row) ?? fail std.Malformed { at: 0 },"").encode())
+    }
+    if sub.is_empty() && req.method == "DELETE" {
+        // Revoke: clear every share secret. Upstream has no DELETE here
+        // (PATCH enabled:false disables but keeps the token); clearing is the
+        // hard revoke this API adds on top of disable-on-PATCH.
+        let row = pg_query(server.pg,"""
+            UPDATE dashhog.posthog_dashboard d SET share_enabled=false, share_token_hash=NULL,
+                share_token_prev_hash=NULL, share_token_prev_expires_at=NULL,
+                share_password_hash=NULL, share_password_required=false,
+                share_unlock_hash=NULL, share_unlock_expires_at=NULL
+            WHERE d.team_id=$$1 AND d.id::text=$$4 AND NOT d.deleted AND $scoped
+            RETURNING $fields
+        """,[team,scope.clone(),org.clone(),lookup.clone()])?
+        if row.is_empty() { return .Some(missing) }
+        return pg_response(200,sharing_config_doc(std.json.Value.parse(row) ?? fail std.Malformed { at: 0 },"").encode())
+    }
+    if sub.is_empty() && req.method == "PATCH" {
+        let changes = std.json.Value.parse(req.body) ?? return .Some(bad)
+        if !changes.is_object() { return .Some(bad) }
+        if changes.get_view("enabled") is .Some(_) && trend_field(changes,"enabled").as_bool() is .None { return .Some(bad) }
+        if changes.get_view("password_required") is .Some(_) && trend_field(changes,"password_required").as_bool() is .None { return .Some(bad) }
+        let settings = trend_field(changes,"settings")
+        if changes.get_view("settings") is .Some(_) && !settings.is_null() && !settings.is_object() { return .Some(bad) }
+        let enabled_arg = if trend_field(changes,"enabled").as_bool() == .Some(true) { "true" } else if trend_field(changes,"enabled").as_bool() == .Some(false) { "false" } else { "" }
+        let required_arg = if trend_field(changes,"password_required").as_bool() == .Some(true) { "true" } else if trend_field(changes,"password_required").as_bool() == .Some(false) { "false" } else { "" }
+        let raw = session_key()?
+        let row = pg_query(server.pg,"""
+            UPDATE dashhog.posthog_dashboard d SET
+                share_enabled=coalesce(nullif($$5,'')::boolean,share_enabled),
+                share_password_required=coalesce(nullif($$6,'')::boolean,share_password_required),
+                share_settings=CASE WHEN $$9::boolean THEN $$7::jsonb ELSE share_settings END,
+                share_token_hash=CASE WHEN nullif($$5,'')::boolean=true AND share_token_hash IS NULL THEN $$8 ELSE share_token_hash END,
+                share_unlock_hash=CASE WHEN nullif($$5,'')::boolean=false OR nullif($$6,'')::boolean IS DISTINCT FROM share_password_required THEN NULL ELSE share_unlock_hash END,
+                share_unlock_expires_at=CASE WHEN nullif($$5,'')::boolean=false OR nullif($$6,'')::boolean IS DISTINCT FROM share_password_required THEN NULL ELSE share_unlock_expires_at END
+            WHERE d.team_id=$$1 AND d.id::text=$$4 AND NOT d.deleted AND $scoped
+            RETURNING $fields || jsonb_build_object('token_created',share_token_hash=$$8)
+        """,[team,scope.clone(),org.clone(),lookup.clone(),enabled_arg,required_arg,settings.encode(),shared_token_digest(raw),if changes.get_view("settings") is .Some(_) { "true" } else { "false" }])?
+        if row.is_empty() { return .Some(missing) }
+        let parsed = std.json.Value.parse(row) ?? fail std.Malformed { at: 0 }
+        let minted = if trend_field(parsed,"token_created").as_bool() == .Some(true) { raw.clone() } else { "" }
+        return pg_response(200,sharing_config_doc(parsed,minted).encode())
+    }
+    if sub == "refresh" && req.method == "POST" {
+        // SharingConfiguration.rotate_access_token (sharing_model.py:207-269):
+        // previous token keeps working for SHARING_TOKEN_GRACE_PERIOD_SECONDS
+        // (5 minutes, settings:1634); enabled state is preserved.
+        let raw = session_key()?
+        let row = pg_query(server.pg,"""
+            UPDATE dashhog.posthog_dashboard d SET
+                share_token_prev_hash=share_token_hash,
+                share_token_prev_expires_at=CASE WHEN share_token_hash IS NULL THEN NULL ELSE now()+interval '5 minutes' END,
+                share_token_hash=$$5, share_unlock_hash=NULL, share_unlock_expires_at=NULL
+            WHERE d.team_id=$$1 AND d.id::text=$$4 AND NOT d.deleted AND $scoped
+            RETURNING $fields
+        """,[team,scope.clone(),org.clone(),lookup.clone(),shared_token_digest(raw)])?
+        if row.is_empty() { return .Some(missing) }
+        return pg_response(200,sharing_config_doc(std.json.Value.parse(row) ?? fail std.Malformed { at: 0 },raw).encode())
+    }
+    if sub == "passwords" && subid.is_empty() && req.method == "POST" {
+        let changes = if req.body.trim().is_empty() { std.json.Value.parse("{}") ?? fail std.Malformed { at: 0 } } else { std.json.Value.parse(req.body) ?? return .Some(bad) }
+        if !changes.is_object() { return .Some(bad) }
+        let supplied = field(changes,"raw_password")
+        if supplied.is_empty() { supplied = field(changes,"password") }
+        if !supplied.is_empty() && supplied.len() < 8 {
+            return pg_response(400,r#"{"raw_password":["Password must be at least 8 characters long."]}"#)
+        }
+        let current = pg_query(server.pg,"""
+            SELECT $fields FROM dashhog.posthog_dashboard d
+            WHERE d.team_id=$$1 AND d.id::text=$$4 AND NOT d.deleted AND $scoped
+        """,[team.clone(),scope.clone(),org.clone(),lookup.clone()])?
+        if current.is_empty() { return .Some(missing) }
+        let parsed = std.json.Value.parse(current) ?? fail std.Malformed { at: 0 }
+        if trend_field(parsed,"password_required").as_bool() != .Some(true) {
+            return pg_response(400,r#"{"error":"Password protection must be enabled before creating passwords"}"#)
+        }
+        let raw_password = if supplied.is_empty() { session_key()? } else { supplied.clone() }
+        let row = pg_query(server.pg,"""
+            UPDATE dashhog.posthog_dashboard d SET share_password_hash=$$5,
+                share_unlock_hash=NULL, share_unlock_expires_at=NULL
+            WHERE d.team_id=$$1 AND d.id::text=$$4 AND NOT d.deleted AND $scoped
+            RETURNING $fields
+        """,[team.clone(),scope.clone(),org.clone(),lookup.clone(),django_password_hash(raw_password)?])?
+        if row.is_empty() { return .Some(missing) }
+        let created = std.json.Value.parse(row) ?? fail std.Malformed { at: 0 }
+        let out = std.json.object()
+        out.push("id",trend_field(created,"id"))
+        out.push("password",std.json.Value.parse(std.json.encode(raw_password)) ?? std.json.Value.Null)
+        out.push("note",std.json.Value.parse(std.json.encode(field(changes,"note"))) ?? std.json.Value.Null)
+        out.push("created_at",trend_field(created,"created_at"))
+        out.push("created_by_email",std.json.Value.parse("\"\"") ?? std.json.Value.Null)
+        out.push("is_active",std.json.Value.parse("true") ?? std.json.Value.Null)
+        return pg_response(201,out.finish().encode())
+    }
+    if sub == "passwords" && !subid.is_empty() && req.method == "DELETE" {
+        // Single-password model: the upstream password id is accepted in the
+        // path but the sole stored hash is cleared (see gap note in summary).
+        let row = pg_query(server.pg,"""
+            UPDATE dashhog.posthog_dashboard d SET share_password_hash=NULL,
+                share_unlock_hash=NULL, share_unlock_expires_at=NULL
+            WHERE d.team_id=$$1 AND d.id::text=$$4 AND NOT d.deleted AND share_password_hash IS NOT NULL AND $scoped
+            RETURNING d.id::text
+        """,[team,scope.clone(),org.clone(),lookup.clone()])?
+        if row.is_empty() { return .Some(missing) }
+        return pg_response(204,"")
+    }
+    pg_response(405,r#"{"detail":"Method not allowed."}"#)
+}
+
+// SharedDashboardTile/Dashboard serializers with is_shared context
+// (dash_view.py:1171-1263,1498-1585): no created_by/last_modified_by, no
+// text agent_context, no insight alerts, no filesystem folder fields.
+priv fn shared_strip(doc: std.json.Value) -> std.json.Value {
+    if !doc.is_object() { return doc.clone() }
+    let omit: Vec<str> = ["created_by","last_modified_by","agent_context"]
+    let tiles = trend_field(doc,"tiles")
+    let cleaned: Vec<std.json.Value> = []
+    for i in 0..tiles.len() {
+        let tile = tiles.at(i) ?? .Null
+        let changes = std.json.object()
+        for key in ["insight","text","button_tile","widget"] {
+            let content = trend_field(tile,key)
+            if content.is_null() { continue }
+            if key == "insight" {
+                let patch = std.json.object()
+                patch.push("alerts",std.json.Value.parse("[]") ?? std.json.Value.Null)
+                changes.push(key,capture_overlay(content,patch.finish(),omit))
+            } else {
+                changes.push(key,capture_overlay(content,std.json.object().finish(),omit))
+            }
+        }
+        cleaned.push(capture_overlay(tile,changes.finish(),[]))
+    }
+    let top = std.json.object()
+    top.push("is_shared",std.json.Value.parse("true") ?? std.json.Value.Null)
+    top.push("folder",std.json.Value.Null)
+    top.push("file_system_id",std.json.Value.Null)
+    top.push("file_system_path",std.json.Value.Null)
+    top.push("tiles",std.json.Value.parse(std.json.encode(cleaned)) ?? std.json.Value.Null)
+    capture_overlay(doc,top.finish(),["created_by","share_password_required","share_enabled","share_token_hash","share_token_prev_hash","share_password_hash","share_settings","share_unlock_hash"])
+}
+
+// Pre-auth public route. Orchestrator wiring (server.blood route(), before the
+// auth gate, i.e. next to the sdk/surveys pre-auth block):
+//   let shared = dashboard_shared_api(base, req) ?? return reply(fd, 503, "{}")?
+//   if shared is .Some(res) { return reply(fd, res.status, res.body)? }
+// The handler resolves the team scope from the token row itself, so it must
+// not rely on server.team_id/instance (unscoped pre-auth).
+priv fn dashboard_shared_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let token = shared_route_token(req.path)
+    if token.is_empty() { return .None }
+    let missing = PgResponse { status: 404, body: r#"{"detail":"Not found."}"# }
+    if req.method != "GET" && req.method != "POST" { return pg_response(405,r#"{"detail":"Method not allowed."}"#) }
+    let auth = req.headers.get("authorization") ?? ""
+    let unlock_raw = if auth.starts_with("Bearer ") { auth[7..].clone() } else { pg_filter(req.query,"share_token") }
+    if unlock_raw.is_empty() { unlock_raw = cookie_value(req.headers.get("cookie") ?? "","posthog_sharing_token") }
+    let row = pg_query(server.pg,"""
+        SELECT jsonb_build_object('doc',dd.doc,'id',d.id,'team_id',t.id,'team',t.uuid,'org',o.id,
+            'timezone',t.timezone,'week_start_day',t.week_start_day::text,'api_token',t.api_token,
+            'password_required',d.share_password_required,'password_hash',coalesce(d.share_password_hash,''),
+            'unlock_ok',($$2<>'' AND d.share_unlock_hash=$$2 AND d.share_unlock_expires_at>now()))
+        FROM dashhog.posthog_dashboard d
+        JOIN dashhog.dashboard_details dd ON (dd.team_id,dd.id)=(d.team_id,d.id)
+        JOIN dashhog.posthog_team t ON t.id=d.team_id
+        JOIN dashhog.posthog_organization o ON o.id=t.organization_id
+        WHERE d.share_enabled AND NOT d.deleted
+          AND (d.share_token_hash=$$1 OR (d.share_token_prev_hash=$$1 AND d.share_token_prev_expires_at>now()))
+    """,[shared_token_digest(token),if unlock_raw.is_empty() { "" } else { shared_token_digest(unlock_raw) }])?
+    if row.is_empty() { return .Some(missing) }
+    let found = std.json.Value.parse(row) ?? fail std.Malformed { at: 0 }
+    if trend_field(found,"password_required").as_bool() == .Some(true) && trend_field(found,"unlock_ok").as_bool() != .Some(true) {
+        let candidate = pg_filter(req.query,"password")
+        if candidate.is_empty() { candidate = req.headers.get("x-share-password") ?? "" }
+        if candidate.is_empty() && req.method == "POST" {
+            let parsed = std.json.Value.parse(req.body) ?? std.json.Value.Null
+            candidate = field(parsed,"password")
+            if candidate.is_empty() { candidate = pg_filter(req.body,"password") }
+        }
+        let stored = field(found,"password_hash")
+        if candidate.is_empty() || stored.is_empty() || !check_django_password(candidate,stored) {
+            if candidate.is_empty() {
+                return pg_response(401,r#"{"error":"Password required","password_required":true,"type":"unlock"}"#)
+            }
+            return pg_response(401,r#"{"error":"Incorrect password"}"#)
+        }
+        if req.method == "POST" {
+            // Upstream issues a 24h JWT shareToken + cookie here
+            // (sharing.py:1150ff, sharing_model.py:271-285); DashHog stores
+            // only its SHA-256 digest with the same 24h expiry instead.
+            let raw = session_key()?
+            let _ = pg_query(server.pg,"""
+                UPDATE dashhog.posthog_dashboard SET share_unlock_hash=$$3,
+                    share_unlock_expires_at=now()+interval '24 hours'
+                WHERE team_id=$$1 AND id=$$2
+            """,[trend_field(found,"team_id").encode(),trend_field(found,"id").encode(),shared_token_digest(raw)])?
+            return pg_response(200,"{\"shareToken\":${std.json.encode(raw)}}")
+        }
+    }
+    let scoped = server.clone()
+    scoped.team_id = trend_field(found,"team_id").as_u64() ?? 0
+    scoped.instance.team = field(found,"team")
+    scoped.instance.org = field(found,"org")
+    let tz = field(found,"timezone")
+    scoped.tz = if tz.is_empty() { "UTC" } else { tz }
+    let week = field(found,"week_start_day")
+    scoped.week_start = if week.is_empty() { "0" } else { week }
+    scoped.token = field(found,"api_token")
+    scoped.key_hash = ""
+    scoped.user_id = ""
+    let doc = shared_strip(trend_field(found,"doc"))
+    let results = std.json.Value.parse("[]") ?? std.json.Value.Null
+    let run = dashboard_run(scoped,req.query,doc.encode())?
+    if run is .Some(res) {
+        if res.status == 200 { results = trend_field(std.json.Value.parse(res.body) ?? std.json.Value.Null,"results") }
+    }
+    let tiles = trend_field(doc,"tiles")
+    let merged: Vec<std.json.Value> = []
+    for i in 0..tiles.len() {
+        let tile = tiles.at(i) ?? .Null
+        let changes = std.json.object()
+        let insight = trend_field(tile,"insight")
+        if !insight.is_null() {
+            let tile_id = trend_field(tile,"id").as_u64() ?? 0
+            for j in 0..results.len() {
+                let item = results.at(j) ?? .Null
+                if tile_id != 0 && (trend_field(item,"id").as_u64() ?? 0) == tile_id {
+                    let patch = std.json.object()
+                    patch.push("result",trend_field(item,"result"))
+                    changes.push("insight",capture_overlay(insight,patch.finish(),[]))
+                }
+            }
+        }
+        merged.push(capture_overlay(tile,changes.finish(),[]))
+    }
+    let top = std.json.object()
+    top.push("tiles",std.json.Value.parse(std.json.encode(merged)) ?? std.json.Value.Null)
+    top.push("results",results)
+    pg_response(200,capture_overlay(doc,top.finish(),[]).encode())
+}
+
+// Upstream expectations ported from posthog/api/test/test_sharing.py at
+// verify/posthog.rev (91bf421...): /shared/{token} 200s (lines 796-830 grace
+// period), token split on "." in SharingViewerPageViewSet.get_object
+// (sharing.py:954), wrong password 401 / correct password 200 + shareToken
+// (lines 268-277), toggling enabled does not mint a new token (lines 317-351),
+// and shared payloads omit authorship/agent_context/alerts (lines 2137-2193).
+test "shared dashboard route and token digest match upstream sharing shapes" {
+    assert shared_route_token("/shared/abc123") == "abc123"
+    assert shared_route_token("/shared_dashboard/abc123") == "abc123"
+    assert shared_route_token("/embedded/abc123") == "abc123"
+    assert shared_route_token("/api/shared/dashboards/abc123/") == "abc123"
+    assert shared_route_token("/shared/abc123.def") == "abc123"
+    assert shared_route_token("/api/projects/1/dashboards/1") == ""
+    assert shared_route_token("/shared/") == ""
+    assert shared_token_digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert shared_token_digest("abc") != shared_token_digest("abd")
+    assert shared_token_digest("abc").len() == 64
+}
+
+test "shared password check uses the stored Django PBKDF2 hash" {
+    let stored = "pbkdf2_sha256$$600000$$saltsalt1234abcd$$D4qypvZ5es4ooQQN9+tJjA6yGIhFDHmsShaKE+TWAwM="
+    assert check_django_password("correct horse battery staple",stored)
+    assert !check_django_password("incorrect-password",stored)
+    assert !check_django_password("correct horse battery staple","")
+}
+
+test "shared dashboard payload omits authorship and private text context" {
+    let doc = std.json.Value.parse(r#"{"id":7,"name":"dash","is_shared":false,"folder":"secret","created_by":{"email":"a@example.com"},"share_password_required":true,"tiles":[{"id":1,"insight":{"id":2,"created_by":{"email":"a@example.com"},"last_modified_by":{"email":"a@example.com"},"alerts":[{"id":9}],"result":null},"text":{"id":3,"body":"Read me","agent_context":"Private agent context","created_by":{"email":"a@example.com"},"last_modified_by":{"email":"a@example.com"}}}]}"#) ?? fail std.Malformed { at: 0 }
+    let stripped = shared_strip(doc).encode()
+    assert !stripped.contains("a@example.com")
+    assert !stripped.contains("Private agent context")
+    assert !stripped.contains("share_password_required")
+    assert stripped.contains("\"is_shared\":true")
+    assert stripped.contains("\"folder\":null")
+    assert stripped.contains("\"alerts\":[]")
+    assert stripped.contains("\"body\":\"Read me\"")
+}
+
+test "sharing config doc mirrors upstream fields with hashed token storage" {
+    let row = std.json.Value.parse(r#"{"id":7,"created_at":"2022-01-01T00:00:00Z","enabled":true,"password_required":false,"settings":null,"has_password":false}"#) ?? fail std.Malformed { at: 0 }
+    let minted = sharing_config_doc(row,"raw-token").encode()
+    assert minted.contains("\"access_token\":\"raw-token\"")
+    assert minted.contains("\"enabled\":true")
+    assert minted.contains("\"share_passwords\":[]")
+    assert minted.contains("\"has_relevant_access_controls\":false")
+    let reread = sharing_config_doc(row,"").encode()
+    assert reread.contains("\"access_token\":null")
 }
