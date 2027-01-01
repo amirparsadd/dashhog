@@ -1,0 +1,366 @@
+namespace dashhog
+
+// Pipeline destinations parity-v1: stored-config CRUD only. Plugin archive
+// download/install-from-url, source files, check_for_updates/upgrade,
+// plugin-server capability sync, activity logging and actual event delivery
+// are intentionally OUT of scope; rows store the submitted config verbatim.
+//
+// Upstream registration: products/cdp/backend/routes.py:20-25 registers
+// pipeline_destination_configs on the projects router and :45-50 registers
+// pipeline_destinations on the organizations router, so the wire paths are
+//   /api/organizations/{organization_id}/pipeline_destinations/
+//   /api/projects/{team_id}/pipeline_destination_configs/
+// (upstream tests address org routes as /api/organizations/@current/plugins/
+// and project routes with the team id segment; see
+// products/cdp/backend/api/test/test_plugin.py).
+// The DashHog scaffold also accepts the /api/environments/1/ alias for the
+// project-scoped configs route, and server.blood/.already resolved the org
+// segment into server.instance.org before dispatch (the org prefix is not
+// rewritten the way nested project prefixes are).
+//
+// ViewSets: PipelineDestinationsViewSet (PluginViewSet subclass filtering
+// Plugin.capabilities.methods to onEvent/composeWebhook,
+// products/cdp/backend/api/plugin.py:956-963) and
+// PipelineDestinationsConfigsViewSet (PluginConfigViewSet subclass with the
+// same plugin-capability filter, plugin.py:965-975). PluginSerializer
+// fields are plugin.py:286-303 (no created_at/updated_at in the output) with
+// get_url stripping ?private_token (plugin.py:323-326) and
+// organization_name falling back to "posthog-inline" (plugin.py:337-342).
+// PluginConfigSerializer fields are plugin.py:640-660; get_config masks
+// secret fields parsed from the plugin config_schema with
+// SECRET_FIELD_VALUE (plugin.py:60, 675-703) and plugin_info is included
+// only on non-list actions (plugin.py:717-722). PluginConfigViewSet.destroy
+// only disables the config and returns 204 (plugin.py:786-795), and the
+// PATCH rearrange action reorders enabled configs from an {"orders": {...}}
+// body (plugin.py:797-813).
+//
+// Parity-v1 divergences: our destination table is destination-only, so the
+// upstream capabilities-methods queryset filter is satisfied by
+// construction and capabilities are stored verbatim; installing from a URL
+// (archive download, plugin.json capability derivation, duplicate-url
+// rejection) is not performed, but a non-source create still requires a url
+// (400 instead of upstream's plugin install from that url); global-plugin
+// management permission is not re-checked (central auth + org-admin write
+// gate in server.blood still apply); latest_tag is stored verbatim and
+// hog_function_migration_available is always false (no migrator registry);
+// the source/check_for_updates/upgrade/repository/activity/funnel of
+// frontend+migrate config actions are deferred (404); config DELETE of a
+// missing row is 404 (upstream .get raises). Secret masking follows the
+// upstream truthiness rule only for non-empty strings.
+
+priv fn pipeline_dest_type_valid(t: str) -> bool {
+    t=="local" || t=="custom" || t=="repository" || t=="source" || t=="inline"
+}
+
+priv fn pipeline_dest_valid(body: std.json.Value, creating: bool) -> bool {
+    if body.get_view("plugin_type") is .Some(v) && !v.is_null() {
+        if !v.is_str() || !pipeline_dest_type_valid(field(body,"plugin_type")) { return false }
+    }
+    if body.get_view("name") is .Some(v) && !v.is_null() {
+        if !v.is_str() || field(body,"name").len()>200 { return false }
+    }
+    if body.get_view("description") is .Some(v) && !v.is_null() && !v.is_str() { return false }
+    if body.get_view("url") is .Some(v) && !v.is_null() {
+        if !v.is_str() || field(body,"url").len()>800 || field(body,"url").is_empty() { return false }
+    }
+    if body.get_view("icon") is .Some(v) && !v.is_null() {
+        if !v.is_str() || field(body,"icon").len()>800 { return false }
+    }
+    if body.get_view("tag") is .Some(v) && !v.is_null() {
+        if !v.is_str() || field(body,"tag").len()>200 { return false }
+    }
+    if body.get_view("is_global") is .Some(v) && v.as_bool() is .None { return false }
+    if body.get_view("config_schema") is .Some(v) && !v.is_null() && !v.is_object() && !v.is_array() { return false }
+    if body.get_view("capabilities") is .Some(v) && !v.is_null() && !v.is_object() { return false }
+    if body.get_view("metrics") is .Some(v) && !v.is_null() && !v.is_object() { return false }
+    if body.get_view("public_jobs") is .Some(v) && !v.is_null() && !v.is_object() { return false }
+    if creating && field(body,"plugin_type")!="source" {
+        if body.get_view("url") is .None { return false }
+        let url = trend_field(body,"url")
+        if url.is_null() || !url.is_str() { return false }
+    }
+    true
+}
+
+priv fn pipeline_config_valid(body: std.json.Value, creating: bool) -> bool {
+    if body.get_view("enabled") is .Some(v) && v.as_bool() is .None { return false }
+    if body.get_view("deleted") is .Some(v) && v.as_bool() is .None { return false }
+    if body.get_view("name") is .Some(v) && !v.is_null() {
+        if !v.is_str() || field(body,"name").len()>400 { return false }
+    }
+    if body.get_view("description") is .Some(v) && !v.is_null() {
+        if !v.is_str() || field(body,"description").len()>1000 { return false }
+    }
+    if body.get_view("config") is .Some(v) && !v.is_null() && !v.is_object() { return false }
+    if body.get_view("order") is .Some(v) && !v.is_null() && v.as_u64() is .None { return false }
+    if creating {
+        let plugin = trend_field(body,"plugin").as_u64() ?? return false
+        if plugin==0 { return false }
+        if trend_field(body,"order").as_u64() is .None { return false }
+    }
+    true
+}
+
+test "pipeline destination validators mirror upstream serializer constraints" {
+    assert pipeline_dest_type_valid("source")
+    assert pipeline_dest_type_valid("repository")
+    assert !pipeline_dest_type_valid("bogus")
+    let ok = std.json.Value.parse(r#"{"url":"https://example.com/repo","capabilities":{"methods":["onEvent"]}}"#)?
+    assert pipeline_dest_valid(ok, true)
+    let no_url = std.json.Value.parse(r#"{"name":"x"}"#)?
+    assert !pipeline_dest_valid(no_url, true)
+    assert pipeline_dest_valid(no_url, false)
+    let bad_type = std.json.Value.parse(r#"{"url":"u","plugin_type":"nope"}"#)?
+    assert !pipeline_dest_valid(bad_type, true)
+    let cfg = std.json.Value.parse(r#"{"plugin":3,"order":1,"config":{"k":"v"}}"#)?
+    assert pipeline_config_valid(cfg, true)
+    let cfg_bad = std.json.Value.parse(r#"{"config":{}}"#)?
+    assert !pipeline_config_valid(cfg_bad, true)
+    assert pipeline_config_valid(cfg_bad, false)
+}
+
+// @migrate
+priv fn pipeline_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_pipeline_destination (
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            organization_id uuid NOT NULL REFERENCES posthog_organization ON DELETE CASCADE,
+            data jsonb NOT NULL DEFAULT '{}',
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(organization_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS pipeline_destination_org ON posthog_pipeline_destination(organization_id,id);
+        CREATE TABLE IF NOT EXISTS posthog_pipeline_destination_config (
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            plugin_id bigint NOT NULL REFERENCES posthog_pipeline_destination ON DELETE CASCADE,
+            data jsonb NOT NULL DEFAULT '{}',
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(team_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS pipeline_destination_config_team ON posthog_pipeline_destination_config(team_id,id);
+        CREATE INDEX IF NOT EXISTS pipeline_destination_config_plugin ON posthog_pipeline_destination_config(plugin_id);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn pipeline_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()>=5 && parts[1]=="api" && parts[2]=="organizations" && !parts[3].is_empty() && parts[4]=="pipeline_destinations" {
+        return pipeline_destinations_api(server, req, parts)?
+    }
+    if parts.len()>=5 && parts[1]=="api" && (parts[2]=="projects" || parts[2]=="environments") && parts[3]=="1" && parts[4]=="pipeline_destination_configs" {
+        return pipeline_destination_configs_api(server, req, parts)?
+    }
+    .None
+}
+
+priv fn pipeline_destinations_api(server: Server, req: Request, parts: Vec<str>) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let bad = pg_response(400, r#"{"detail":"Invalid request."}"#)
+    let not_found = pg_response(404, r#"{"detail":"Not found."}"#)
+    let org = server.instance.org.clone()
+    if (try std.Uuid.parse(org)) is .Err(_) { return not_found }
+    let org_name_sql = "coalesce((SELECT name FROM dashhog.posthog_organization WHERE id='${org}'::uuid),'posthog-inline')"
+    let doc = "(data-'id'-'organization_id'-'organization_name'-'hog_function_migration_available'-'latest_tag'-'url') || jsonb_build_object('id',id,'organization_id',organization_id::text,'organization_name',$org_name_sql,'hog_function_migration_available',false,'latest_tag',data->'latest_tag','url',CASE WHEN data->>'url' IS NULL THEN NULL ELSE split_part(data->>'url','?',1) END)"
+    let visible = "(organization_id=$$1::uuid OR coalesce((data->>'is_global')::boolean,false)=true)"
+    let method = req.method
+    let action = if parts.len()==6 { parts[5].clone() } else { "" }
+    if parts.len()>6 { return not_found }
+    // PluginViewSet.unused: ids of destination plugins with no enabled
+    // config in this organization (plugin.py PluginViewSet.unused).
+    if action=="unused" {
+        if method!="GET" { return pg_response(405, r#"{"detail":"Method not allowed."}"#) }
+        let row = pg_query(server.pg, """
+            SELECT coalesce(jsonb_agg(d.id ORDER BY d.id),'[]'::jsonb)::text
+            FROM dashhog.posthog_pipeline_destination d
+            WHERE (d.organization_id=$$1::uuid OR coalesce((d.data->>'is_global')::boolean,false)=true)
+              AND NOT EXISTS (
+                  SELECT 1 FROM dashhog.posthog_pipeline_destination_config c
+                  JOIN dashhog.posthog_team t ON t.id=c.team_id
+                  WHERE c.plugin_id=d.id AND t.organization_id=$$1::uuid
+                    AND coalesce((c.data->>'enabled')::boolean,false)=true)
+        """, [org.clone()])?
+        return pg_response(200, if row.is_empty() { "[]" } else { row })
+    }
+    if !action.is_empty() && action!="unused" {
+        // Named non-CRUD actions (repository/exports_unsubscribe_configs/
+        // activity on the list, source/upgrade/... on a detail) are
+        // deferred in parity-v1; unknown non-numeric segments are 404 too.
+        if (std.text.parse_u64(action) ?? 0)==0 { return not_found }
+    }
+    let pk = action
+    if !pk.is_empty() {
+        let parsed = std.text.parse_u64(pk) ?? return not_found
+        if parsed==0 || parsed>9223372036854775807 { return not_found }
+    }
+    if method=="GET" && pk.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit==0 || limit>2147483647 || offset>2147483647 { return pg_response(400,"{}") }
+        let row = pg_query(server.pg, """
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_pipeline_destination WHERE $visible),'next',null,'previous',null,
+                'results',coalesce(jsonb_agg($doc ORDER BY id),'[]'))
+            FROM (SELECT *,row_number() OVER (ORDER BY id) rn FROM dashhog.posthog_pipeline_destination WHERE $visible) s
+            WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+        """, [org.clone(),"$offset","$limit"])?
+        return pg_response(200,row)
+    }
+    if method=="GET" && !pk.is_empty() {
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_pipeline_destination WHERE $visible AND id=$$2::bigint", [org.clone(),pk])?
+        if row.is_empty() { return not_found }
+        return pg_response(200,row)
+    }
+    if method=="POST" && pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() || !pipeline_dest_valid(body, true) { return bad }
+        let created_id = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_pipeline_destination(organization_id,data)
+            VALUES($$1::uuid, ('{"plugin_type":null,"name":null,"description":null,"url":null,"icon":null,"config_schema":{},"tag":null,"is_global":false,"capabilities":{},"metrics":{},"public_jobs":{}}'::jsonb
+                || ($$2::jsonb-'id'-'organization_id'-'organization_name'-'latest_tag'-'hog_function_migration_available')))
+            RETURNING id::text
+        """, [org.clone(),body.encode()])?
+        if created_id.is_empty() { return bad }
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_pipeline_destination WHERE organization_id=$$1::uuid AND id=$$2::bigint", [org.clone(),created_id])?
+        return pg_response(201,row)
+    }
+    if (method=="PATCH" || method=="PUT") && !pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() || !pipeline_dest_valid(body, false) { return bad }
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_pipeline_destination
+            SET data=data||($$3::jsonb-'id'-'organization_id'-'organization_name'-'latest_tag'-'hog_function_migration_available'), updated_at=now()
+            WHERE organization_id=$$1::uuid AND id=$$2::bigint
+            RETURNING $doc
+        """, [org.clone(),pk,body.encode()])?
+        if row.is_empty() { return not_found }
+        return pg_response(200,row)
+    }
+    if method=="DELETE" && !pk.is_empty() {
+        let flag = pg_query(server.pg, "SELECT coalesce((data->>'is_global')::boolean,false)::text FROM dashhog.posthog_pipeline_destination WHERE organization_id=$$1::uuid AND id=$$2::bigint", [org.clone(),pk.clone()])?
+        if flag.is_empty() { return not_found }
+        if flag=="true" { return pg_response(400, r#"{"detail":"This plugin is marked as global! Make it local before uninstallation"}"#) }
+        let row = pg_query(server.pg, "DELETE FROM dashhog.posthog_pipeline_destination WHERE organization_id=$$1::uuid AND id=$$2::bigint RETURNING id::text", [org.clone(),pk])?
+        if row.is_empty() { return not_found }
+        return pg_response(204,"")
+    }
+    pg_response(405, r#"{"detail":"Method not allowed."}"#)
+}
+
+priv fn pipeline_destination_configs_api(server: Server, req: Request, parts: Vec<str>) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let bad = pg_response(400, r#"{"detail":"Invalid request."}"#)
+    let not_found = pg_response(404, r#"{"detail":"Not found."}"#)
+    let org = server.instance.org.clone()
+    if (try std.Uuid.parse(org)) is .Err(_) { return not_found }
+    let team = "${server.team_id}"
+    let method = req.method
+    if parts.len()>6 { return not_found }
+    let org_name_sql = "coalesce((SELECT name FROM dashhog.posthog_organization WHERE id='${org}'::uuid),'posthog-inline')"
+    let dest_part = "(pdata-'id'-'organization_id'-'organization_name'-'hog_function_migration_available'-'latest_tag'-'url') || jsonb_build_object('id',pid,'organization_id',porg::text,'organization_name',$org_name_sql,'hog_function_migration_available',false,'latest_tag',pdata->'latest_tag','url',CASE WHEN pdata->>'url' IS NULL THEN NULL ELSE split_part(pdata->>'url','?',1) END)"
+    let secret_keys = "coalesce(CASE WHEN jsonb_typeof(pdata->'config_schema')='array' THEN (SELECT array_agg(x->>'key') FROM jsonb_array_elements(pdata->'config_schema') x WHERE coalesce((x->>'secret')::boolean,false)) WHEN jsonb_typeof(pdata->'config_schema')='object' THEN (SELECT array_agg(x.key) FROM jsonb_each(pdata->'config_schema') x WHERE coalesce((x.value->>'secret')::boolean,false)) ELSE NULL END,ARRAY[]::text[])"
+    let masked_config = "(SELECT coalesce(jsonb_object_agg(e.key,CASE WHEN jsonb_typeof(e.value)='string' AND e.value<>'\"\"'::jsonb AND e.key=ANY($secret_keys) THEN '\"**************** POSTHOG SECRET FIELD ****************\"'::jsonb ELSE e.value END),'{}'::jsonb) FROM jsonb_each(coalesce(cdata->'config','{}'::jsonb)) e)"
+    let cts = "to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
+    let uts = "to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
+    let pick = "FROM dashhog.posthog_pipeline_destination_config c JOIN dashhog.posthog_pipeline_destination p ON p.id=c.plugin_id"
+    let cols = "SELECT c.id cid,c.plugin_id plugin_id,c.team_id team_id,c.data cdata,p.data pdata,p.id pid,p.organization_id porg,c.created_at created_at,c.updated_at updated_at $pick"
+    let doc_head = "(cdata-'id'-'team_id'-'plugin'-'error'-'plugin_info'-'created_at'-'updated_at'-'config') || jsonb_build_object('id',cid,'team_id',team_id,'plugin',plugin_id,'error',null,'created_at',$cts,'updated_at',$uts,'plugin_info',"
+    let doc_tail = ",'config',$masked_config,'name',coalesce(nullif(cdata->'name','null'::jsonb),nullif(pdata->'name','null'::jsonb)),'description',coalesce(nullif(cdata->'description','null'::jsonb),nullif(pdata->'description','null'::jsonb)))"
+    let action = if parts.len()==6 { parts[5].clone() } else { "" }
+    // PATCH rearrange (PluginConfigViewSet.rearrange): {"orders": {"<id>": <order>}}
+    // reorders enabled configs of this team only.
+    if action=="rearrange" {
+        if method!="PATCH" { return pg_response(405, r#"{"detail":"Method not allowed."}"#) }
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() { return bad }
+        let orders = trend_field(body,"orders")
+        if !orders.is_object() { return bad }
+        let _ = pg_query(server.pg, """
+            UPDATE dashhog.posthog_pipeline_destination_config c
+            SET data=c.data||jsonb_build_object('order',(e.value::text)::int), updated_at=now()
+            FROM jsonb_each($$2::jsonb) e(key,value)
+            WHERE c.team_id=$$1::bigint AND coalesce((c.data->>'enabled')::boolean,false)=true
+              AND jsonb_typeof(e.value)='number'
+              AND c.id=(CASE WHEN e.key ~ '^[0-9]+$' THEN e.key::bigint ELSE -1 END)
+        """, [team.clone(),orders.encode()])?
+        return pg_response(200,"null")
+    }
+    if !action.is_empty() && (std.text.parse_u64(action) ?? 0)==0 { return not_found }
+    let pk = action
+    if !pk.is_empty() {
+        let parsed = std.text.parse_u64(pk) ?? return not_found
+        if parsed==0 || parsed>9223372036854775807 { return not_found }
+    }
+    if method=="GET" && pk.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit==0 || limit>2147483647 || offset>2147483647 { return pg_response(400,"{}") }
+        let doc = "${doc_head}null${doc_tail}"
+        let where = "WHERE c.team_id=$$1::bigint AND coalesce((c.data->>'deleted')::boolean,false)=false"
+        let row = pg_query(server.pg, """
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_pipeline_destination_config c WHERE c.team_id=$$1::bigint AND coalesce((c.data->>'deleted')::boolean,false)=false),'next',null,'previous',null,
+                'results',coalesce(jsonb_agg($doc ORDER BY (cdata->>'order')::int ASC NULLS LAST,plugin_id,cid),'[]'))
+            FROM (SELECT *,row_number() OVER (ORDER BY (cdata->>'order')::int ASC NULLS LAST,plugin_id,cid) rn FROM ($cols $where) q) s
+            WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+        """, [team.clone(),"$offset","$limit"])?
+        return pg_response(200,row)
+    }
+    if method=="GET" && !pk.is_empty() {
+        let doc = "${doc_head}${dest_part}${doc_tail}"
+        let row = pg_query(server.pg, "SELECT $doc FROM ($cols WHERE c.team_id=$$1::bigint AND c.id=$$2::bigint) s", [team.clone(),pk])?
+        if row.is_empty() { return not_found }
+        return pg_response(200,row)
+    }
+    if method=="POST" && pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() || !pipeline_config_valid(body, true) { return bad }
+        let plugin_id = "${trend_field(body,"plugin").as_u64() ?? 0}"
+        let known = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_pipeline_destination WHERE id=$$1::bigint AND (organization_id=$$2::uuid OR coalesce((data->>'is_global')::boolean,false)=true)", [plugin_id.clone(),org.clone()])?
+        if known.is_empty() { return bad }
+        let created_id = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_pipeline_destination_config(team_id,plugin_id,data)
+            VALUES($$1::bigint,$$2::bigint, ('{"enabled":false,"order":0,"config":{},"name":null,"description":null,"deleted":false}'::jsonb
+                || ($$3::jsonb-'id'-'team_id'-'plugin'-'error'-'plugin_info'-'created_at'-'updated_at')))
+            RETURNING id::text
+        """, [team.clone(),plugin_id,body.encode()])?
+        if created_id.is_empty() { return bad }
+        let doc = "${doc_head}${dest_part}${doc_tail}"
+        let row = pg_query(server.pg, "SELECT $doc FROM ($cols WHERE c.team_id=$$1::bigint AND c.id=$$2::bigint) s", [team.clone(),created_id])?
+        return pg_response(201,row)
+    }
+    if (method=="PATCH" || method=="PUT") && !pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() || !pipeline_config_valid(body, false) { return bad }
+        let doc = "${doc_head}${dest_part}${doc_tail}"
+        let row = pg_query(server.pg, """
+            WITH upd AS (
+                UPDATE dashhog.posthog_pipeline_destination_config c
+                SET data=c.data||($$3::jsonb-'id'-'team_id'-'plugin'-'error'-'plugin_info'-'created_at'-'updated_at')
+                    || (CASE WHEN coalesce(($$3::jsonb->>'deleted')::boolean,false) THEN '{"enabled":false}'::jsonb ELSE '{}'::jsonb END),
+                    updated_at=now()
+                WHERE c.team_id=$$1::bigint AND c.id=$$2::bigint
+                RETURNING c.id AS cid,c.plugin_id AS plugin_id,c.team_id AS team_id,c.data AS cdata,c.created_at AS created_at,c.updated_at AS updated_at
+            )
+            SELECT $doc FROM (SELECT upd.cid cid,upd.plugin_id plugin_id,upd.team_id team_id,upd.cdata cdata,p.data pdata,p.id pid,p.organization_id porg,upd.created_at created_at,upd.updated_at updated_at FROM upd JOIN dashhog.posthog_pipeline_destination p ON p.id=upd.plugin_id) s
+        """, [team.clone(),pk,body.encode()])?
+        if row.is_empty() { return not_found }
+        return pg_response(200,row)
+    }
+    if method=="DELETE" && !pk.is_empty() {
+        // PluginConfigViewSet.destroy only disables the config (204).
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_pipeline_destination_config
+            SET data=data||'{"enabled":false}'::jsonb, updated_at=now()
+            WHERE team_id=$$1::bigint AND id=$$2::bigint
+            RETURNING id::text
+        """, [team.clone(),pk])?
+        if row.is_empty() { return not_found }
+        return pg_response(204,"")
+    }
+    pg_response(405, r#"{"detail":"Method not allowed."}"#)
+}
