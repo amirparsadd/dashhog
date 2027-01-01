@@ -54,7 +54,9 @@ priv fn funnel_statement(query: std.json.Value, team: str, range: InsightDays) -
     let order = trend_text(filter, "funnelOrderType")
     let viz = trend_text(filter, "funnelVizType")
     if !order.is_empty() && order != "ordered" && order != "strict" && order != "unordered" { return "" }
-    if !viz.is_empty() && viz != "steps" { return "" }
+    if !viz.is_empty() && viz != "steps" && viz != "trends" && viz != "time_to_convert" { return "" }
+    let interval = trend_text(query, "interval")
+    if viz == "trends" && !interval.is_empty() && interval != "day" && interval != "hour" && interval != "week" && interval != "month" { return "" }
     // posthog/schema_enums.py FunnelStepReference (default TOTAL,
     // schema.py FunnelsFilter.funnelStepReference). Display-only upstream:
     // the frontend derives conversion chips from step counts, so total and
@@ -88,10 +90,30 @@ priv fn funnel_statement(query: std.json.Value, team: str, range: InsightDays) -
     for item in series {
         base.push(required)
         if funnel_step_optional(item) {
-            if steps.is_empty() || steps.len()+1 == n || order == "unordered" { return "" }
+            // funnel_validation_rules.py:142-169 rejects only a first-step or
+            // unordered optional step; a trailing optional step is valid and
+            // counts conversions with and without it (funnel.py:233 bitfield).
+            if steps.is_empty() || order == "unordered" { return "" }
             optional.push(steps.len()+1)
         } else { required = steps.len()+1 }
         steps.push(funnel_match(item) ?? return "")
+    }
+    // funnel_validation_rules.py:49-82 (ValidateFunnelStepRange) bounds the
+    // trends/time_to_convert step range; funnel_time_to_convert.py:33-44 uses
+    // the same defaults (0 and the last step). Steps ignores the range here.
+    let from_step: u64 = 0
+    let to_step: u64 = n - 1
+    let bin_count: Option<u64> = .None
+    if viz == "trends" || viz == "time_to_convert" {
+        // funnel_validation_rules.py:157-165 allows optional steps only for
+        // steps/flow visualizations.
+        if !optional.is_empty() { return "" }
+        let from_raw = trend_field(filter, "funnelFromStep")
+        let to_raw = trend_field(filter, "funnelToStep")
+        if !from_raw.is_null() { from_step = from_raw.as_u64() ?? return "" }
+        if !to_raw.is_null() { to_step = to_raw.as_u64() ?? return "" }
+        if from_step > n - 2 || to_step < 1 || to_step > n - 1 || from_step >= to_step { return "" }
+        if viz == "time_to_convert" && !trend_field(filter, "binCount").is_null() { bin_count = .Some(trend_field(filter, "binCount").as_u64() ?? return "") }
     }
     // FunnelEventQuery._get_exclusions_col expands each forbidden event
     // over the gaps following funnelFromStep up through funnelToStep.
@@ -111,6 +133,12 @@ priv fn funnel_statement(query: std.json.Value, team: str, range: InsightDays) -
     let breakdown = trend_field(query,"breakdownFilter")
     let keys = funnel_breakdown_keys(breakdown) ?? return ""
     let attribution = trend_text(filter,"breakdownAttributionType")
+    if viz == "trends" && !keys.is_empty() { return "" }
+    if viz == "trends" && trend_field(filter, "hideIncompleteConversionWindowPeriods") == (.Bool { value: true }) { return "" }
+    // funnel_time_to_convert.py:46-60 pools timings across breakdowns, but
+    // all_events/step attribution would duplicate an actor per segment here.
+    if viz == "time_to_convert" && order == "unordered" { return "" }
+    if viz == "time_to_convert" && !keys.is_empty() && (attribution == "all_events" || attribution == "step") { return "" }
     let properties: Vec<str> = []
     for key in keys {
         if trend_text(breakdown,"breakdown_type") == "event_metadata" {
@@ -179,6 +207,11 @@ priv fn funnel_statement(query: std.json.Value, team: str, range: InsightDays) -
         let fold = "arrayFold((a,e) -> multiIf(length(a.2)=$n,a,${clear}arrayMap(qs -> arrayMap(b -> (b,if(length($heads)>length(a.2),$heads,a.2)),[$assign])[1],[$queues])[1]),hits,$init)"
         actors = "SELECT ($fold).2 AS best,segment FROM ($groups)"
     }
+    if viz == "trends" {
+        let span = if interval.is_empty() { "day" } else { interval }
+        return funnel_trends_metrics(actors, range, span, from_step + 1, to_step + 1)
+    }
+    if viz == "time_to_convert" { return funnel_time_to_convert_metrics(actors, from_step + 1, to_step + 1, bin_count) }
     funnel_metrics(actors,breakdown,!keys.is_empty(),base,optional)
 }
 
@@ -226,6 +259,49 @@ priv fn funnel_metrics(source: str, breakdown: std.json.Value, grouped: bool, ba
     }
     if grouped { metrics.push("label AS breakdown") }
     "SELECT ${std.text.join(metrics,",")} FROM ($actors) $bucket_sql FORMAT JSONEachRow"
+}
+
+// funnel_trends.py:27-59,178-198: a person is counted in the entrance period
+// of their first step; reached counts are relative to funnelFromStep and
+// funnelToStep. The fold keeps one best path per actor, so a later entrance
+// by the same actor in another period is not counted separately here.
+priv fn funnel_bucket_sql(range: InsightDays, interval: str) -> str {
+    let local = "toTimeZone(fromUnixTimestamp64Micro(best[1]),${tz_literal(range.tz)})"
+    let day = "toInt64(toModifiedJulianDay(toString(toDate($local))))-40587"
+    if interval == "hour" { return "($day)*24+toInt64(toHour($local))" }
+    if interval == "week" {
+        let off = if range.week_start == "1" { "3" } else { "4" }
+        return "intDiv(($day)+$off-positiveModulo(($day)+$off,7),7)"
+    }
+    if interval == "month" { return "toInt64(toYear($local))*12+toInt64(toMonth($local))-1" }
+    day
+}
+
+priv fn funnel_trends_metrics(source: str, range: InsightDays, interval: str, from_step: u64, to_step: u64) -> str {
+    let reached_from = "countIf(best[$from_step]!=0)"
+    let reached_to = "countIf(best[$to_step]!=0)"
+    let bucket = funnel_bucket_sql(range, interval)
+    "SELECT $bucket AS bucket,toUInt32($reached_from) AS reached_from_step_count,toUInt32($reached_to) AS reached_to_step_count,round(if($reached_from>0,$reached_to/$reached_from*100,0),2) AS conversion_rate FROM ($source) WHERE best[1]!=0 GROUP BY bucket ORDER BY bucket FORMAT JSONEachRow"
+}
+
+// funnel_time_to_convert.py:33-140: per-person timings are the from-to step
+// delta along the best path; bins are equal-width between floor(min) and
+// ceil(max), with a custom count clamped to 1..90 and the auto count
+// clamped to 1..60 by ceil(cbrt(samples)).
+priv fn funnel_time_to_convert_metrics(source: str, from_step: u64, to_step: u64, bin_count: Option<u64>) -> str {
+    let duration = "(best[$to_step]-best[$from_step])/1000000.0"
+    let cond = "best[$to_step]!=0 AND best[$from_step]!=0"
+    let count_expr = "toInt64(least(60,greatest(1,ceil(cbrt(toFloat64(length(timings)))))))"
+    if bin_count is .Some(requested) {
+        let clamped = if requested < 1 { 1 } else if requested > 90 { 90 } else { requested }
+        count_expr = "toInt64($clamped)"
+    }
+    let min_expr = "if(empty(timings),0,floor(arrayMin(timings)))"
+    let max_expr = "if(empty(timings),0,ceil(arrayMax(timings)))"
+    let width_raw = "ceil(($max_expr-$min_expr)/$count_expr)"
+    let width_expr = "if($width_raw>0,$width_raw,60)"
+    let indices = "arrayMap(timing -> toInt64(floor((timing-($min_expr))/($width_expr))),timings)"
+    "SELECT arrayMap(n -> toInt64(round(min_timing+n*bin_width)),range(0,toUInt64(bin_count)+1)) AS buckets,arrayMap(x -> countEqual(indices,x-1),range(1,toUInt64(bin_count)+2)) AS counts,avg_t AS average_conversion_time,med_t AS median_conversion_time FROM (SELECT $count_expr AS bin_count,$min_expr AS min_timing,$width_expr AS bin_width,$indices AS indices,avg_t,med_t FROM (SELECT groupArrayIf($duration,$cond) AS timings,avgOrNullIf($duration,$cond) AS avg_t,medianOrNullIf($duration,$cond) AS med_t FROM ($source))) FORMAT JSONEachRow"
 }
 
 // FunnelQueryContext.breakdown boxes one event key the same way as a list.
@@ -301,7 +377,73 @@ priv fn funnel_ordered_fold(window: u64, base: Vec<u64>, optional: Vec<u64>, exc
     "arrayFold((a,e) -> if(length(a.2)=$n AND ${if exclusions { "NOT a.4" } else { "1" }},a,arrayMap(candidates -> $update,[$candidates])[1]),$hits,$state)"
 }
 
+// funnel_trends.py:374-459 _format_results/_format_single_summary: one
+// summarized series zero-filled over every period in the resolved range.
+priv fn funnel_trends_response(query: std.json.Value, rows: str, range: InsightDays) -> str fails { std.Malformed } {
+    let raw_interval = trend_text(query, "interval")
+    let interval = if raw_interval.is_empty() { "day" } else { raw_interval }
+    let first = lifecycle_period(range.first, interval, range.week_start)
+    let last = lifecycle_period(range.last, interval, range.week_start)
+    if interval == "hour" {
+        first += std.num.parse_i64(insight_lower(range)[11..13]) ?? fail std.Malformed { at: 0 }
+        last += std.num.parse_i64(insight_upper(range)[11..13]) ?? fail std.Malformed { at: 0 }
+    }
+    if last < first || last - first > 10000 { fail std.Malformed { at: 0 } }
+    let n = (last - first + 1).to_u64()
+    let from_counts = Vec.filled<u64>(n, 0)
+    let to_counts = Vec.filled<u64>(n, 0)
+    let rates = Vec.filled<str>(n, "0")
+    for row in rows.lines() {
+        if row.is_empty() { continue }
+        let metrics = std.json.Value.parse(row) ?? fail std.Malformed { at: 0 }
+        let bucket = trend_field(metrics, "bucket").as_i64() ?? fail std.Malformed { at: 0 }
+        let at = bucket - first
+        if at < 0 || at >= (last - first + 1) { continue }
+        from_counts[at.to_u64()] = trend_field(metrics, "reached_from_step_count").as_u64() ?? 0
+        to_counts[at.to_u64()] = trend_field(metrics, "reached_to_step_count").as_u64() ?? 0
+        rates[at.to_u64()] = trend_field(metrics, "conversion_rate").encode()
+    }
+    let days: Vec<str> = []
+    let labels: Vec<str> = []
+    let data: Vec<str> = []
+    for j in 0..n {
+        let stamp = lifecycle_start(first + j.to_i64(), interval, range.week_start)
+        if interval == "hour" { days.push(stamp.clone()) } else { days.push(stamp[..10].clone()) }
+        labels.push(lifecycle_label(stamp, interval, range)?)
+        data.push(rates[j].clone())
+    }
+    "{\"results\":[{\"count\":$n,\"data\":[${std.text.join(data,",")}],\"days\":${std.json.encode(days)},\"labels\":${std.json.encode(labels)},\"reached_from_step_count\":${std.json.encode(from_counts)},\"reached_to_step_count\":${std.json.encode(to_counts)}}],\"total_median_conversion_time\":null,\"resolved_date_range\":${resolved_days(range)}}"
+}
+
+// funnel_time_to_convert.py:26-31 _format_results: a single histogram
+// object with bins, average and median conversion times.
+priv fn funnel_time_to_convert_response(rows: str, range: InsightDays) -> str fails { std.Malformed } {
+    let bins = "[]"
+    let avg = "null"
+    let median = "null"
+    for row in rows.lines() {
+        if row.is_empty() { continue }
+        let metrics = std.json.Value.parse(row) ?? fail std.Malformed { at: 0 }
+        let buckets = trend_field(metrics, "buckets")
+        let counts = trend_field(metrics, "counts")
+        let pairs: Vec<str> = []
+        for i in 0..buckets.len() {
+            let at = buckets.at(i) ?? fail std.Malformed { at: 0 }
+            let count = if i < counts.len() { (counts.at(i) ?? fail std.Malformed { at: 0 }).encode() } else { "0" }
+            pairs.push("[${at.encode()},$count]")
+        }
+        bins = "[${std.text.join(pairs,",")}]"
+        avg = trend_field(metrics, "average_conversion_time").encode()
+        median = trend_field(metrics, "median_conversion_time").encode()
+        break
+    }
+    "{\"results\":{\"bins\":$bins,\"average_conversion_time\":$avg,\"median_conversion_time\":$median},\"total_median_conversion_time\":null,\"resolved_date_range\":${resolved_days(range)}}"
+}
+
 priv fn funnel_response(query: std.json.Value, rows: str, range: InsightDays) -> str fails { std.Malformed } {
+    let viz = trend_text(trend_field(query, "funnelsFilter"), "funnelVizType")
+    if viz == "trends" { return funnel_trends_response(query, rows, range)? }
+    if viz == "time_to_convert" { return funnel_time_to_convert_response(rows, range)? }
     let keys = funnel_breakdown_keys(trend_field(query,"breakdownFilter")) ?? fail std.Malformed { at: 0 }
     let grouped = !keys.is_empty()
     let groups: Vec<str> = []
@@ -421,4 +563,135 @@ test "PostHog funnelStepReference accepts total and previous and rejects other v
     }
     let invalid = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"funnelsFilter":{"funnelStepReference":"first"}}"#)?
     assert funnel_statement(invalid,"test",range).is_empty()
+}
+
+// funnel_validation_rules.py:142-184 ValidateOptionalFunnelSteps rejects only
+// a first-step optional step (and optional steps outside steps/flow or in
+// unordered funnels; test_funnel_validation_rules.py:205-224); funnel.py:233
+// counts each step slot in the bitfield and funnel.py:260 pools total times
+// over required steps, so a trailing optional step counts conversions with
+// and without it while the global median stays null (funnel_metrics above).
+test "PostHog funnel last step may be optional in steps and is rejected in trends and unordered funnels" {
+    let range = InsightDays { first: 1, last: 2, start: .None, end: .None }
+    let canonical = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two","optionalInFunnel":true}]}"#)?
+    let statement = funnel_statement(canonical, "test", range)
+    assert !statement.is_empty() && statement.contains("[2]") && statement.contains("countIf(best[2]!=0)") && statement.contains("NULL AS total")
+    let aliased = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two","optional":true}]}"#)?
+    assert funnel_statement(aliased, "test", range) == statement
+    let response = std.json.Value.parse(funnel_response(canonical, "{\"c1\":2,\"c2\":1,\"total\":null}", range)?)?
+    let results = trend_field(response, "results")
+    assert trend_field(results.at(0)?, "count").encode() == "2"
+    assert trend_field(results.at(1)?, "count").encode() == "1"
+    let trends = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two","optionalInFunnel":true}],"funnelsFilter":{"funnelVizType":"trends"}}"#)?
+    assert funnel_statement(trends, "test", range).is_empty()
+    let ttc = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two","optionalInFunnel":true}],"funnelsFilter":{"funnelVizType":"time_to_convert"}}"#)?
+    assert funnel_statement(ttc, "test", range).is_empty()
+    let unordered = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two","optionalInFunnel":true}],"funnelsFilter":{"funnelOrderType":"unordered"}}"#)?
+    assert funnel_statement(unordered, "test", range).is_empty()
+}
+
+// test_funnel_trends.py:310-348 test_summarized_results_include_conversion_counts
+// (data [50.0,0.0], reached_from [2,0], reached_to [1,0]),
+// :980-1044 test_from_second_step and :1046-1110 test_to_second_step (entrance
+// bucket is the first step even when the counted range starts later), and
+// :201-283 test_only_one_user_reached_one_step (every period present).
+// funnel_trends.py:78-87,178-198 entrance buckets and :217-219 rate rounding.
+test "PostHog funnel trends buckets entrances by interval and bounds the step range" {
+    let range = InsightDays { first: std.time.days_from_civil(std.time.parse_date("2021-06-07")?), last: std.time.days_from_civil(std.time.parse_date("2021-06-09")?), start: .None, end: .None }
+    let plain = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"interval":"day","funnelsFilter":{"funnelVizType":"trends"}}"#)?
+    let statement = funnel_statement(plain, "test", range)
+    assert statement.contains("fromUnixTimestamp64Micro(best[1])") && statement.contains("AS bucket")
+    assert statement.contains("reached_from_step_count") && statement.contains("reached_to_step_count") && statement.contains("conversion_rate")
+    assert statement.contains("best[1]!=0") && statement.contains("best[2]!=0")
+    let weekly = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"interval":"week","funnelsFilter":{"funnelVizType":"trends"}}"#)?
+    assert funnel_statement(weekly, "test", range).contains("intDiv(")
+    let monthly = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"interval":"month","funnelsFilter":{"funnelVizType":"trends"}}"#)?
+    assert funnel_statement(monthly, "test", range).contains("toYear(")
+    let hourly = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"interval":"hour","funnelsFilter":{"funnelVizType":"trends"}}"#)?
+    assert funnel_statement(hourly, "test", range).contains("toHour(")
+    let ranged = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"},{"kind":"EventsNode","event":"step three"}],"interval":"day","funnelsFilter":{"funnelVizType":"trends","funnelFromStep":1,"funnelToStep":2}}"#)?
+    let ranged_statement = funnel_statement(ranged, "test", range)
+    assert ranged_statement.contains("best[2]!=0") && ranged_statement.contains("best[3]!=0")
+    let strict = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"interval":"day","funnelsFilter":{"funnelVizType":"trends","funnelOrderType":"strict"}}"#)?
+    assert !funnel_statement(strict, "test", range).is_empty()
+    for unsupported in [
+        r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"funnelsFilter":{"funnelVizType":"flow"}}"#,
+        r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"interval":"minute","funnelsFilter":{"funnelVizType":"trends"}}"#,
+        r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"funnelsFilter":{"funnelVizType":"trends","hideIncompleteConversionWindowPeriods":true}}"#,
+        r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"breakdownFilter":{"breakdown":"channel"},"funnelsFilter":{"funnelVizType":"trends"}}"#,
+        r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"},{"kind":"EventsNode","event":"step three"}],"funnelsFilter":{"funnelVizType":"trends","funnelFromStep":1,"funnelToStep":1}}"#,
+        r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"funnelsFilter":{"funnelVizType":"trends","funnelToStep":2}}"#,
+    ] {
+        let query = std.json.Value.parse(unsupported)?
+        assert funnel_statement(query, "test", range).is_empty()
+    }
+}
+
+test "PostHog funnel trends response zero-fills periods and carries conversion counts" {
+    let range = InsightDays { first: std.time.days_from_civil(std.time.parse_date("2021-06-07")?), last: std.time.days_from_civil(std.time.parse_date("2021-06-08")?), start: .None, end: .None }
+    let query = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"interval":"day","funnelsFilter":{"funnelVizType":"trends"}}"#)?
+    let day = std.time.days_from_civil(std.time.parse_date("2021-06-07")?)
+    let rows = "{\"bucket\":$day,\"reached_from_step_count\":2,\"reached_to_step_count\":1,\"conversion_rate\":50.0}"
+    let response = std.json.Value.parse(funnel_response(query, rows, range)?)?
+    let series = trend_field(response, "results").at(0)?
+    assert trend_field(series, "count").encode() == "2"
+    assert trend_field(series, "data").encode() == "[50.0,0]"
+    assert trend_field(series, "days").encode() == r#"["2021-06-07","2021-06-08"]"#
+    assert trend_field(series, "labels").encode() == r#"["7-Jun-2021","8-Jun-2021"]"#
+    assert trend_field(series, "reached_from_step_count").encode() == "[2,0]"
+    assert trend_field(series, "reached_to_step_count").encode() == "[1,0]"
+    // test_funnel_trends.py:980-1044 test_from_second_step (day buckets by the
+    // entrance step, counts 1/1 then 1/0).
+    let from_rows = "{\"bucket\":$day,\"reached_from_step_count\":1,\"reached_to_step_count\":1,\"conversion_rate\":100.0}\n{\"bucket\":${day + 1},\"reached_from_step_count\":1,\"reached_to_step_count\":0,\"conversion_rate\":0.0}"
+    let from_response = std.json.Value.parse(funnel_response(query, from_rows, range)?)?
+    let from_series = trend_field(from_response, "results").at(0)?
+    assert trend_field(from_series, "data").encode() == "[100.0,0.0]"
+    assert trend_field(from_series, "reached_from_step_count").encode() == "[1,1]"
+    assert trend_field(from_series, "reached_to_step_count").encode() == "[1,0]"
+}
+
+// test_funnel_time_to_convert.py:39-131 test_auto_bin_count_single_step
+// (bins [[2220,2],[42510,0],[82800,1]], average 29540, median 3600),
+// :229-327 test_custom_bin_count_single_step (binCount 7), :424-517
+// test_basic_unordered and test_funnel.py:4443-4505 (breakdowns ignored).
+// funnel_time_to_convert.py:33-60,77-140 from/to validation and bin math.
+test "PostHog funnel time_to_convert bins from-to timings and rejects unordered funnels" {
+    let range = InsightDays { first: 1, last: 2, start: .None, end: .None }
+    let plain = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"},{"kind":"EventsNode","event":"step three"}],"funnelsFilter":{"funnelVizType":"time_to_convert","funnelFromStep":0,"funnelToStep":1}}"#)?
+    let statement = funnel_statement(plain, "test", range)
+    assert statement.contains("(best[2]-best[1])/1000000.0") && statement.contains("groupArrayIf")
+    assert statement.contains("cbrt") && statement.contains("medianOrNullIf") && statement.contains("avgOrNullIf")
+    let custom = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"funnelsFilter":{"funnelVizType":"time_to_convert","binCount":7}}"#)?
+    assert funnel_statement(custom, "test", range).contains("toInt64(7) AS bin_count")
+    let clamped = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"funnelsFilter":{"funnelVizType":"time_to_convert","binCount":200}}"#)?
+    assert funnel_statement(clamped, "test", range).contains("toInt64(90) AS bin_count")
+    let pooled = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"breakdownFilter":{"breakdown":"channel"},"funnelsFilter":{"funnelVizType":"time_to_convert","breakdownAttributionType":"first_touch"}}"#)?
+    assert !funnel_statement(pooled, "test", range).is_empty()
+    let strict = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"funnelsFilter":{"funnelVizType":"time_to_convert","funnelOrderType":"strict"}}"#)?
+    assert !funnel_statement(strict, "test", range).is_empty()
+    for unsupported in [
+        r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"funnelsFilter":{"funnelVizType":"time_to_convert","funnelOrderType":"unordered","funnelFromStep":0,"funnelToStep":1}}"#,
+        r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"funnelsFilter":{"funnelVizType":"time_to_convert","funnelFromStep":1,"funnelToStep":1}}"#,
+        r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"funnelsFilter":{"funnelVizType":"time_to_convert","funnelToStep":0}}"#,
+        r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"breakdownFilter":{"breakdown":"channel"},"funnelsFilter":{"funnelVizType":"time_to_convert","breakdownAttributionType":"all_events"}}"#,
+    ] {
+        let query = std.json.Value.parse(unsupported)?
+        assert funnel_statement(query, "test", range).is_empty()
+    }
+}
+
+test "PostHog funnel time_to_convert response formats upstream bins average and median" {
+    let range = InsightDays { first: 1, last: 2, start: .None, end: .None }
+    let query = std.json.Value.parse(r#"{"series":[{"kind":"EventsNode","event":"step one"},{"kind":"EventsNode","event":"step two"}],"funnelsFilter":{"funnelVizType":"time_to_convert"}}"#)?
+    let rows = "{\"buckets\":[2220,42510,82800],\"counts\":[2,0,1],\"average_conversion_time\":29540,\"median_conversion_time\":3600}"
+    let response = std.json.Value.parse(funnel_response(query, rows, range)?)?
+    let results = trend_field(response, "results")
+    assert trend_field(results, "bins").encode() == "[[2220,2],[42510,0],[82800,1]]"
+    assert trend_field(results, "average_conversion_time").encode() == "29540"
+    assert trend_field(results, "median_conversion_time").encode() == "3600"
+    let empty = std.json.Value.parse(funnel_response(query, "", range)?)?
+    let empty_results = trend_field(empty, "results")
+    assert trend_field(empty_results, "bins").encode() == "[]"
+    assert trend_field(empty_results, "average_conversion_time").encode() == "null"
+    assert trend_field(empty_results, "median_conversion_time").encode() == "null"
 }
