@@ -10,8 +10,18 @@ priv struct HogParser {
     priv variables: std.json.Value
     priv mask: str
     priv team_id: u64
+    priv team: str = ""
     priv tz: str = "UTC"
     priv week_start: str = "0"
+    // Depth-0 FROM/JOIN facts, pre-scanned so SELECT-list qualified refs
+    // (e.event, p.properties.x) resolve before the FROM clause is parsed.
+    // Aliases are never spliced into SQL: events refs rewrite to the bare
+    // payload templates and persons refs to the fixed pm mirror templates.
+    priv events_alias: str = ""
+    priv persons_alias: str = ""
+    priv has_persons_join: bool = false
+    priv primary_events: bool = false
+    priv sub_depth: u64 = 0
 }
 
 priv struct HogPlan {
@@ -75,6 +85,80 @@ priv fn hog_name(token: str) -> Option<str> {
     .Some(token.clone())
 }
 
+// Keywords that may follow a table name, plus the table/lazy names themselves:
+// none of them can be a bare table alias in the bounded grammar.
+priv fn hog_reserved_word(word: str) -> bool {
+    let up = std.text.ascii_upper_str(word)
+    let reserved: Vec<str> = ["WHERE","GROUP","ORDER","HAVING","LIMIT","OFFSET","JOIN","INNER","LEFT","RIGHT","FULL","CROSS","OUTER","ON","USING","AND","OR","IN","IS","NOT","ANY","SEMI","ANTI","ASOF","POSITIONAL","ARRAY","INTO","SETTINGS","UNION","EXCEPT","INTERSECT","AS","EVENTS","PERSONS","PERSON","PROPERTIES"]
+    reserved.contains(up)
+}
+
+// Table alias at tokens[i], with AS or bare; "" when absent or reserved.
+priv fn hog_alias_at(tokens: Vec<str>, i: u64) -> str {
+    if i >= tokens.len() { return "" }
+    if std.text.eq_ignore_ascii_case(tokens[i],"AS") {
+        if i+1 >= tokens.len() { return "" }
+        if hog_name(tokens[i+1]) is .Some(n) {
+            if hog_reserved_word(n) { return "" }
+            return n
+        }
+        return ""
+    }
+    if hog_name(tokens[i]) is .Some(n) {
+        if hog_reserved_word(n) { return "" }
+        return n
+    }
+    ""
+}
+
+// Consume an optional table alias (AS x or bare x) after a table name.
+// Returns false only for a malformed AS alias clause (missing/reserved name).
+priv fn hog_consume_alias(mut p: HogParser) -> bool {
+    if hog_eat(mut p,"AS") {
+        if hog_name(hog_peek(p)) is .Some(n) {
+            if hog_reserved_word(n) { return false }
+            p.pos += 1
+            return true
+        }
+        return false
+    }
+    if hog_peek(p).is_empty() { return true }
+    let alias = hog_alias_at(p.tokens,p.pos)
+    if alias.is_empty() { return true }
+    p.pos += 1
+    true
+}
+
+// Pre-scan depth-0 FROM/JOIN table names and aliases. Subqueries sit at
+// depth >= 1 and are handled by hog_subquery's own scan.
+priv fn hog_prescan(mut p: HogParser) {
+    let depth: u64 = 0
+    for i in 0..p.tokens.len() {
+        let tok = p.tokens[i].clone()
+        if tok == "(" { depth += 1; continue }
+        if tok == ")" {
+            if depth > 0 { depth -= 1 }
+            continue
+        }
+        if depth != 0 { continue }
+        let up = std.text.ascii_upper_str(tok)
+        if up != "FROM" && up != "JOIN" { continue }
+        if i+1 >= p.tokens.len() { continue }
+        if hog_name(p.tokens[i+1].clone()) is .Some(n) {
+            let table = std.text.ascii_lower_str(n)
+            let alias = hog_alias_at(p.tokens,i+2)
+            if up == "FROM" && table == "events" {
+                p.primary_events = true
+                if p.events_alias.is_empty() { p.events_alias = alias.clone() }
+            }
+            if up == "JOIN" && table == "persons" {
+                p.has_persons_join = true
+                if p.persons_alias.is_empty() { p.persons_alias = alias.clone() }
+            }
+        }
+    }
+}
+
 priv fn hog_expr(mut p: HogParser, depth: u64) -> Option<str> {
     hog_addsub(mut p,depth)
 }
@@ -135,6 +219,10 @@ priv fn hog_full(mut p: HogParser, depth: u64) -> Option<str> {
     else if up == "NOT" && p.pos+1 < p.tokens.len() && std.text.ascii_upper_str(p.tokens[p.pos+1]) == "IN" { p.pos += 2; neg = true }
     if up == "IN" || neg {
         if !hog_eat(mut p,"(") { return .None }
+        if std.text.eq_ignore_ascii_case(hog_peek(p),"SELECT") {
+            let sub = hog_subquery(mut p,depth+1) ?? return .None
+            return .Some(if neg { "($left NOT IN $sub)" } else { "($left IN $sub)" })
+        }
         let items: Vec<str> = []
         loop {
             if items.len() >= 64 { return .None }
@@ -290,12 +378,159 @@ priv fn hog_emit_one(n: str) -> str {
     ""
 }
 
+// Event `properties` (payload) after the `properties` name is consumed.
+priv fn hog_event_props(mut p: HogParser) -> Option<str> {
+    let key = ""
+    if hog_eat(mut p,"[") {
+        let tok = hog_peek(p)
+        if !tok.starts_with("'") { return .None }
+        p.pos += 1
+        key = tok[1..tok.len()-1].clone().replace("''","'")
+        if !hog_eat(mut p,"]") { return .None }
+    } else if hog_eat(mut p,".") {
+        key = hog_name(hog_peek(p)) ?? return .None
+        p.pos += 1
+    } else { return .Some("JSONExtractRaw(payload,'properties')") }
+    let token = "JSONExtractRaw(payload,'properties',${sql_text(key)})"
+    .Some("multiIf($token IN ('','null'),NULL,JSONType($token)='String',JSONExtractString($token),$token)")
+}
+
+// Person `properties` (pm mirror) after the `properties` name is consumed.
+priv fn hog_person_props(mut p: HogParser) -> Option<str> {
+    let key = ""
+    if hog_eat(mut p,"[") {
+        let tok = hog_peek(p)
+        if !tok.starts_with("'") { return .None }
+        p.pos += 1
+        key = tok[1..tok.len()-1].clone().replace("''","'")
+        if !hog_eat(mut p,"]") { return .None }
+    } else if hog_eat(mut p,".") {
+        key = hog_name(hog_peek(p)) ?? return .None
+        p.pos += 1
+    } else { return .Some("multiIf(pm.person_is_deleted=1,NULL,pm.person_properties)") }
+    let token = "JSONExtractRaw(pm.person_properties,${sql_text(key)})"
+    .Some("multiIf(pm.person_is_deleted=1,NULL,$token IN ('','null'),NULL,JSONType($token)='String',JSONExtractString($token),$token)")
+}
+
+// Persons-table field after `<persons>.` / `<alias>.` is consumed. The mirror
+// carries id + properties only (upstream created_at/is_identified/
+// last_seen_at, pdi and revenue_analytics stay clean .None).
+priv fn hog_person_field(mut p: HogParser, field: str) -> Option<str> {
+    if field == "id" {
+        return .Some("multiIf(pm.person_is_deleted=1 OR empty(pm.person_uuid),NULL,pm.person_uuid)")
+    }
+    if field == "properties" { return hog_person_props(mut p) }
+    .None
+}
+
+// Events-table field after `<events>.` / `<alias>.` is consumed; same
+// templates as the unqualified events fields in hog_primary.
+priv fn hog_event_field(mut p: HogParser, field: str) -> Option<str> {
+    if field == "properties" { return hog_event_props(mut p) }
+    if field == "team_id" { return .Some("${p.team_id}") }
+    if field == "person_id" { return .Some(sql_actor()) }
+    if field == "timestamp" { return .Some("parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC')") }
+    if field == "event" || field == "distinct_id" || field == "uuid" || field == "elements_chain" {
+        return .Some("JSONExtractString(payload,${sql_text(field)})")
+    }
+    .None
+}
+
+// Bounded scalar/IN subquery: `(SELECT <one expr> FROM events [alias]
+// [WHERE ...] [GROUP BY ...] [HAVING ...])`. Re-emitted from the same fixed
+// templates with the team predicate spliced in; the column alias is dropped
+// (ClickHouse scalar/IN subqueries do not need it). No nesting, no JOIN,
+// no ORDER/LIMIT inside: anything else fails the closing-paren check and
+// the whole query stays clean .None. Implicit person.* inside still joins
+// the persons mirror as pm, scoped to the subquery.
+priv fn hog_subquery(mut p: HogParser, depth: u64) -> Option<str> {
+    if depth > 12 || p.sub_depth >= 1 { return .None }
+    let outer_events_alias = p.events_alias.clone()
+    let outer_persons_alias = p.persons_alias.clone()
+    let outer_has = p.has_persons_join
+    let outer_primary = p.primary_events
+    // Inner FROM-alias pre-scan (relative depth 0 from SELECT), so the
+    // subquery's own SELECT-list qualified refs resolve before its FROM.
+    let rel: u64 = 0
+    for i in p.pos..p.tokens.len() {
+        let tok = p.tokens[i].clone()
+        if tok == "(" { rel += 1; continue }
+        if tok == ")" {
+            if rel == 0 { break }
+            rel -= 1
+            continue
+        }
+        if rel != 0 { continue }
+        if std.text.eq_ignore_ascii_case(tok,"FROM") && i+1 < p.tokens.len() {
+            if hog_name(p.tokens[i+1].clone()) is .Some(n) && std.text.ascii_lower_str(n) == "events" {
+                p.events_alias = hog_alias_at(p.tokens,i+2)
+                p.primary_events = true
+            }
+            break
+        }
+    }
+    p.persons_alias = ""
+    p.has_persons_join = false
+    p.sub_depth += 1
+    if !hog_eat(mut p,"SELECT") { return .None }
+    let distinct = hog_eat(mut p,"DISTINCT")
+    let expr = hog_full(mut p,depth+1) ?? return .None
+    if hog_peek(p) == "," { return .None }
+    if hog_eat(mut p,"AS") {
+        let _ = hog_name(hog_peek(p)) ?? return .None
+        p.pos += 1
+    } else if !std.text.eq_ignore_ascii_case(hog_peek(p),"FROM") {
+        if hog_name(hog_peek(p)) is .Some(_) { p.pos += 1 }
+    }
+    if !hog_eat(mut p,"FROM") { return .None }
+    if !hog_eat(mut p,"events") { return .None }
+    if !hog_consume_alias(mut p) { return .None }
+    let where_sql = ""
+    let group_sql = ""
+    let having_sql = ""
+    if hog_eat(mut p,"WHERE") { where_sql = hog_predicate(mut p,depth+1) ?? return .None }
+    if hog_eat(mut p,"GROUP") {
+        if !hog_eat(mut p,"BY") { return .None }
+        let parts: Vec<str> = []
+        loop {
+            if parts.len() >= 64 { return .None }
+            parts.push(hog_full(mut p,depth+1) ?? return .None)
+            if !hog_eat(mut p,",") { break }
+        }
+        group_sql = std.text.join(parts,",")
+    }
+    if hog_eat(mut p,"HAVING") { having_sql = hog_predicate(mut p,depth+1) ?? return .None }
+    if !hog_eat(mut p,")") { return .None }
+    let uses_pm = expr.contains("pm.") || where_sql.contains("pm.") || group_sql.contains("pm.") || having_sql.contains("pm.")
+    let uses_people = uses_pm || expr.contains("resolved_person_id") || where_sql.contains("resolved_person_id") || group_sql.contains("resolved_person_id") || having_sql.contains("resolved_person_id")
+    let sql = if distinct { "(SELECT DISTINCT " } else { "(SELECT " }
+    sql.push(expr)
+    if uses_pm {
+        sql.push(" FROM events_with_people LEFT JOIN (SELECT team_id,person_uuid,argMax(properties,version) AS person_properties,argMax(is_deleted,version) AS person_is_deleted FROM persons_mirror GROUP BY team_id,person_uuid) AS pm ON pm.team_id=events_with_people.team_id AND concat('p:',pm.person_uuid)=events_with_people.resolved_person_id WHERE events_with_people.team_id=${sql_text(p.team)}")
+    } else if uses_people {
+        sql.push(" FROM events_with_people WHERE team_id=${sql_text(p.team)}")
+    } else {
+        sql.push(" FROM events WHERE team_id=${sql_text(p.team)}")
+    }
+    if !where_sql.is_empty() { sql.push(" AND ($where_sql)") }
+    if !group_sql.is_empty() { sql.push(" GROUP BY $group_sql") }
+    if !having_sql.is_empty() { sql.push(" HAVING $having_sql") }
+    sql.push(")")
+    p.events_alias = outer_events_alias
+    p.persons_alias = outer_persons_alias
+    p.has_persons_join = outer_has
+    p.primary_events = outer_primary
+    p.sub_depth -= 1
+    .Some(sql)
+}
+
 priv fn hog_primary(mut p: HogParser, depth: u64) -> Option<str> {
     if depth > 12 { return .None }
     let raw = hog_peek(p)
     if raw.is_empty() { return .None }
     p.pos += 1
     if raw == "(" {
+        if std.text.eq_ignore_ascii_case(hog_peek(p),"SELECT") { return hog_subquery(mut p,depth+1) }
         let inner = hog_full(mut p,depth+1) ?? return .None
         if !hog_eat(mut p,")") { return .None }
         return .Some("($inner)")
@@ -340,6 +575,19 @@ priv fn hog_primary(mut p: HogParser, depth: u64) -> Option<str> {
         return .Some("$n")
     }
     let name = hog_name(raw) ?? return .None
+    // Qualified table refs: events.<field> / <events-alias>.<field> and, with
+    // an explicit JOIN persons, persons.<field> / <persons-alias>.<field>.
+    // Both rewrite to the fixed bare/pm templates; unknown qualifiers fall
+    // through to .None below (pdi.*, sessions.*, numbers aliases, ...).
+    let is_events_q = (name == "events" && p.primary_events) || (!p.events_alias.is_empty() && name == p.events_alias)
+    let is_persons_q = p.has_persons_join && (name == "persons" || (!p.persons_alias.is_empty() && name == p.persons_alias))
+    if (is_events_q || is_persons_q) && hog_peek(p) == "." {
+        p.pos += 1
+        let field = hog_name(hog_peek(p)) ?? return .None
+        p.pos += 1
+        if is_events_q { return hog_event_field(mut p,field) }
+        return hog_person_field(mut p,field)
+    }
     if hog_eat(mut p,"(") {
         if std.text.eq_ignore_ascii_case(name,"now") || std.text.eq_ignore_ascii_case(name,"today") {
             if !hog_eat(mut p,")") { return .None }
@@ -444,21 +692,7 @@ priv fn hog_primary(mut p: HogParser, depth: u64) -> Option<str> {
     if std.text.eq_ignore_ascii_case(name,"true") { return .Some("true") }
     if std.text.eq_ignore_ascii_case(name,"false") { return .Some("false") }
     if std.text.eq_ignore_ascii_case(name,"null") { return .Some("NULL") }
-    if name == "properties" {
-        let key = ""
-        if hog_eat(mut p,"[") {
-            let tok = hog_peek(p)
-            if !tok.starts_with("'") { return .None }
-            p.pos += 1
-            key = tok[1..tok.len()-1].clone().replace("''","'")
-            if !hog_eat(mut p,"]") { return .None }
-        } else if hog_eat(mut p,".") {
-            key = hog_name(hog_peek(p)) ?? return .None
-            p.pos += 1
-        } else { return .Some("JSONExtractRaw(payload,'properties')") }
-        let token = "JSONExtractRaw(payload,'properties',${sql_text(key)})"
-        return .Some("multiIf($token IN ('','null'),NULL,JSONType($token)='String',JSONExtractString($token),$token)")
-    }
+    if name == "properties" { return hog_event_props(mut p) }
     // Upstream events schema: `person` traverses pdi -> persons, whose fields
     // are id/created_at/team_id/properties/is_identified/last_seen_at. The
     // mirror carries id + properties only, so other fields (and person.uuid /
@@ -469,25 +703,7 @@ priv fn hog_primary(mut p: HogParser, depth: u64) -> Option<str> {
         if !hog_eat(mut p,".") { return .None }
         let field = hog_name(hog_peek(p)) ?? return .None
         p.pos += 1
-        if field == "id" {
-            return .Some("multiIf(pm.person_is_deleted=1 OR empty(pm.person_uuid),NULL,pm.person_uuid)")
-        }
-        if field == "properties" {
-            let key = ""
-            if hog_eat(mut p,"[") {
-                let tok = hog_peek(p)
-                if !tok.starts_with("'") { return .None }
-                p.pos += 1
-                key = tok[1..tok.len()-1].clone().replace("''","'")
-                if !hog_eat(mut p,"]") { return .None }
-            } else if hog_eat(mut p,".") {
-                key = hog_name(hog_peek(p)) ?? return .None
-                p.pos += 1
-            } else { return .Some("multiIf(pm.person_is_deleted=1,NULL,pm.person_properties)") }
-            let token = "JSONExtractRaw(pm.person_properties,${sql_text(key)})"
-            return .Some("multiIf(pm.person_is_deleted=1,NULL,$token IN ('','null'),NULL,JSONType($token)='String',JSONExtractString($token),$token)")
-        }
-        return .None
+        return hog_person_field(mut p,field)
     }
     if name == "number" { return .Some("number") }
     if name == "timestamp" { return .Some("parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC')") }
@@ -507,7 +723,8 @@ priv fn hog_predicate(mut p: HogParser, depth: u64) -> Option<str> {
             if p.mask.is_empty() { return .None }
             p.pos += 3
             out.push("(${p.mask})")
-        } else if hog_eat(mut p,"(") {
+        } else if hog_peek(p) == "(" && (p.pos+1 >= p.tokens.len() || !std.text.eq_ignore_ascii_case(p.tokens[p.pos+1].clone(),"SELECT")) {
+            p.pos += 1
             let inner = hog_predicate(mut p,depth+1) ?? return .None
             if !hog_eat(mut p,")") { return .None }
             out.push("($inner)")
@@ -524,6 +741,10 @@ priv fn hog_predicate(mut p: HogParser, depth: u64) -> Option<str> {
                 else if up == "NOT" && p.pos+1 < p.tokens.len() && std.text.ascii_upper_str(p.tokens[p.pos+1]) == "IN" { p.pos += 2; neg_in = true }
                 if up == "IN" || neg_in {
                     if !hog_eat(mut p,"(") { return .None }
+                    if std.text.eq_ignore_ascii_case(hog_peek(p),"SELECT") {
+                        let sub = hog_subquery(mut p,depth+1) ?? return .None
+                        out.push(if neg_in { "($left NOT IN $sub)" } else { "($left IN $sub)" })
+                    } else {
                     let items: Vec<str> = []
                     loop {
                         if items.len() >= 64 { return .None }
@@ -533,6 +754,7 @@ priv fn hog_predicate(mut p: HogParser, depth: u64) -> Option<str> {
                     if !hog_eat(mut p,")") { return .None }
                     let joined = std.text.join(items,",")
                     out.push(if neg_in { "($left NOT IN ($joined))" } else { "($left IN ($joined))" })
+                    }
                 } else {
                     let op = std.text.ascii_upper_str(hog_peek(p))
                     let operators: Vec<str> = ["=","!=","<",">","<=",">=","LIKE","ILIKE"]
@@ -555,7 +777,7 @@ priv fn hog_predicate(mut p: HogParser, depth: u64) -> Option<str> {
 
 // print_hogql_filters uses typed date masks and parses HogQLPropertyFilter keys
 // as expressions. They use the same restricted parser without nested filters.
-priv fn hog_filters(query: std.json.Value, team_id: u64, today: i64, tz: str, week_start: str) -> Option<str> {
+priv fn hog_filters(query: std.json.Value, proto: HogParser, today: i64) -> Option<str> {
     let filters = trend_field(query,"filters")
     let range = trend_field(filters,"dateRange")
     let result = "1"
@@ -564,7 +786,7 @@ priv fn hog_filters(query: std.json.Value, team_id: u64, today: i64, tz: str, we
         let end = trend_text(range,"date_to")
         let first = trend_day(if start.is_empty() { "-7d" } else { start },today) ?? return .None
         let last = trend_day(if end.is_empty() { "-0d" } else { end },today) ?? return .None
-        result.push(" AND (${sql_day(tz)}) BETWEEN $first AND $last")
+        result.push(" AND (${sql_day(proto.tz)}) BETWEEN $first AND $last")
     }
     let properties = trend_field(filters,"properties")
     if !properties.is_null() && (!properties.is_array() || properties.len()>32) { return .None }
@@ -572,7 +794,7 @@ priv fn hog_filters(query: std.json.Value, team_id: u64, today: i64, tz: str, we
         let field = properties.at(i) ?? return .None
         if trend_text(field,"type") == "hogql" {
             let tokens = hog_lex(trend_text(field,"key")) ?? return .None
-            let sub = HogParser {tokens, values:.Null, variables:.Null, mask:"", aliases:[], team_id, tz: tz.clone(), week_start: week_start.clone()}
+            let sub = HogParser {tokens, values:.Null, variables:.Null, mask:"", aliases:[], team_id:proto.team_id, team:proto.team.clone(), tz:proto.tz.clone(), week_start:proto.week_start.clone(), events_alias:proto.events_alias.clone(), persons_alias:proto.persons_alias.clone(), has_persons_join:proto.has_persons_join, primary_events:proto.primary_events, sub_depth:0}
             let clause = hog_predicate(mut sub,0) ?? return .None
             if sub.pos != sub.tokens.len() { return .None }
             result.push(" AND ($clause)")
@@ -621,8 +843,10 @@ priv fn hog_order(mut p: HogParser, sort: bool) -> Option<str> {
 priv fn hog_plan(query: std.json.Value, team: str, team_id: u64, today: i64, tz: str, week_start: str) -> Option<HogPlan> {
     if !trend_empty(trend_field(query,"connectionId")) || trend_field(query,"sendRawQuery") == (.Bool { value:true }) { return .None }
     let tokens = hog_lex(trend_text(query,"query")) ?? return .None
-    let mask = hog_filters(query,team_id,today,tz,week_start) ?? return .None
-    let p = HogParser {tokens, values:trend_field(query,"values"), variables:trend_field(query,"variables"), mask, aliases:[], team_id, tz: tz.clone(), week_start: week_start.clone()}
+    let p = HogParser {tokens, values:trend_field(query,"values"), variables:trend_field(query,"variables"), mask:"", aliases:[], team_id, team: team.clone(), tz: tz.clone(), week_start: week_start.clone(), events_alias:"", persons_alias:"", has_persons_join:false, primary_events:false, sub_depth:0}
+    hog_prescan(mut p)
+    let mask = hog_filters(query,p,today) ?? return .None
+    p.mask = mask
     if !hog_eat(mut p,"SELECT") { return .None }
     let distinct = hog_eat(mut p,"DISTINCT")
     let columns: Vec<str> = []
@@ -646,6 +870,35 @@ priv fn hog_plan(query: std.json.Value, team: str, team_id: u64, today: i64, tz:
     if hog_eat(mut p,"FROM") {
         if hog_eat(mut p,"events") {
             from_events = true
+            if !hog_consume_alias(mut p) { return .None }
+            // Bounded explicit persons join (single): JOIN/INNER JOIN or
+            // LEFT [OUTER] JOIN persons [AS alias] ON <person_id equality>
+            // [AND extra conjuncts]. RIGHT/FULL/CROSS/play joins to any
+            // other table leave tokens unconsumed and reject at the end.
+            let join_kind = ""
+            if hog_eat(mut p,"JOIN") { join_kind = "INNER" }
+            else if hog_eat(mut p,"LEFT") {
+                let _ = hog_eat(mut p,"OUTER")
+                if !hog_eat(mut p,"JOIN") { return .None }
+                join_kind = "LEFT"
+            } else if hog_eat(mut p,"INNER") {
+                if !hog_eat(mut p,"JOIN") { return .None }
+                join_kind = "INNER"
+            }
+            if !join_kind.is_empty() {
+                if !hog_eat(mut p,"persons") { return .None }
+                if !hog_consume_alias(mut p) { return .None }
+                if !hog_eat(mut p,"ON") { return .None }
+                let on_sql = hog_predicate(mut p,0) ?? return .None
+                let pid = "multiIf(pm.person_is_deleted=1 OR empty(pm.person_uuid),NULL,pm.person_uuid)"
+                let fwd = on_sql.contains("resolved_person_id = $pid")
+                let rev = on_sql.contains("$pid = resolved_person_id")
+                if !fwd && !rev { return .None }
+                let join_sql = if join_kind == "LEFT" { "LEFT JOIN" } else { "JOIN" }
+                sql.push(" FROM events_with_people $join_sql (SELECT team_id,person_uuid,argMax(properties,version) AS person_properties,argMax(is_deleted,version) AS person_is_deleted FROM persons_mirror GROUP BY team_id,person_uuid) AS pm ON pm.team_id=events_with_people.team_id AND concat('p:',pm.person_uuid)=events_with_people.resolved_person_id")
+                if join_kind != "LEFT" { sql.push(" AND pm.person_is_deleted=0") }
+                sql.push(" AND ($on_sql) WHERE events_with_people.team_id=${sql_text(team)}")
+            } else {
             // person.* emissions read the pm alias; WHERE/GROUP/ORDER person
             // references are not in `sql` yet, so scan the token stream too.
             let person_used = sql.contains("pm.") || p.mask.contains("pm.") || p.tokens.contains("person") || p.tokens.contains("\"person\"") || p.tokens.contains("`person`")
@@ -657,6 +910,7 @@ priv fn hog_plan(query: std.json.Value, team: str, team_id: u64, today: i64, tz:
                 sql.push(" FROM events_with_people LEFT JOIN (SELECT team_id,person_uuid,argMax(properties,version) AS person_properties,argMax(is_deleted,version) AS person_is_deleted FROM persons_mirror GROUP BY team_id,person_uuid) AS pm ON pm.team_id=events_with_people.team_id AND concat('p:',pm.person_uuid)=events_with_people.resolved_person_id WHERE events_with_people.team_id=${sql_text(team)}")
             } else {
                 sql.push(" FROM $table WHERE team_id=${sql_text(team)}")
+            }
             }
         } else if hog_eat(mut p,"numbers") {
             if !hog_eat(mut p,"(") { return .None }
@@ -842,6 +1096,127 @@ test "HogQL person.properties works inside hogql property filters" {
     assert plan.sql.contains("LEFT JOIN")
     assert plan.sql.contains("persons_mirror")
     assert plan.sql.contains("JSONExtractRaw(pm.person_properties,${sql_text("email")})")
+}
+
+// Upstream posthog/hogql/test/test_query.py:760-782
+// test_query_joins_events_first_to_persons:
+// SELECT events.event, persons.properties.email FROM events JOIN persons
+// ON events.person_id = persons.id WHERE events.event = 'pageview'
+test "HogQL explicit JOIN persons on events.person_id = persons.id" {
+    let pjoin = "(SELECT team_id,person_uuid,argMax(properties,version) AS person_properties,argMax(is_deleted,version) AS person_is_deleted FROM persons_mirror GROUP BY team_id,person_uuid) AS pm ON pm.team_id=events_with_people.team_id AND concat('p:',pm.person_uuid)=events_with_people.resolved_person_id AND pm.person_is_deleted=0"
+    let ev = "JSONExtractString(payload,${sql_text("event")})"
+    let email = "JSONExtractRaw(pm.person_properties,${sql_text("email")})"
+    let prop = "multiIf(pm.person_is_deleted=1,NULL,$email IN ('','null'),NULL,JSONType($email)='String',JSONExtractString($email),$email)"
+    let query = std.json.Value.parse(r#"{"query":"SELECT events.event, persons.properties.email FROM events JOIN persons ON events.person_id = persons.id WHERE events.event = 'pageview'"}"#)?
+    let plan = hog_plan(query,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert plan.sql.contains("FROM events_with_people JOIN $pjoin")
+    assert plan.sql.contains("AND (resolved_person_id = multiIf(pm.person_is_deleted=1 OR empty(pm.person_uuid),NULL,pm.person_uuid)) WHERE events_with_people.team_id=${sql_text("demo")}")
+    assert plan.sql.contains("$ev AS col0")
+    assert plan.sql.contains("$prop AS col1")
+    assert plan.sql.contains("AND ($ev = ${sql_text("pageview")})")
+}
+
+// Upstream posthog/hogql/test/test_base.py:268-269 (JOIN and LEFT JOIN with
+// aliases) and posthog/hogql/test/_test_parser.py:4416 (trailing semicolon).
+test "HogQL aliased events/persons joins rewrite to the fixed pm templates" {
+    let ev = "JSONExtractString(payload,${sql_text("event")})"
+    let pid = "multiIf(pm.person_is_deleted=1 OR empty(pm.person_uuid),NULL,pm.person_uuid)"
+    let joined = std.json.Value.parse(r#"{"query":"SELECT e.event, p.id FROM events e JOIN persons p ON e.person_id = p.id;"}"#)?
+    let plan = hog_plan(joined,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert plan.sql.contains("FROM events_with_people JOIN (SELECT team_id,person_uuid")
+    assert plan.sql.contains("AND pm.person_is_deleted=0")
+    assert plan.sql.contains("$ev AS col0")
+    assert plan.sql.contains("$pid AS col1")
+    let left = std.json.Value.parse(r#"{"query":"SELECT e.event FROM events e LEFT JOIN persons p ON e.person_id = p.id"}"#)?
+    let plan2 = hog_plan(left,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert plan2.sql.contains("FROM events_with_people LEFT JOIN (SELECT team_id,person_uuid")
+    assert !plan2.sql.contains("pm.person_is_deleted=0")
+    assert plan2.sql.contains("$ev AS col0")
+    // Reversed equality plus an extra conjunct (upstream printer tests use
+    // `persons.id = events.person_id AND persons.id IN (...)`).
+    let rev = std.json.Value.parse(r#"{"query":"select persons.id as person_id from events join persons on persons.id = events.person_id and persons.id in (1,2,3)"}"#)?
+    let plan3 = hog_plan(rev,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert plan3.sql.contains("$pid AS col0")
+    assert plan3.sql.contains("IN (1,2,3)")
+    // Lazy `person.id = person_id` equality form also satisfies the join.
+    let lazy = std.json.Value.parse(r#"{"query":"select person.properties.email from events join persons on person.id = person_id"}"#)?
+    let plan4 = hog_plan(lazy,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert plan4.sql.contains("JOIN (SELECT team_id,person_uuid")
+    assert plan4.sql.contains("JSONExtractRaw(pm.person_properties,${sql_text("email")})")
+    // Alias on a bare FROM events (no join) still resolves qualified refs.
+    let bare = std.json.Value.parse(r#"{"query":"select e.event, e.person_id from events AS e"}"#)?
+    let plan5 = hog_plan(bare,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert plan5.sql.contains("$ev AS col0")
+    assert plan5.sql.contains("resolved_person_id AS col1")
+    assert plan5.sql.contains("FROM events_with_people WHERE")
+    // Qualified refs also resolve inside hogql property filters (mask).
+    let filt = std.json.Value.parse(r#"{"query":"select e.event from events e join persons p on e.person_id = p.id where {filters}","filters":{"properties":[{"type":"hogql","key":"p.properties.email = 'a@b.c'"}]}}"#)?
+    let plan6 = hog_plan(filt,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert plan6.sql.contains("JSONExtractRaw(pm.person_properties,${sql_text("email")})")
+}
+
+// Upstream posthog/hogql/test/test_base.py:279 (IN subquery), :308 (IN
+// subquery AND now()), :280 (scalar subquery in SELECT); test_resolver.py:2526
+// (person_id IN (SELECT person_id FROM events)).
+test "HogQL IN and scalar subqueries in WHERE re-emit with the team predicate" {
+    let team_sql = "team_id=${sql_text("demo")}"
+    let distinct = "JSONExtractString(payload,${sql_text("distinct_id")})"
+    let ev = "JSONExtractString(payload,${sql_text("event")})"
+    let q1 = std.json.Value.parse(r#"{"query":"SELECT event FROM events WHERE distinct_id IN (SELECT distinct_id FROM events WHERE event = 'x')"}"#)?
+    let p1 = hog_plan(q1,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p1.sql.contains("IN (SELECT $distinct FROM events WHERE $team_sql")
+    assert p1.sql.contains("AND ($ev = ${sql_text("x")})")
+    let q2 = std.json.Value.parse(r#"{"query":"SELECT event FROM events WHERE event IN (SELECT event FROM events) AND timestamp > now()"}"#)?
+    let p2 = hog_plan(q2,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p2.sql.contains("IN (SELECT $ev FROM events WHERE $team_sql)")
+    assert p2.sql.contains("now('UTC')")
+    let q3 = std.json.Value.parse(r#"{"query":"SELECT event FROM events WHERE person_id IN (SELECT person_id FROM events)"}"#)?
+    let p3 = hog_plan(q3,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p3.sql.contains("FROM events_with_people WHERE")
+    assert p3.sql.contains("IN (SELECT resolved_person_id FROM events_with_people WHERE $team_sql)")
+    let q4 = std.json.Value.parse(r#"{"query":"SELECT (SELECT count() FROM events) AS total"}"#)?
+    let p4 = hog_plan(q4,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p4.sql.contains("(SELECT count() FROM events WHERE $team_sql) AS col0")
+    let q5 = std.json.Value.parse(r#"{"query":"select event from events where number > (select count() from events)"}"#)?
+    let p5 = hog_plan(q5,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p5.sql.contains("number > (SELECT count() FROM events WHERE $team_sql)")
+    let q5b = std.json.Value.parse(r#"{"query":"select event from events where (select count() from events) > 1"}"#)?
+    let p5b = hog_plan(q5b,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p5b.sql.contains("(SELECT count() FROM events WHERE $team_sql) > 1")
+    let q6 = std.json.Value.parse(r#"{"query":"select event in (select event from events) from events"}"#)?
+    let p6 = hog_plan(q6,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p6.sql.contains("IN (SELECT $ev FROM events WHERE $team_sql)")
+    // Implicit person.* inside a subquery joins the mirror inside the subquery.
+    let q7 = std.json.Value.parse(r#"{"query":"select event from events where event in (select event from events where person.properties.email = 'a@b.c')"}"#)?
+    let p7 = hog_plan(q7,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p7.sql.contains("IN (SELECT $ev FROM events_with_people LEFT JOIN (SELECT team_id,person_uuid")
+    assert p7.sql.contains("JSONExtractRaw(pm.person_properties,${sql_text("email")})")
+}
+
+test "HogQL rejects joins and subqueries outside the bounded subset" {
+    for unsupported in [
+        "SELECT e.event FROM events e RIGHT JOIN persons p ON e.person_id = p.id",
+        "SELECT e.event FROM events e FULL JOIN persons p ON e.person_id = p.id",
+        "SELECT e.event FROM events e CROSS JOIN persons p",
+        "select 1 from events join events2 on 1",
+        "select event from events join persons on 1 = 1",
+        "select event from events join persons using (id)",
+        "SELECT event, pdi.distinct_id FROM events e LEFT JOIN person_distinct_ids pdi ON pdi.distinct_id = e.distinct_id LEFT JOIN persons p ON p.id = pdi.person_id",
+        "SELECT persons.id, events.event FROM persons JOIN events ON persons.id = events.person_id LIMIT 10",
+        "SELECT e1.event, e2.event FROM events e1 JOIN events e2 ON e1.person_id = e2.person_id WHERE e1.event = 'pageview' AND e2.event = 'click'",
+        "select e.event from events e join persons p on e.person_id = p.id join persons p2 on e.person_id = p2.id",
+        "select persons.created_at from events join persons on events.person_id = persons.id",
+        "select event from events where event in (select event, distinct_id from events)",
+        "select event from events where event in (select event from events where event in (select event from events))",
+        "select event from events where event in (select event from events order by event)",
+        "select event from events where events.person_id in (select id from persons)",
+        "select event from events where event in (select event from events join persons on events.person_id = persons.id)",
+        "select cnt, event from (select count() as cnt, event from events group by event) group by cnt, event"
+    ] {
+        let obj = std.json.object()
+        obj.push("query",.Str {value:unsupported.clone()})
+        assert hog_plan(obj.finish(),"demo",1,0,"UTC","0") is .None
+    }
 }
 
 test "HogQL still rejects lambdas, unknown functions and spliced arguments" {
