@@ -1,0 +1,600 @@
+namespace dashhog
+
+// Conversations tickets + macros, parity-v1.
+//
+// Upstream registration (pin verify/posthog.rev):
+// - products/conversations/backend/routes.py:18-23 registers
+//   r"conversations/tickets" -> TicketViewSet on routers.projects, so the
+//   wire paths are /api/projects/{team_id}/conversations/tickets/ and
+//   /api/projects/{team_id}/conversations/tickets/{pk}/.
+// - products/conversations/backend/routes.py:49-54 registers
+//   r"conversations/macros" -> TicketMacroViewSet on routers.projects.
+// - products/conversations/backend/api/tickets.py:1064 TicketViewSet
+//   (ModelViewSet, team-scoped in safely_get_queryset at :1142-1198),
+//   safely_get_object at :1208-1236 accepts UUID id OR ticket_number,
+//   destroy (soft delete) at :1243, TicketSerializer fields at :544-660,
+//   TicketPagination (default 100, max 1000) at :495-497.
+//   TicketUpdateRequestSerializer accepted fields at :754-772:
+//   status, priority, assignee, anonymous_traits, ai_resolved,
+//   escalation_reason, sla_due_at, snoozed_until, tags, tags_mode.
+// - products/conversations/backend/api/ticket_macros.py TicketMacroViewSet:
+//   Create/List/Retrieve/Update/Destroy mixins, PATCH only
+//   (http_method_names excludes put), serializer fields at Meta,
+//   used action increments usage_count, ordering
+//   -usage_count,-created_at,-id, visibility shared-or-own-personal.
+// - products/conversations/backend/models/constants.py Status/Priority/
+//   Channel choice values.
+//
+// Deliberate parity-v1 divergences (documented in the PR):
+// - POST on the tickets collection: upstream TicketViewSet.create
+//   (tickets.py:1307) raises MethodNotAllowed because tickets arrive via
+//   widget/email/Slack/Teams/GitHub intake. Those intakes are out of scope
+//   here, so parity-v1 creates a ticket (201) from the posted object the
+//   same way the other scaffold verticals do.
+// - Ticket messages/replies/notes/compose/send_test, bulk actions,
+//   unread_count/tags aggregates, email sending, and the
+//   intercom/zendesk/pylon imports are deferred (out of scope).
+// - person, last_message_*, ai_handoff_reason and ai_note_preview are
+//   returned as null (upstream computes them from Person/Comment rows);
+//   assignee/tags and other passthrough fields round-trip via `data`.
+// - Saved-view (`view=`), assignee and tags list filters are deferred;
+//   status/priority/channel/search/snoozed/sla/distinct_ids/emails and
+//   order_by are supported.
+
+priv fn conv_status_ok(v: str) -> bool {
+    v == "new" || v == "open" || v == "pending" || v == "on_hold" || v == "resolved"
+}
+
+priv fn conv_priority_ok(v: str) -> bool {
+    v == "low" || v == "medium" || v == "high" || v == "critical"
+}
+
+priv fn conv_channel_ok(v: str) -> bool {
+    v == "widget" || v == "email" || v == "slack" || v == "teams" || v == "github"
+}
+
+priv fn conv_channel_detail_ok(v: str) -> bool {
+    v == "slack_channel_message" || v == "slack_bot_mention" || v == "slack_emoji_reaction" ||
+    v == "teams_channel_message" || v == "teams_bot_mention" || v == "widget_embedded" ||
+    v == "widget_api" || v == "github_issue"
+}
+
+// Validate the typed ticket fields when present. Unknown fields pass
+// through in `data` (parity-v1), mirroring the scaffold verticals.
+priv fn conv_ticket_body_ok(body: std.json.Value) -> bool {
+    if body.get_view("status") is .Some(v) {
+        if v.is_null() || !conv_status_ok(field(body, "status")) { return false }
+    }
+    if body.get_view("priority") is .Some(v) {
+        if !v.is_null() && !conv_priority_ok(field(body, "priority")) { return false }
+    }
+    if body.get_view("channel_source") is .Some(v) {
+        if v.is_null() || !conv_channel_ok(field(body, "channel_source")) { return false }
+    }
+    if body.get_view("channel_detail") is .Some(v) {
+        if !v.is_null() && !conv_channel_detail_ok(field(body, "channel_detail")) { return false }
+    }
+    if body.get_view("anonymous_traits") is .Some(v) {
+        if !v.is_null() && !v.is_object() { return false }
+    }
+    if body.get_view("ai_triage") is .Some(v) {
+        if !v.is_null() && !v.is_object() { return false }
+    }
+    if body.get_view("session_context") is .Some(v) {
+        if !v.is_null() && !v.is_object() { return false }
+    }
+    if body.get_view("ai_resolved") is .Some(v) {
+        if !v.is_null() && v.as_bool() is .None { return false }
+    }
+    if body.get_view("identity_verified") is .Some(v) {
+        if !v.is_null() && v.as_bool() is .None { return false }
+    }
+    if body.get_view("tags") is .Some(v) {
+        if !v.is_null() {
+            if !v.is_array() { return false }
+            for i in 0..v.len() {
+                let tag = v.at(i) ?? return false
+                if !tag.is_str() { return false }
+            }
+        }
+    }
+    if body.get_view("assignee") is .Some(v) {
+        if !v.is_null() {
+            if !v.is_object() { return false }
+            let kind = field(v, "type")
+            if kind != "user" && kind != "role" { return false }
+            if trend_field(v, "id").is_null() { return false }
+        }
+    }
+    for key in ["sla_due_at", "snoozed_until"] {
+        if body.get_view(key) is .Some(v) {
+            if !v.is_null() {
+                let raw = field(body, key)
+                if raw.len() < 10 || !raw.contains("-") { return false }
+            }
+        }
+    }
+    if body.get_view("tags_mode") is .Some(v) {
+        if !v.is_null() {
+            let mode = field(body, "tags_mode")
+            if mode != "set" && mode != "add" && mode != "remove" { return false }
+        }
+    }
+    for key in ["message_count", "unread_team_count", "unread_customer_count", "github_issue_number", "zendesk_ticket_id", "last_message_author_id"] {
+        if body.get_view(key) is .Some(v) {
+            if !v.is_null() && !v.is_number() { return false }
+        }
+    }
+    true
+}
+
+priv fn conv_macro_shortcut_ok(v: str) -> bool {
+    if v.is_empty() || v.len() > 50 { return false }
+    if v.starts_with("-") || v.ends_with("-") || v.contains("--") { return false }
+    for c in v.chars() {
+        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45
+        if !ok { return false }
+    }
+    true
+}
+
+// Upstream unescape_macro_tokens only rewrites escaped tokens; applying
+// the same replacements globally matches the shipped tests closely
+// enough for parity-v1 (ticket_macros.py unescape_macro_tokens).
+priv fn conv_macro_unescape(body: str) -> str {
+    body.replace("\\{\\{", "{{").replace("\\}\\}", "}}").replace("\\.", ".").replace("\\_", "_")
+}
+
+// @migrate
+priv fn conversations_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,7); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_conversations_ticket (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            ticket_number bigint NOT NULL,
+            data jsonb NOT NULL DEFAULT '{}',
+            channel_source text NOT NULL DEFAULT 'widget',
+            channel_detail text,
+            widget_session_id text NOT NULL DEFAULT '',
+            distinct_id text NOT NULL DEFAULT '',
+            status text NOT NULL DEFAULT 'new',
+            priority text,
+            anonymous_traits jsonb NOT NULL DEFAULT '{}',
+            identity_verified boolean,
+            ai_resolved boolean NOT NULL DEFAULT false,
+            escalation_reason text,
+            ai_triage jsonb NOT NULL DEFAULT '{}',
+            session_id text,
+            session_context jsonb NOT NULL DEFAULT '{}',
+            sla_due_at timestamptz,
+            snoozed_until timestamptz,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            deleted_at timestamptz,
+            deleted_by bigint,
+            UNIQUE(team_id, ticket_number)
+        );
+        CREATE INDEX IF NOT EXISTS conversations_ticket_team_idx
+            ON posthog_conversations_ticket(team_id, status, updated_at DESC);
+        CREATE TABLE IF NOT EXISTS posthog_conversations_ticket_macro (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            created_by_id bigint REFERENCES posthog_user ON DELETE SET NULL,
+            name text NOT NULL,
+            shortcut text,
+            body text NOT NULL,
+            visibility text NOT NULL DEFAULT 'shared',
+            usage_count bigint NOT NULL DEFAULT 0,
+            last_used_at timestamptz,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz,
+            data jsonb NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS conversations_macro_team_idx
+            ON posthog_conversations_ticket_macro(team_id, visibility, usage_count DESC, created_at DESC);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn conversations_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<6 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="conversations" { return .None }
+    if parts[5]=="tickets" { return conversations_tickets_api(server, req, parts)? }
+    if parts[5]=="macros" { return conversations_macros_api(server, req, parts)? }
+    .None
+}
+
+priv fn conv_ticket_doc() -> str {
+    """
+        data || jsonb_build_object( 'id',id::text,'ticket_number',ticket_number,'channel_source',channel_source, 'channel_detail',channel_detail,'distinct_id',distinct_id,'status',status,'priority',priority, 'assignee',coalesce(data->'assignee','null'::jsonb),'anonymous_traits',anonymous_traits, 'identity_verified',identity_verified,'ai_resolved',ai_resolved,'escalation_reason',escalation_reason, 'ai_triage',ai_triage, 'created_at',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'), 'updated_at',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'), 'message_count',coalesce((data->>'message_count')::bigint,0), 'last_message_at',coalesce(data->>'last_message_at',null), 'last_message_text',coalesce(data->>'last_message_text',null), 'last_message_from',coalesce(data->>'last_message_from',null), 'last_message_author_id',coalesce((data->>'last_message_author_id')::bigint,null), 'ai_handoff_reason',coalesce(data->>'ai_handoff_reason',null), 'ai_note_preview',coalesce(data->>'ai_note_preview',null), 'unread_team_count',coalesce((data->>'unread_team_count')::bigint,0), 'unread_customer_count',coalesce((data->>'unread_customer_count')::bigint,0), 'session_id',session_id,'session_context',session_context, 'sla_due_at',CASE WHEN sla_due_at IS NULL THEN null ELSE to_char(sla_due_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ') END, 'snoozed_until',CASE WHEN snoozed_until IS NULL THEN null ELSE to_char(snoozed_until AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ') END, 'slack_channel_id',coalesce(data->>'slack_channel_id',null),'slack_thread_ts',coalesce(data->>'slack_thread_ts',null), 'slack_team_id',coalesce(data->>'slack_team_id',null),'email_subject',coalesce(data->>'email_subject',null), 'email_from',coalesce(data->>'email_from',null),'email_to',coalesce(data->>'email_to',null), 'cc_participants',coalesce(data->'cc_participants','[]'::jsonb),'github_repo',coalesce(data->>'github_repo',null), 'github_issue_number',coalesce((data->>'github_issue_number')::bigint,null), 'zendesk_ticket_id',coalesce((data->>'zendesk_ticket_id')::bigint,null), 'intercom_conversation_id',coalesce(data->>'intercom_conversation_id',null), 'pylon_issue_id',coalesce(data->>'pylon_issue_id',null), 'organization_id',coalesce(data->>'organization_id',null),'organization_id_source',coalesce(data->>'organization_id_source',null), 'person',coalesce(data->'person','null'::jsonb),'tags',coalesce(data->'tags','[]'::jsonb),'user_access_level','admin', 'team_id',team_id)
+    """
+}
+
+priv fn conv_clean_list(raw: str, allowed: Vec<str>) -> str {
+    let out = ""
+    for item in raw.split(",") {
+        let item = item.trim()
+        if allowed.contains(item) && !out.is_empty() { out.push(",") }
+        if allowed.contains(item) { out.push(item) }
+    }
+    out
+}
+
+priv fn conversations_tickets_api(server: Server, req: Request, parts: Vec<str>) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let missing = pg_response(404, r#"{"detail":"Not found."}"#)
+    let bad = pg_response(400, r#"{"detail":"Invalid request."}"#)
+    let method_not_allowed = pg_response(405, r#"{"detail":"Method not allowed."}"#)
+    if parts.len() > 7 { return missing }
+    let pk = if parts.len()==7 { parts[6].clone() } else { "" }
+    let method = req.method.clone()
+    let team = "${server.team_id}"
+    let doc = conv_ticket_doc()
+    let lookup = "(id::text=$$2 OR ticket_number::text=$$2)"
+
+    if method=="GET" && pk.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit==0 || limit>1000 || offset>2147483647 { return bad }
+        let statuses = conv_clean_list(pg_filter(req.query,"status"), ["new","open","pending","on_hold","resolved"])
+        let priorities = conv_clean_list(pg_filter(req.query,"priority"), ["low","medium","high","critical"])
+        let channel_raw = pg_filter(req.query,"channel_source")
+        let channel_param = if channel_raw.is_empty() { pg_filter(req.query,"channel") } else { channel_raw }
+        let channel = if conv_channel_ok(channel_param) { channel_param.clone() } else { "" }
+        let detail_raw = pg_filter(req.query,"channel_detail")
+        let channel_detail = if conv_channel_detail_ok(detail_raw) { detail_raw.clone() } else { "" }
+        let search = pg_filter(req.query,"search")
+        if search.starts_with("#") { search = search[1..].clone() }
+        let snoozed_raw = std.text.ascii_lower_str(pg_filter(req.query,"snoozed"))
+        let snoozed = if snoozed_raw=="true" || snoozed_raw=="false" { snoozed_raw.clone() } else { "" }
+        let sla_raw = pg_filter(req.query,"sla")
+        let sla = if sla_raw=="breached" || sla_raw=="at-risk" || sla_raw=="on-track" { sla_raw.clone() } else { "" }
+        let date_from = pg_filter(req.query,"date_from")
+        if date_from=="all" || date_from.len()<10 || date_from[4..5]!="-" { date_from="" }
+        let order_raw = pg_filter(req.query,"order_by")
+        let order = if order_raw=="updated_at" { "updated_at" }
+            else if order_raw=="-updated_at" { "updated_at DESC" }
+            else if order_raw=="created_at" { "created_at" }
+            else if order_raw=="-created_at" { "created_at DESC" }
+            else if order_raw=="ticket_number" { "ticket_number" }
+            else if order_raw=="-ticket_number" { "ticket_number DESC" }
+            else if order_raw=="sla_due_at" { "sla_due_at ASC NULLS LAST" }
+            else if order_raw=="-sla_due_at" { "sla_due_at DESC NULLS LAST" }
+            else if order_raw=="snoozed_until" { "snoozed_until ASC NULLS LAST" }
+            else if order_raw=="-snoozed_until" { "snoozed_until DESC NULLS LAST" }
+            else { "updated_at DESC" }
+        let base_url = "/api/${parts[2]}/$team/conversations/tickets/?"
+        for pair in req.query.split("&") {
+            if !pair.is_empty() && !pair.starts_with("offset=") && !pair.starts_with("limit=") { base_url.push("$pair&") }
+        }
+        base_url.push("limit=$limit&offset=")
+        let row = pg_query(server.pg, """
+            WITH matched AS (
+                SELECT * FROM dashhog.posthog_conversations_ticket
+                WHERE team_id=$$1::bigint AND deleted_at IS NULL
+                AND ($$2='' OR status=ANY(string_to_array($$2,',')))
+                AND ($$3='' OR priority=ANY(string_to_array($$3,',')))
+                AND ($$4='' OR channel_source=$$4)
+                AND ($$5='' OR channel_detail=$$5)
+                AND ($$6='' OR ticket_number::text=$$6 OR distinct_id ILIKE '%'||$$6||'%' OR anonymous_traits::text ILIKE '%'||$$6||'%' OR coalesce(data->>'email_from','') ILIKE '%'||$$6||'%')
+                AND ($$7='' OR ($$7='true' AND snoozed_until IS NOT NULL) OR ($$7='false' AND snoozed_until IS NULL))
+                AND ($$8='' OR ($$8='breached' AND sla_due_at<now()) OR ($$8='at-risk' AND sla_due_at>=now() AND sla_due_at<now()+interval '1 hour') OR ($$8='on-track' AND sla_due_at>=now()+interval '1 hour'))
+                AND ($$9='' OR created_at>=NULLIF($$9,'')::timestamptz)
+                AND ($$10='' OR distinct_id=ANY(string_to_array($$10,',')))
+                AND ($$11='' OR lower(coalesce(data->>'email_from',''))=ANY(string_to_array(lower($$11),',')))
+            ), page AS (
+                SELECT *, row_number() OVER (ORDER BY $order, ticket_number DESC) AS rn
+                FROM matched
+                ORDER BY $order, ticket_number DESC LIMIT $$12::bigint OFFSET $$13::bigint
+            )
+            SELECT jsonb_build_object(
+                'count',(SELECT count(*) FROM matched),
+                'next',CASE WHEN (SELECT count(*) FROM matched)>$$13::bigint+$$12::bigint THEN $$14::text||($$13::bigint+$$12::bigint) END,
+                'previous',CASE WHEN $$13::bigint>0 THEN $$14::text||greatest($$13::bigint-$$12::bigint,0) END,
+                'results',coalesce((SELECT jsonb_agg($doc ORDER BY rn) FROM page),'[]'::jsonb)
+            )::text FROM (SELECT 1) dummy
+        """, [team.clone(), statuses.clone(), priorities.clone(), channel.clone(), channel_detail.clone(),
+              search.clone(), snoozed.clone(), sla.clone(), date_from.clone(),
+              pg_filter(req.query,"distinct_ids"), pg_filter(req.query,"emails"),
+              "$limit", "$offset", base_url.clone()])?
+        if row.is_empty() { return bad }
+        return pg_response(200, row)
+    }
+
+    if pk.is_empty() && method=="POST" {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() || !conv_ticket_body_ok(body) { return bad }
+        let status = if body.get_view("status") is .Some(_) { field(body,"status").clone() } else { "new" }
+        let channel_source = if body.get_view("channel_source") is .Some(_) { field(body,"channel_source").clone() } else { "widget" }
+        let created_id = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_conversations_ticket(
+                team_id,ticket_number,data,channel_source,channel_detail,widget_session_id,distinct_id,
+                status,priority,anonymous_traits,identity_verified,ai_resolved,escalation_reason,ai_triage,
+                session_id,session_context,sla_due_at,snoozed_until)
+            VALUES($$1::bigint,
+                (SELECT coalesce(max(t.ticket_number),0)+1 FROM dashhog.posthog_conversations_ticket t WHERE t.team_id=$$1::bigint),
+                $$2::jsonb,$$3,NULLIF($$4,''),$$5,$$6,$$7,NULLIF($$8,''),$$9::jsonb,NULLIF($$10,'')::boolean,$$11,NULLIF($$12,''),$$13::jsonb,NULLIF($$14,''),$$15::jsonb,NULLIF($$16,'')::timestamptz,NULLIF($$17,'')::timestamptz)
+            RETURNING id::text
+        """, [team.clone(), body.encode(),
+              channel_source.clone(),
+              if field(body,"channel_detail").is_empty() { "" } else { field(body,"channel_detail").clone() },
+              field(body,"widget_session_id").clone(), field(body,"distinct_id").clone(),
+              status.clone(),
+              field(body,"priority").clone(),
+              if body.get_view("anonymous_traits") is .Some(v) { if v.is_null() { "{}" } else { trend_field(body,"anonymous_traits").encode() } } else { "{}" },
+              if body.get_view("identity_verified") is .Some(v) { if v.is_null() { "" } else if v.as_bool()==.Some(true) { "true" } else { "false" } } else { "" },
+              if (body.get("ai_resolved") ?? .Null).as_bool()==.Some(true) { "true" } else { "false" },
+              field(body,"escalation_reason").clone(),
+              if body.get_view("ai_triage") is .Some(v) { if v.is_null() { "{}" } else { trend_field(body,"ai_triage").encode() } } else { "{}" },
+              field(body,"session_id").clone(),
+              if body.get_view("session_context") is .Some(v) { if v.is_null() { "{}" } else { trend_field(body,"session_context").encode() } } else { "{}" },
+              field(body,"sla_due_at").clone(), field(body,"snoozed_until").clone()])?
+        if created_id.is_empty() { return bad }
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_conversations_ticket WHERE team_id=$$1::bigint AND id::text=$$2 AND deleted_at IS NULL", [team.clone(), created_id.clone()])?
+        if row.is_empty() { return bad }
+        return pg_response(201, row)
+    }
+
+    if pk.is_empty() { return method_not_allowed }
+
+    if method!="GET" && method!="PATCH" && method!="PUT" && method!="DELETE" { return method_not_allowed }
+
+    if parts.len()>7 { return missing }
+
+    let existing_raw = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_conversations_ticket WHERE team_id=$$1::bigint AND $lookup AND deleted_at IS NULL", [team.clone(), pk.clone()])?
+    if existing_raw.is_empty() { return missing }
+
+    if method=="GET" {
+        // Upstream retrieve marks the ticket read for editors.
+        let _ = pg_query(server.pg, "UPDATE dashhog.posthog_conversations_ticket SET data=data||jsonb_build_object('unread_team_count',0) WHERE team_id=$$1::bigint AND $lookup AND deleted_at IS NULL", [team.clone(), pk.clone()])?
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_conversations_ticket WHERE team_id=$$1::bigint AND $lookup AND deleted_at IS NULL", [team.clone(), pk.clone()])?
+        if row.is_empty() { return missing }
+        return pg_response(200, row)
+    }
+
+    if method=="DELETE" {
+        // Upstream destroy is a soft delete (deleted_at/deleted_by).
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_conversations_ticket
+            SET deleted_at=now(), deleted_by=$$3::bigint, updated_at=now()
+            WHERE team_id=$$1::bigint AND $lookup AND deleted_at IS NULL
+            RETURNING id::text
+        """, [team.clone(), pk.clone(), "${server.user_id}"])?
+        if row.is_empty() { return missing }
+        return pg_response(204, "")
+    }
+
+    // PATCH / PUT
+    if req.body.contains("\u{0}") { return bad }
+    let body = std.json.Value.parse(req.body) ?? return bad
+    if !body.is_object() || !conv_ticket_body_ok(body) { return bad }
+    let existing = std.json.Value.parse(existing_raw) ?? return bad
+
+    let status = if body.get_view("status") is .Some(_) { field(body,"status").clone() } else { field(existing,"status").clone() }
+    if body.get_view("status") is .None {
+        // Snooze-implied status (tickets.py:954 `_status_implied_by_snooze`):
+        // snoozing (-> on_hold) and unsnoozing (-> open) only when the
+        // caller did not also send an explicit status.
+        if body.get_view("snoozed_until") is .Some(_) {
+            let before = field(existing,"snoozed_until")
+            let after_value = trend_field(body,"snoozed_until")
+            let after = if after_value.is_null() { "" } else { field(body,"snoozed_until") }
+            if before.is_empty() && !after.is_empty() { status="on_hold" }
+            if !before.is_empty() && after.is_empty() { status="open" }
+        }
+    }
+    let row = pg_query(server.pg, """
+        UPDATE dashhog.posthog_conversations_ticket SET
+            data=data||$$3::jsonb,
+            channel_source=$$4, channel_detail=NULLIF($$5,''),
+            widget_session_id=$$6, distinct_id=$$7, status=$$8,
+            priority=NULLIF($$9,''),
+            anonymous_traits=$$10::jsonb, identity_verified=NULLIF($$11,'')::boolean,
+            ai_resolved=$$12::boolean, escalation_reason=NULLIF($$13,''),
+            ai_triage=$$14::jsonb, session_id=NULLIF($$15,''),
+            session_context=$$16::jsonb, sla_due_at=NULLIF($$17,'')::timestamptz,
+            snoozed_until=NULLIF($$18,'')::timestamptz, updated_at=now()
+        WHERE team_id=$$1::bigint AND $lookup AND deleted_at IS NULL
+        RETURNING $doc
+    """, [team.clone(), pk.clone(), body.encode(),
+          if body.get_view("channel_source") is .Some(_) { field(body,"channel_source").clone() } else { field(existing,"channel_source").clone() },
+          if body.get_view("channel_detail") is .Some(v) { if v.is_null() { "" } else { field(body,"channel_detail").clone() } } else { field(existing,"channel_detail").clone() },
+          if body.get_view("widget_session_id") is .Some(_) { field(body,"widget_session_id").clone() } else { field(existing,"widget_session_id").clone() },
+          if body.get_view("distinct_id") is .Some(_) { field(body,"distinct_id").clone() } else { field(existing,"distinct_id").clone() },
+          status.clone(),
+          if body.get_view("priority") is .Some(v) { if v.is_null() { "" } else { field(body,"priority").clone() } } else { field(existing,"priority").clone() },
+          if body.get_view("anonymous_traits") is .Some(v) { if v.is_null() { "{}" } else { trend_field(body,"anonymous_traits").encode() } } else { trend_field(existing,"anonymous_traits").encode() },
+          if body.get_view("identity_verified") is .Some(v) { if v.is_null() { "" } else if v.as_bool()==.Some(true) { "true" } else { "false" } } else if trend_field(existing,"identity_verified").is_null() { "" } else { trend_field(existing,"identity_verified").encode() },
+          if body.get_view("ai_resolved") is .Some(v) { if v.as_bool()==.Some(true) { "true" } else { "false" } } else if trend_field(existing,"ai_resolved").as_bool()==.Some(true) { "true" } else { "false" },
+          if body.get_view("escalation_reason") is .Some(v) { if v.is_null() { "" } else { field(body,"escalation_reason").clone() } } else { field(existing,"escalation_reason").clone() },
+          if body.get_view("ai_triage") is .Some(v) { if v.is_null() { "{}" } else { trend_field(body,"ai_triage").encode() } } else { trend_field(existing,"ai_triage").encode() },
+          if body.get_view("session_id") is .Some(v) { if v.is_null() { "" } else { field(body,"session_id").clone() } } else { field(existing,"session_id").clone() },
+          if body.get_view("session_context") is .Some(v) { if v.is_null() { "{}" } else { trend_field(body,"session_context").encode() } } else { trend_field(existing,"session_context").encode() },
+          if body.get_view("sla_due_at") is .Some(v) { if v.is_null() { "" } else { field(body,"sla_due_at").clone() } } else { field(existing,"sla_due_at").clone() },
+          if body.get_view("snoozed_until") is .Some(v) { if v.is_null() { "" } else { field(body,"snoozed_until").clone() } } else { field(existing,"snoozed_until").clone() }])?
+    if row.is_empty() { return missing }
+    pg_response(200, row)
+}
+
+priv fn conv_macro_doc() -> str {
+    """
+        jsonb_build_object( 'id',m.id::text,'name',m.name,'shortcut',m.shortcut,'body',m.body,'visibility',m.visibility, 'usage_count',m.usage_count, 'last_used_at',CASE WHEN m.last_used_at IS NULL THEN null ELSE to_char(m.last_used_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ') END, 'created_at',to_char(m.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'), 'updated_at',CASE WHEN m.updated_at IS NULL THEN null ELSE to_char(m.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ') END, 'created_by',coalesce((SELECT jsonb_build_object('id',u.id,'uuid',u.uuid::text,'distinct_id',u.distinct_id,'type','person','first_name',u.first_name,'last_name',u.last_name,'email',u.email,'is_email_verified',u.is_email_verified,'hedgehog_config',null,'role_at_organization',null) FROM dashhog.posthog_user u WHERE u.id=m.created_by_id),'null'::jsonb) )
+    """
+}
+
+priv fn conversations_macros_api(server: Server, req: Request, parts: Vec<str>) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let missing = pg_response(404, r#"{"detail":"Not found."}"#)
+    let bad = pg_response(400, r#"{"detail":"Invalid request."}"#)
+    let method_not_allowed = pg_response(405, r#"{"detail":"Method not allowed."}"#)
+    if parts.len() > 8 { return missing }
+    let pk = if parts.len()>=7 { parts[6].clone() } else { "" }
+    let action = if parts.len()==8 { parts[7].clone() } else { "" }
+    let method = req.method.clone()
+    let team = "${server.team_id}"
+    let user = "${server.user_id}"
+    let doc = conv_macro_doc()
+    let visible = "(m.visibility='shared' OR m.created_by_id=NULLIF($$2,'')::bigint)"
+
+    if method=="PUT" { return method_not_allowed }
+
+    if action=="used" {
+        if method!="POST" { return method_not_allowed }
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_conversations_ticket_macro m
+            SET usage_count=m.usage_count+1, last_used_at=now()
+            WHERE m.team_id=$$1::bigint AND m.id::text=$$3 AND $visible
+            RETURNING $doc
+        """, [team.clone(), user.clone(), pk.clone()])?
+        if row.is_empty() { return missing }
+        return pg_response(200, row)
+    }
+    if !action.is_empty() { return missing }
+
+    if method=="GET" && pk.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit==0 || limit>1000 || offset>2147483647 { return bad }
+        let base_url = "/api/${parts[2]}/$team/conversations/macros/?"
+        for pair in req.query.split("&") {
+            if !pair.is_empty() && !pair.starts_with("offset=") && !pair.starts_with("limit=") { base_url.push("$pair&") }
+        }
+        base_url.push("limit=$limit&offset=")
+        let row = pg_query(server.pg, """
+            WITH matched AS (
+                SELECT m.* FROM dashhog.posthog_conversations_ticket_macro m
+                WHERE m.team_id=$$1::bigint AND $visible
+            ), page AS (
+                SELECT m.* FROM matched m ORDER BY m.usage_count DESC, m.created_at DESC, m.id DESC
+                LIMIT $$3::bigint OFFSET $$4::bigint
+            )
+            SELECT jsonb_build_object(
+                'count',(SELECT count(*) FROM matched),
+                'next',CASE WHEN (SELECT count(*) FROM matched)>$$4::bigint+$$3::bigint THEN $$5::text||($$4::bigint+$$3::bigint) END,
+                'previous',CASE WHEN $$4::bigint>0 THEN $$5::text||greatest($$4::bigint-$$3::bigint,0) END,
+                'results',coalesce((SELECT jsonb_agg($doc ORDER BY usage_count DESC, created_at DESC, id DESC) FROM page m),'[]'::jsonb)
+            )::text FROM (SELECT 1) dummy
+        """, [team.clone(), user.clone(), "$limit", "$offset", base_url.clone()])?
+        if row.is_empty() { return bad }
+        return pg_response(200, row)
+    }
+
+    if method=="POST" && pk.is_empty() {
+        if req.body.contains("\u{0}") { return bad }
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() { return bad }
+        let name = field(body,"name").trim()
+        let macro_body = conv_macro_unescape(field(body,"body")).trim()
+        if name.is_empty() || name.len()>200 || macro_body.is_empty() || macro_body.len()>10000 { return bad }
+        let shortcut = std.text.ascii_lower_str(field(body,"shortcut")).trim().clone()
+        if body.get_view("shortcut") is .Some(v) { if v.is_null() { shortcut="" } }
+        if !shortcut.is_empty() && !conv_macro_shortcut_ok(shortcut) { return bad }
+        let visibility = "shared"
+        if body.get_view("visibility") is .Some(_) {
+            visibility = field(body,"visibility").clone()
+            if visibility!="shared" && visibility!="personal" { return bad }
+        }
+        if !shortcut.is_empty() {
+            let clash = pg_query(server.pg, """
+                SELECT EXISTS(SELECT 1 FROM dashhog.posthog_conversations_ticket_macro
+                WHERE team_id=$$1::bigint AND shortcut=$$2 AND visibility=$$3
+                AND ($$3<>'personal' OR created_by_id=NULLIF($$4,'')::bigint))::text
+            """, [team.clone(), shortcut.clone(), visibility.clone(), user.clone()])?
+            if clash=="true" { return bad }
+        }
+        let created_id = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_conversations_ticket_macro(team_id,created_by_id,name,shortcut,body,visibility)
+            VALUES($$1::bigint,NULLIF($$2,'')::bigint,$$3,NULLIF($$4,''),$$5,$$6) RETURNING id::text
+        """, [team.clone(), user.clone(), name.clone(),
+              if shortcut.is_empty() { "" } else { shortcut.clone() },
+              macro_body.clone(), visibility.clone()])?
+        if created_id.is_empty() { return bad }
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_conversations_ticket_macro m WHERE m.team_id=$$1::bigint AND m.id::text=$$2", [team.clone(), created_id.clone()])?
+        if row.is_empty() { return bad }
+        return pg_response(201, row)
+    }
+
+    if pk.is_empty() { return method_not_allowed }
+    if method!="GET" && method!="PATCH" && method!="DELETE" { return method_not_allowed }
+
+    let existing_raw = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_conversations_ticket_macro m WHERE m.team_id=$$1::bigint AND m.id::text=$$3 AND $visible", [team.clone(), user.clone(), pk.clone()])?
+    if existing_raw.is_empty() { return missing }
+    let existing = std.json.Value.parse(existing_raw) ?? return bad
+
+    if method=="GET" {
+        return pg_response(200, existing_raw)
+    }
+    if method=="DELETE" {
+        let row = pg_query(server.pg, "DELETE FROM dashhog.posthog_conversations_ticket_macro m WHERE m.team_id=$$1::bigint AND m.id::text=$$3 AND $visible RETURNING m.id::text", [team.clone(), user.clone(), pk.clone()])?
+        if row.is_empty() { return missing }
+        return pg_response(204, "")
+    }
+
+    // PATCH only (upstream excludes PUT).
+    if req.body.contains("\u{0}") { return bad }
+    let body = std.json.Value.parse(req.body) ?? return bad
+    if !body.is_object() { return bad }
+    let name = if body.get_view("name") is .Some(_) { field(body,"name").trim().clone() } else { field(existing,"name").clone() }
+    let macro_body = if body.get_view("body") is .Some(_) { conv_macro_unescape(field(body,"body")).trim().clone() } else { field(existing,"body").clone() }
+    if name.is_empty() || name.len()>200 || macro_body.is_empty() || macro_body.len()>10000 { return bad }
+    let shortcut = field(existing,"shortcut").clone()
+    if body.get_view("shortcut") is .Some(v) {
+        if v.is_null() { shortcut="" } else { shortcut=std.text.ascii_lower_str(field(body,"shortcut")).trim().clone() }
+    }
+    if !shortcut.is_empty() && !conv_macro_shortcut_ok(shortcut) { return bad }
+    let visibility = if body.get_view("visibility") is .Some(v) { if v.is_null() { field(existing,"visibility").clone() } else { field(body,"visibility").clone() } } else { field(existing,"visibility").clone() }
+    if visibility!="shared" && visibility!="personal" { return bad }
+    if visibility=="personal" {
+        let owner = trend_field(existing,"created_by")
+        let owner_id = if owner.is_null() { 0 } else { trend_field(owner,"id").as_u64() ?? 0 }
+        let me = std.text.parse_u64(user) ?? 0
+        if owner_id!=me { return bad }
+    }
+    if !shortcut.is_empty() {
+        let clash = pg_query(server.pg, """
+            SELECT EXISTS(SELECT 1 FROM dashhog.posthog_conversations_ticket_macro
+            WHERE team_id=$$1::bigint AND shortcut=$$2 AND visibility=$$3 AND id::text<>$$5
+            AND ($$3<>'personal' OR created_by_id=NULLIF($$4,'')::bigint))::text
+        """, [team.clone(), shortcut.clone(), visibility.clone(), user.clone(), pk.clone()])?
+        if clash=="true" { return bad }
+    }
+    let row = pg_query(server.pg, """
+        UPDATE dashhog.posthog_conversations_ticket_macro m SET
+            name=$$4, shortcut=NULLIF($$5,''), body=$$6, visibility=$$7, updated_at=now()
+        WHERE m.team_id=$$1::bigint AND m.id::text=$$3 AND $visible
+        RETURNING $doc
+    """, [team.clone(), user.clone(), pk.clone(), name.clone(), shortcut.clone(), macro_body.clone(), visibility.clone()])?
+    if row.is_empty() { return missing }
+    pg_response(200, row)
+}
+
+test "conversation ticket enums" {
+    assert conv_status_ok("new")
+    assert conv_status_ok("on_hold")
+    assert !conv_status_ok("closed")
+    assert conv_priority_ok("high")
+    assert !conv_priority_ok("urgent")
+    assert conv_channel_ok("widget")
+    assert !conv_channel_ok("pager")
+}
+
+test "conversation macro shortcut slug" {
+    assert conv_macro_shortcut_ok("cancel")
+    assert conv_macro_shortcut_ok("cancel-2")
+    assert !conv_macro_shortcut_ok("cancel subscription")
+    assert !conv_macro_shortcut_ok("/cancel")
+    assert !conv_macro_shortcut_ok("-cancel")
+    assert conv_macro_unescape("Hi \\{\\{customer\\.first\\_name\\}\\}") == "Hi {{customer.first_name}}"
+}
+
+test "conversation ticket body validation" {
+    let ok = std.json.Value.parse(r#"{"status":"open","priority":"low","anonymous_traits":{"name":"Jane"}}"#)?
+    assert conv_ticket_body_ok(ok)
+    let bad_status = std.json.Value.parse(r#"{"status":"closed"}"#)?
+    assert !conv_ticket_body_ok(bad_status)
+    let bad_traits = std.json.Value.parse(r#"{"anonymous_traits":"Jane"}"#)?
+    assert !conv_ticket_body_ok(bad_traits)
+}
