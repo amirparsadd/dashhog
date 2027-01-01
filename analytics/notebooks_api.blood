@@ -1,0 +1,306 @@
+namespace dashhog
+
+// Notebooks: parity-v1 CRUD over stored rows only. Rich-text/markdown
+// collaboration semantics are out of scope (collab/save, collab/presence,
+// markdown conversion of rich text, kernel/sql_v2/runs/app actions,
+// activity log, recording_comments, sharing sub-route, markdown GET
+// action): those sub-paths 404 here instead of upstream behaviour.
+// Content is stored verbatim, except upstream's create-time defaults:
+// null/missing content becomes the empty markdown-notebook document and
+// text_content is re-derived from a markdown notebook's attrs.markdown
+// (products/notebooks/backend/markdown_conversion.py:90-102,
+// presentation/views/notebook.py NotebookSerializer.create:522-539).
+// Folder sync (_create_in_folder, FileSystem), ResourceNotebook
+// account/group links (parent_resource always null), access-control
+// levels (user_access_level always "manager") and the app-builder
+// fields (app_draft/app_published/app_revision, stripped on write) are
+// deferred.
+//
+// Upstream registration: products/notebooks/backend/routes.py:20-23
+//   routers.projects.register(r"notebooks", NotebookViewSet,
+//                             "project_notebooks", ["project_id"])
+// under posthog/api/rest_router.py's projects router, so the wire path
+// is /api/projects/{team_id}/notebooks/ (upstream tests address it with
+// the team id segment, e.g. posthog/api/test/notebooks/test_notebook.py:51).
+// The DashHog scaffold also accepts the legacy /api/environments/1/ alias.
+//
+// ViewSet: products/notebooks/backend/presentation/views/notebook.py:924-932
+// (TeamAndOrgViewSetMixin + AccessControlViewSetMixin + ForbidDestroyModel
+// + ModelViewSet over Notebook; posthog/api/forbid_destroy_model.py:11-13
+// makes DELETE a 405 - soft delete is PATCH {"deleted": true}, per
+// test_notebook.py test_cannot_list_deleted_notebook).
+// lookup_field = "short_id" (:929), NOT the numeric/UUID id: detail
+// paths address notebooks by short_id, and short_id is unique per team
+// (models.py Meta unique_together; create accepts a caller-supplied
+// alphanumeric short_id up to 12 chars, :513-520, rejecting duplicates
+// with a 400 code=unique/attr=short_id body, :576-581 and test at
+// test_notebook.py test_create_notebook_rejects_duplicate_short_id...).
+// Model: products/notebooks/backend/models.py:23-60 (UUIDTModel id,
+// db_table posthog_notebook, short_id max_length=12 defaulting to an
+// 8-char alphanumeric generate_short_id, title max_length=256 nullable,
+// content JSON nullable, text_content nullable, deleted bool,
+// visibility internal/default/unlisted, version int default 0,
+// created_at, created_by, last_modified_at, last_modified_by,
+// variables JSON nullable, app_* fields).
+// Serializers: NotebookSerializer (notebook.py:414-456, full detail) and
+// NotebookMinimalSerializer (:293-311, list: get_serializer_class :931-932
+// uses minimal for list). Full output fields are id, short_id, title,
+// content, text_content, version, deleted, created_at, created_by,
+// last_modified_at, last_modified_by, user_access_level,
+// parent_resource, variables (app_* fields are popped by
+// to_representation :482-487 when the app builder is disabled, matching
+// the exact expected body in test_create_a_notebook).
+// safely_get_queryset (:1734-1756) excludes soft-deleted rows from every
+// action except update (PATCH/PUT can undelete/restore), excludes
+// non-default-visibility rows from list only, and orders list by
+// -last_modified_at unless ?order= is given.
+// Update (:608-637): when content is present, the supplied version must
+// equal the stored version or upstream raises Conflict
+// (posthog/exceptions.py:123-125, HTTP 409 "Someone else edited the
+// Notebook"); a successful content update increments version by 1.
+// Read (:1833-1838): If-None-Match equal to the current version -> 304.
+// There was no pre-existing notebooks table/handler in analytics/
+// (grep "notebook" matched only group_api.blood's NULL notebook column
+// and an alerts test string); dashboard text tiles are a different
+// concept (dashboard_api.blood) and are untouched.
+
+priv fn notebooks_short_id_valid(s: str) -> bool {
+    if s.is_empty() || s.len()>12 { return false }
+    let i: u64 = 0
+    while i<s.len() {
+        if !std.text.is_ascii_alnum(std.text.byte(s,i)) { return false }
+        i+=1
+    }
+    true
+}
+
+priv fn notebooks_var_name_valid(name: str) -> bool {
+    // sql_v2_serializers.py NotebookVariableSerializer.validate_name:
+    // name.isidentifier(), not reserved ("filters"), max 200 chars.
+    if name.is_empty() || name.len()>200 || name=="filters" { return false }
+    let first = std.text.byte(name,0)
+    if !(std.text.is_ascii_upper(first) || std.text.is_ascii_lower(first) || first==95) { return false }
+    let i: u64 = 1
+    while i<name.len() {
+        let b = std.text.byte(name,i)
+        if !(std.text.is_ascii_alnum(b) || b==95) { return false }
+        i+=1
+    }
+    true
+}
+
+priv fn notebooks_variables_valid(body: std.json.Value) -> bool {
+    if body.get_view("variables") is .None { return true }
+    let vars = trend_field(body,"variables")
+    if vars.is_null() { return true }
+    if !vars.is_array() || vars.len()>10 { return false }
+    let names: Vec<str> = []
+    for i in 0..vars.len() {
+        let item = vars.at(i) ?? return false
+        if !item.is_object() { return false }
+        if item.get_view("name") is .None || item.get_view("type") is .None { return false }
+        let name = field(item,"name")
+        if item.get_view("type") is .Some(tv) && !tv.is_str() { return false }
+        if !notebooks_var_name_valid(name) { return false }
+        for seen in names.clone() {
+            if seen==name { return false }
+        }
+        names.push(name)
+    }
+    true
+}
+
+priv fn notebooks_body_valid(body: std.json.Value) -> bool {
+    if body.get_view("title") is .Some(v) && !v.is_null() {
+        if !v.is_str() { return false }
+        let title = field(body,"title")
+        let chars: u64 = 0
+        for _ in title.chars() { chars+=1 }
+        if chars>256 { return false }
+    }
+    if body.get_view("text_content") is .Some(v) && !v.is_null() && !v.is_str() { return false }
+    if body.get_view("deleted") is .Some(v) && v.as_bool() is .None { return false }
+    if body.get_view("version") is .Some(v) && !v.is_null() && v.as_u64() is .None { return false }
+    if body.get_view("short_id") is .Some(v) && !v.is_null() && !v.is_str() { return false }
+    notebooks_variables_valid(body)
+}
+
+priv fn notebooks_gen_short_id() -> str needs { std.sys.Random } fails { std.Malformed } {
+    // Upstream default: 8 alphanumeric chars (posthog/utils.py
+    // generate_short_id, secrets.choice over ascii letters+digits);
+    // a UUIDv4 hex prefix is alphanumeric with the same length.
+    (std.Uuid.v4() ?? fail std.Malformed { at: 0 }).text().replace("-", "")[0..8].clone()
+}
+
+test "notebook short_id and variable validation mirror upstream serializers" {
+    assert notebooks_short_id_valid("abcd1234")
+    assert notebooks_short_id_valid("a")
+    assert !notebooks_short_id_valid("")
+    assert !notebooks_short_id_valid("ab-cd!")
+    assert !notebooks_short_id_valid("abcdefghijklm")
+    assert notebooks_var_name_valid("country")
+    assert notebooks_var_name_valid("_x1")
+    assert !notebooks_var_name_valid("7days")
+    assert !notebooks_var_name_valid("look back")
+    assert !notebooks_var_name_valid("filters")
+    let ok = std.json.Value.parse(r#"{"title":"T","content":{"some":"content"},"version":0,"variables":[{"name":"country","type":"string","value":"US"}]}"#)?
+    assert notebooks_body_valid(ok)
+    let dup = std.json.Value.parse(r#"{"variables":[{"name":"country","type":"string","value":"US"},{"name":"country","type":"string","value":"DE"}]}"#)?
+    assert !notebooks_body_valid(dup)
+    let bad_title = std.json.Value.parse(r#"{"title":42}"#)?
+    assert !notebooks_body_valid(bad_title)
+    let bad_deleted = std.json.Value.parse(r#"{"deleted":"yes"}"#)?
+    assert !notebooks_body_valid(bad_deleted)
+}
+
+// @migrate
+priv fn notebooks_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_notebook (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            seq bigint GENERATED ALWAYS AS IDENTITY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            short_id text NOT NULL,
+            data jsonb NOT NULL DEFAULT '{}',
+            created_by_id bigint,
+            last_modified_by_id bigint,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            last_modified_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(team_id,short_id),
+            UNIQUE(team_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS notebook_team_seq ON posthog_notebook(team_id,seq);
+        CREATE INDEX IF NOT EXISTS notebook_team_modified ON posthog_notebook(team_id,last_modified_at,seq);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn notebooks_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="notebooks" { return .None }
+    let bad = pg_response(400, r#"{"detail":"Invalid request."}"#)
+    let not_found = pg_response(404, r#"{"detail":"Not found."}"#)
+    if parts.len()>6 { return not_found }
+    let pk = if parts.len()==6 { parts[5].clone() } else { "" }
+    let method = req.method
+    let team = "${server.team_id}"
+    let uid_num = std.text.parse_u64(server.user_id) ?? 0
+    let uid = if uid_num==0 { "0" } else { server.user_id.clone() }
+    let user_obj = "coalesce((SELECT jsonb_build_object('id',u.id,'uuid',u.uuid::text,'distinct_id',u.distinct_id,'first_name',u.first_name,'last_name',u.last_name,'email',u.email,'is_email_verified',u.is_email_verified) FROM dashhog.posthog_user u WHERE u.id=$$4::bigint),'null'::jsonb)"
+    let created_ts = "to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
+    let modified_ts = "to_char(last_modified_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
+    let strip = "-'id'-'short_id'-'created_at'-'created_by'-'last_modified_at'-'last_modified_by'-'user_access_level'-'parent_resource'-'visibility'-'_create_in_folder'-'app_draft'-'app_published'-'app_revision'-'restore_previous_app_release'"
+    let full_doc = "jsonb_build_object('id',id::text,'short_id',short_id,'title',data->'title','content',data->'content','text_content',data->'text_content','version',coalesce((data->>'version')::int,0),'deleted',coalesce((data->>'deleted')::boolean,false),'created_at',$created_ts,'created_by',coalesce(data->'created_by','null'::jsonb),'last_modified_at',$modified_ts,'last_modified_by',coalesce(data->'last_modified_by','null'::jsonb),'user_access_level','manager','parent_resource','null'::jsonb,'variables',data->'variables')"
+    let min_doc = "jsonb_build_object('id',id::text,'short_id',short_id,'title',data->'title','deleted',coalesce((data->>'deleted')::boolean,false),'created_at',$created_ts,'created_by',coalesce(data->'created_by','null'::jsonb),'last_modified_at',$modified_ts,'last_modified_by',coalesce(data->'last_modified_by','null'::jsonb),'user_access_level','manager')"
+    if method=="GET" && pk.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit==0 || limit>2147483647 || offset>2147483647 { return bad }
+        let search = pg_filter(req.query,"search")
+        let short_q = pg_filter(req.query,"short_id")
+        let ord_q = pg_filter(req.query,"order")
+        let order_sql = if ord_q=="created_at" { "created_at ASC,seq ASC" }
+            else if ord_q=="-created_at" { "created_at DESC,seq DESC" }
+            else if ord_q=="last_modified_at" { "last_modified_at ASC,seq ASC" }
+            else if ord_q=="title" { "data->>'title' ASC NULLS LAST,seq DESC" }
+            else if ord_q=="-title" { "data->>'title' DESC NULLS LAST,seq DESC" }
+            else { "last_modified_at DESC,seq DESC" }
+        let where = "WHERE team_id=$$1 AND coalesce((data->>'deleted')::boolean,false)=false AND coalesce(data->>'visibility','default')='default' AND ($$5='' OR short_id=$$5) AND ($$4='' OR coalesce(data->>'title','') ILIKE '%'||$$4||'%' OR coalesce(data->>'text_content','') ILIKE '%'||$$4||'%')"
+        let row = pg_query(server.pg, """
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_notebook $where),'next',null,'previous',null,
+                'results',coalesce(jsonb_agg($min_doc ORDER BY $order_sql),'[]'))
+            FROM (SELECT *,row_number() OVER (ORDER BY $order_sql) rn FROM dashhog.posthog_notebook $where) s
+            WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+        """, [team.clone(),"$offset","$limit",search,short_q])?
+        return pg_response(200,row)
+    }
+    if method=="GET" && !pk.is_empty() {
+        let ver = pg_query(server.pg, "SELECT coalesce(data->>'version','0') FROM dashhog.posthog_notebook WHERE team_id=$$1 AND short_id=$$2 AND coalesce((data->>'deleted')::boolean,false)=false", [team.clone(),pk.clone()])?
+        if ver.is_empty() { return not_found }
+        let inm = req.headers.get("if-none-match") ?? ""
+        if inm==ver || inm.replace("\"","")==ver { return pg_response(304,"") }
+        let row = pg_query(server.pg, "SELECT $full_doc FROM dashhog.posthog_notebook WHERE team_id=$$1 AND short_id=$$2 AND coalesce((data->>'deleted')::boolean,false)=false", [team.clone(),pk])?
+        if row.is_empty() { return not_found }
+        return pg_response(200,row)
+    }
+    if method=="POST" && pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() || !notebooks_body_valid(body) { return bad }
+        let supplied = ""
+        if body.get_view("short_id") is .Some(v) && !v.is_null() { supplied = field(body,"short_id") }
+        if !supplied.is_empty() && !notebooks_short_id_valid(supplied) {
+            return pg_response(400, r#"{"attr":"short_id","code":"invalid_input","detail":"short_id must be an alphanumeric string up to 12 characters."}"#)
+        }
+        let sid = supplied.clone()
+        if sid.is_empty() {
+            let attempts: u64 = 0
+            while attempts<5 {
+                let cand = notebooks_gen_short_id()?
+                let taken = pg_query(server.pg, "SELECT '1' FROM dashhog.posthog_notebook WHERE team_id=$$1 AND short_id=$$2", [team.clone(),cand.clone()])?
+                sid = cand
+                if taken.is_empty() { attempts=5 } else { attempts+=1 }
+            }
+        } else {
+            let taken = pg_query(server.pg, "SELECT '1' FROM dashhog.posthog_notebook WHERE team_id=$$1 AND short_id=$$2", [team.clone(),sid.clone()])?
+            if !taken.is_empty() {
+                return pg_response(400, r#"{"attr":"short_id","code":"unique","detail":"A notebook with this ID already exists. Open the existing notebook."}"#)
+            }
+        }
+        let created_id = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_notebook(team_id,short_id,data,created_by_id,last_modified_by_id)
+            VALUES($$1,$$2, ('{"title":null,"content":null,"text_content":"","version":0,"deleted":false,"visibility":"default","variables":null}'::jsonb
+                || jsonb_build_object('created_by',$user_obj,'last_modified_by',$user_obj)
+                || ($$3::jsonb $strip)), NULLIF($$4,'0')::bigint, NULLIF($$4,'0')::bigint)
+            RETURNING id::text
+        """, [team.clone(),sid.clone(),body.encode(),uid.clone()])?
+        if created_id.is_empty() { return bad }
+        let empty_md = r#"{"type":"doc","content":[{"type":"ph-markdown-notebook","attrs":{"nodeId":"markdown-notebook-v2","markdown":""}}]}"#
+        let eff = "CASE WHEN data->'content' IS NULL OR jsonb_typeof(data->'content')='null' THEN '$empty_md'::jsonb ELSE data->'content' END"
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_notebook
+            SET data=data||jsonb_build_object('content',$eff,'text_content',
+                CASE WHEN ($eff)->'content'->0->>'type'='ph-markdown-notebook'
+                    THEN coalesce(($eff)#>>'{content,content,0,attrs,markdown}','')
+                    ELSE coalesce(data->>'text_content','') END)
+            WHERE team_id=$$1 AND short_id=$$2
+            RETURNING $full_doc
+        """, [team.clone(),sid.clone()])?
+        if row.is_empty() { return bad }
+        return pg_response(201,row)
+    }
+    if (method=="PATCH" || method=="PUT") && !pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() || !notebooks_body_valid(body) { return bad }
+        let cur = pg_query(server.pg, "SELECT coalesce(data->>'version','0') FROM dashhog.posthog_notebook WHERE team_id=$$1 AND short_id=$$2", [team.clone(),pk.clone()])?
+        if cur.is_empty() { return not_found }
+        let current = std.text.parse_u64(cur) ?? 0
+        let has_content = body.get_view("content") is .Some(_)
+        let supplied_version = trend_field(body,"version").as_u64()
+        if has_content && supplied_version != .Some(current) {
+            return pg_response(409, r#"{"detail":"Someone else edited the Notebook"}"#)
+        }
+        let target = if has_content { "${current+1}" }
+            else if supplied_version is .Some(v) { "${v}" }
+            else { "${current}" }
+        let undelete = trend_field(body,"deleted").as_bool() == .Some(false)
+        let user_obj5 = "coalesce((SELECT jsonb_build_object('id',u.id,'uuid',u.uuid::text,'distinct_id',u.distinct_id,'first_name',u.first_name,'last_name',u.last_name,'email',u.email,'is_email_verified',u.is_email_verified) FROM dashhog.posthog_user u WHERE u.id=$$5::bigint),data->'last_modified_by','null'::jsonb)"
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_notebook
+            SET data=(data||($$3::jsonb $strip-'version')||jsonb_build_object('version',$$4::int,'last_modified_by',$user_obj5)),
+                last_modified_by_id=NULLIF($$5,'0')::bigint,last_modified_at=now()
+            WHERE team_id=$$1 AND short_id=$$2 AND ($$6::boolean OR coalesce((data->>'deleted')::boolean,false)=false)
+            RETURNING $full_doc
+        """, [team.clone(),pk.clone(),body.encode(),target,uid.clone(),if undelete { "true" } else { "false" }])?
+        if row.is_empty() { return not_found }
+        return pg_response(200,row)
+    }
+    if method=="DELETE" && !pk.is_empty() {
+        return pg_response(405, r#"{"detail":"Method \"delete\" not allowed."}"#)
+    }
+    pg_response(405, r#"{"detail":"Method not allowed."}"#)
+}
