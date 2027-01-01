@@ -203,10 +203,10 @@ priv fn tasks_api(server: Server, req: Request) -> Option<PgResponse> needs { st
             WITH matched AS (
                 SELECT * FROM dashhog.posthog_task t
                 WHERE t.team_id=$$1 AND NOT t.deleted
-                  AND ($$2='all' OR ($$2='true' AND jsonb_typeof(t.data->'archived')='boolean' AND (t.data->'archived')::text='true')
-                       OR ($$2<>'true' AND NOT (jsonb_typeof(t.data->'archived')='boolean' AND (t.data->'archived')::text='true')))
-                  AND ($$3='all' OR ($$3='true' AND jsonb_typeof(t.data->'internal')='boolean' AND (t.data->'internal')::text='true')
-                       OR ($$3<>'true' AND NOT (jsonb_typeof(t.data->'internal')='boolean' AND (t.data->'internal')::text='true')))
+                  AND ($$2='all' OR ($$2='true' AND coalesce(t.data->>'archived','false')='true')
+                       OR ($$2<>'true' AND $$2<>'all' AND coalesce(t.data->>'archived','false')='false'))
+                  AND ($$3='all' OR ($$3='true' AND coalesce(t.data->>'internal','false')='true')
+                       OR ($$3<>'true' AND $$3<>'all' AND coalesce(t.data->>'internal','false')='false'))
                   AND ($$4='' OR t.data->>'origin_product'=$$4)
                   AND ($$5='' OR NOT (coalesce(t.data->>'origin_product','user_created')=$$5))
                   AND ($$6='' OR lower(coalesce(t.data->>'repository',''))=lower($$6))
@@ -242,7 +242,7 @@ priv fn tasks_api(server: Server, req: Request) -> Option<PgResponse> needs { st
             INSERT INTO dashhog.posthog_task(team_id,task_number,data)
             VALUES($$1,(SELECT coalesce(max(task_number),0)+1 FROM dashhog.posthog_task WHERE team_id=$$1),
                 (($$2::jsonb - 'id' - 'team_id' - 'task_number' - 'slug' - 'slug_prefix' - 'internal' - 'created_at' - 'updated_at' - 'last_activity_at' - 'deleted' - 'latest_run' - 'created_by' - 'branch' - 'runtime_adapter' - 'model' - 'reasoning_effort' - 'initial_permission_mode' - 'pending_user_message' - 'pending_user_artifact_ids' - 'auto_publish' - 'start_run' - 'run_data' - 'signal_report_task_relationship' - 'idempotency_key' - 'idempotency_fingerprint')
-                 || jsonb_build_object('slug_prefix',$$3)))
+                 || jsonb_build_object('slug_prefix',$$3::text)))
             RETURNING id::text
         """, [team.clone(),body.encode(),prefix])?
         if created_id.is_empty() { return .Some(bad) }
