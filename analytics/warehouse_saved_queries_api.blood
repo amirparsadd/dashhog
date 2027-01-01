@@ -1,0 +1,923 @@
+namespace dashhog
+
+// Data warehouse saved queries (parity-v1 CRUD), folders and saved-query
+// column annotations. Upstream registration (projects router, team-scoped):
+//   products/data_warehouse/backend/routes.py:25-36  warehouse_saved_query_folders
+//   products/data_warehouse/backend/routes.py:31-36  warehouse_saved_queries
+//   products/data_warehouse/backend/routes.py:83-88  saved_query_column_annotations
+// The projects router also answers under /api/environments/<team_id>/ (the
+// upstream tests use both prefixes, e.g. tests/api/test_saved_query.py:547
+// vs :1162 and test_saved_query_column_annotation.py:26).
+// Viewsets:
+//   presentation/views/saved_query/viewset.py:305 DataWarehouseSavedQueryViewSet
+//   presentation/views/saved_query/folders.py:57  DataWarehouseSavedQueryFolderViewSet
+//   presentation/views/saved_query_column_annotation.py:44
+//     DataWarehouseSavedQueryColumnAnnotationViewSet (base:
+//     presentation/views/column_annotation_base.py:105)
+// Models (all UUID primary keys, team-scoped):
+//   products/data_modeling/backend/models/datawarehouse_saved_query.py:101
+//   products/data_warehouse/backend/models.py (folder model in data_tools:
+//     products/data_tools/backend/models/datawarehouse_saved_query_folder.py:6)
+//   products/data_modeling/backend/models/datawarehouse_saved_query_column_annotation.py:9
+// Storage choice: real columns (name/query jsonb/folder_id/origin/...),
+// NOT a generic jsonb `data` blob, because the upstream model is a plain
+// flat record and list filtering (search, deleted, endpoint-origin) and the
+// cross-resource FKs (folder_id, saved_query annotations) need columns.
+// Deferred (documented divergences): HogQL column inference on save (we
+// store client `types` / given columns only, defaulting to an empty column
+// list), DAG/lineage + materialization engines behind run/materialize/
+// ancestors/descendants/dependencies/run_history (stubbed shapes below),
+// rename-plan dependent rewrites, activity log, access-control per-object
+// grants, and sync-frequency lineage bounds (we return the upstream
+// `no_node` unbounded payload, sync_cadence.py _unbounded_frequency_payload).
+
+priv fn warehouse_not_found() -> Option<PgResponse> {
+    pg_response(404, r#"{"detail":"Not found."}"#)
+}
+
+priv fn warehouse_bad(detail: str) -> Option<PgResponse> {
+    pg_response(400, "{\"detail\":${std.json.encode(detail)}}")
+}
+
+priv fn warehouse_validation(detail: str, code: str, attr: str) -> Option<PgResponse> {
+    let attribute = if attr.is_empty() { "null" } else { std.json.encode(attr) }
+    pg_response(400, "{\"type\":\"validation_error\",\"code\":${std.json.encode(code)},\"detail\":${std.json.encode(detail)},\"attr\":$attribute}")
+}
+
+priv fn warehouse_405(method: str) -> Option<PgResponse> {
+    pg_response(405, "{\"detail\":\"Method \\\"${std.text.ascii_lower_str(method)}\\\" not allowed.\"}")
+}
+
+priv fn warehouse_user_obj(alias: str) -> str {
+    "CASE WHEN $alias.id IS NOT NULL THEN jsonb_build_object('id',$alias.id,'uuid',$alias.uuid,'distinct_id',$alias.distinct_id,'type','human','first_name',$alias.first_name,'last_name',$alias.last_name,'email',$alias.email,'is_email_verified',$alias.is_email_verified,'hedgehog_config',null,'role_at_organization',null) END"
+}
+
+priv fn warehouse_ts(alias: str, col: str) -> str {
+    "CASE WHEN $alias.$col IS NULL THEN null ELSE to_char($alias.$col AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ') END"
+}
+
+// Column list rendered from the stored columns jsonb, mirroring
+// view_state.py get_columns (SerializedField objects). Object values carry
+// hogql/clickhouse type names; arrays (client-supplied) pass through.
+priv fn warehouse_columns_expr(alias: str) -> str {
+    let mapped = """
+        CASE WHEN jsonb_typeof(e.value)='object' THEN
+          CASE coalesce(e.value->>'hogql',e.value->>'clickhouse','')
+            WHEN 'StringDatabaseField' THEN 'string' WHEN 'String' THEN 'string' WHEN 'string' THEN 'string'
+            WHEN 'IntegerDatabaseField' THEN 'integer' WHEN 'Int64' THEN 'integer' WHEN 'Int32' THEN 'integer'
+            WHEN 'Int16' THEN 'integer' WHEN 'Int8' THEN 'integer' WHEN 'UInt64' THEN 'integer'
+            WHEN 'UInt32' THEN 'integer' WHEN 'UInt16' THEN 'integer' WHEN 'UInt8' THEN 'integer'
+            WHEN 'integer' THEN 'integer'
+            WHEN 'Float64' THEN 'float' WHEN 'Float32' THEN 'float' WHEN 'float' THEN 'float'
+            WHEN 'Bool' THEN 'boolean' WHEN 'boolean' THEN 'boolean'
+            WHEN 'DateTime' THEN 'datetime' WHEN 'Date' THEN 'date' WHEN 'UUID' THEN 'uuid'
+            ELSE lower(coalesce(e.value->>'hogql',e.value->>'clickhouse','string'))
+          END ELSE 'string' END
+    """
+    """
+        CASE WHEN jsonb_typeof($alias.columns)='array' THEN $alias.columns
+        WHEN jsonb_typeof($alias.columns)='object' THEN coalesce((SELECT jsonb_agg(
+          jsonb_build_object('key',e.key,'name',e.key,'type',$mapped,
+            'schema_valid',CASE WHEN jsonb_typeof(e.value)='object' AND e.value?'valid' THEN (e.value->>'valid')::boolean ELSE true END,
+            'fields',CASE WHEN jsonb_typeof(e.value)='object' THEN e.value->'fields' END,
+            'table',CASE WHEN jsonb_typeof(e.value)='object' THEN e.value->'table' END,
+            'chain',CASE WHEN jsonb_typeof(e.value)='object' THEN e.value->'chain' END,
+            'description',(SELECT a2.description FROM dashhog.posthog_warehouse_saved_query_column_annotation a2 WHERE a2.saved_query_id=$alias.id AND a2.column_name=e.key))
+          ORDER BY e.key) FROM jsonb_each($alias.columns) e),'[]')
+        ELSE '[]' END
+    """
+}
+
+priv fn warehouse_engine_expr(alias: str) -> str {
+    let target = "CASE WHEN $alias.query->>'executionTarget'='managed_trino' THEN 'managed_trino' WHEN coalesce($alias.query->>'connectionId','')<>'' THEN 'connection' ELSE 'clickhouse' END"
+    let raw = "coalesce(($alias.query->>'sendRawQuery')::boolean,false)"
+    """
+        jsonb_build_object('target',$target,
+          'dialect',CASE WHEN $raw THEN 'raw' ELSE 'hogql' END,
+          'connection_id',nullif($alias.query->>'connectionId',''),
+          'capabilities',jsonb_build_object(
+            'materialize',jsonb_build_object('available',CASE WHEN $alias.query->>'executionTarget'='managed_trino' OR coalesce($alias.query->>'connectionId','')<>'' THEN false ELSE true END,
+              'reason',CASE WHEN coalesce($alias.query->>'connectionId','')<>'' THEN 'This view runs on a direct connection and cannot be materialized on ClickHouse.' WHEN $alias.query->>'executionTarget'='managed_trino' THEN 'This view runs on the managed warehouse.' END),
+            'lineage',jsonb_build_object('available',CASE WHEN coalesce($alias.query->>'connectionId','')<>'' THEN false WHEN $raw THEN false ELSE true END,'reason',CASE WHEN $raw THEN 'Raw Trino views have no lineage in the data modeling DAG.' END),
+            'referenceable_from_clickhouse',jsonb_build_object('available',CASE WHEN coalesce($alias.query->>'connectionId','')<>'' THEN false WHEN $raw THEN false ELSE true END,'reason',CASE WHEN $raw THEN 'Raw Trino SQL cannot be referenced from ClickHouse HogQL.' END),
+            'column_source',coalesce($alias.column_source,'clickhouse_probe')))
+    """
+}
+
+// Full serializer (editing.py Meta.fields / view_state.py mixin methods).
+priv fn warehouse_sq_detail_doc(alias: str) -> str {
+    let cols = warehouse_columns_expr(alias)
+    let eng = warehouse_engine_expr(alias)
+    let created_by = warehouse_user_obj("u")
+    let created = warehouse_ts(alias, "created_at")
+    let updated = warehouse_ts(alias, "updated_at")
+    let expires = warehouse_ts(alias, "expires_at")
+    let last_run = warehouse_ts(alias, "last_run_at")
+    """
+        jsonb_build_object('id',$alias.id,'deleted',coalesce($alias.deleted,false),'name',$alias.name,
+          'query',$alias.query,'incremental',$alias.incremental_config,'incremental_state',$alias.incremental_state,
+          'has_incremental_history',$alias.incremental_state IS NOT NULL,
+          'created_by',$created_by,'created_at',$created,'updated_at',$updated,
+          'description',(SELECT a3.description FROM dashhog.posthog_warehouse_saved_query_column_annotation a3 WHERE a3.saved_query_id=$alias.id AND a3.column_name=''),
+          'sync_frequency',$alias.sync_frequency,
+          'sync_frequency_bounds','{"frequency_mode":"no_node","options":[],"floor":null,"plan_floor":null,"ceiling":null,"best_effort_sources":[],"best_effort_sources_withheld":false}'::jsonb,
+          'plan_clamp',null,'columns',$cols,'status',$alias.status,'last_run_at',$last_run,
+          'managed_viewset_kind',null,'folder_id',$alias.folder_id,'folder_name',f.name,
+          'latest_error',$alias.latest_error,'latest_history_id',$alias.query_revision,
+          'is_materialized',coalesce($alias.is_materialized,false),'origin',$alias.origin,
+          'is_test',coalesce($alias.is_test,false),'expires_at',$expires,
+          'user_access_level','admin','suspended','{}'::jsonb,'engine',$eng)
+    """
+}
+
+// Minimal list serializer (view_state.py DataWarehouseSavedQueryMinimalSerializer).
+priv fn warehouse_sq_list_doc(alias: str, include_cols: bool) -> str {
+    let cols = if include_cols { warehouse_columns_expr(alias) } else { "'[]'::jsonb" }
+    let eng = warehouse_engine_expr(alias)
+    let created_by = warehouse_user_obj("u")
+    let created = warehouse_ts(alias, "created_at")
+    let expires = warehouse_ts(alias, "expires_at")
+    let last_run = warehouse_ts(alias, "last_run_at")
+    """
+        jsonb_build_object('id',$alias.id,'deleted',coalesce($alias.deleted,false),'name',$alias.name,
+          'created_by',$created_by,'created_at',$created,
+          'description',(SELECT a3.description FROM dashhog.posthog_warehouse_saved_query_column_annotation a3 WHERE a3.saved_query_id=$alias.id AND a3.column_name=''),
+          'sync_frequency',$alias.sync_frequency,'columns',$cols,'status',$alias.status,'last_run_at',$last_run,
+          'managed_viewset_kind',null,'folder_id',$alias.folder_id,'folder_name',f.name,
+          'latest_error',$alias.latest_error,'suspended','{}'::jsonb,
+          'is_materialized',coalesce($alias.is_materialized,false),
+          'is_incremental',$alias.incremental_config IS NOT NULL,
+          'origin',$alias.origin,'is_test',coalesce($alias.is_test,false),'expires_at',$expires,
+          'user_access_level','admin','engine',$eng)
+    """
+}
+
+priv fn warehouse_folder_doc() -> str {
+    let created_by = warehouse_user_obj("u")
+    """
+        jsonb_build_object('id',f.id,'name',f.name,
+          'created_at',to_char(f.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),
+          'created_by',$created_by,
+          'view_count',(SELECT count(*) FROM dashhog.posthog_warehouse_saved_query q WHERE q.folder_id=f.id AND NOT coalesce(q.deleted,false)),
+          'user_access_level','admin')
+    """
+}
+
+priv fn warehouse_annotation_doc() -> str {
+    """
+        jsonb_build_object('id',a.id,'saved_query',a.saved_query_id,'column_name',a.column_name,
+          'description',a.description,'description_source',a.description_source,'ai_model',a.ai_model,
+          'is_user_edited',a.is_user_edited,
+          'created_at',to_char(a.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),
+          'updated_at',to_char(a.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'))
+    """
+}
+
+// validate_saved_query_name (datawarehouse_saved_query.py:69-82, minus the
+// Postgres/table-name collision checks that need a HogQL database).
+priv fn warehouse_uuid_text(value: str) -> str {
+    if (try std.Uuid.parse(value)) is .Ok(id) { return id.text() }
+    ""
+}
+
+priv fn warehouse_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len()>128 || name=="models" { return false }
+    let i: u64 = 0
+    while i<name.len() {
+        let b = std.text.byte(name,i)
+        let word = std.text.is_ascii_alnum(b) || b==95 || b==36 || b==46
+        if i==0 && std.text.is_ascii_digit(b) { return false }
+        if !word { return false }
+        i+=1
+    }
+    true
+}
+
+priv fn warehouse_sync_frequency_ok(v: str) -> Option<str> {
+    // sync_cadence.py:25-42 choices; deprecated 1min/5min clamp to 15min.
+    if v=="1min" || v=="5min" { return .Some("15min") }
+    let choices: Vec<str> = ["never","15min","30min","1hour","6hour","12hour","24hour","7day","30day"]
+    if choices.contains(v) { return .Some(v.clone()) }
+    .None
+}
+
+priv fn warehouse_user_id(server: Server) -> str {
+    if (std.text.parse_u64(server.user_id) ?? 0)==0 { return "" }
+    server.user_id.clone()
+}
+
+// @migrate
+priv fn warehouse_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_warehouse_saved_query_folder (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            name text NOT NULL,
+            created_by_id bigint REFERENCES posthog_user ON DELETE SET NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(team_id,name)
+        );
+        CREATE TABLE IF NOT EXISTS posthog_warehouse_saved_query (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            name text NOT NULL,
+            query jsonb NOT NULL DEFAULT '{}',
+            columns jsonb NOT NULL DEFAULT '{}',
+            column_source text NOT NULL DEFAULT 'clickhouse_probe',
+            external_tables jsonb NOT NULL DEFAULT '[]',
+            incremental_config jsonb,
+            incremental_state jsonb,
+            query_revision uuid NOT NULL DEFAULT gen_random_uuid(),
+            query_updated_at timestamptz,
+            status text,
+            last_run_at timestamptz,
+            latest_error text,
+            sync_frequency text,
+            is_materialized boolean NOT NULL DEFAULT false,
+            managed_viewset_id uuid,
+            folder_id uuid REFERENCES posthog_warehouse_saved_query_folder(id) ON DELETE SET NULL,
+            origin text,
+            is_test boolean NOT NULL DEFAULT false,
+            expires_at timestamptz,
+            deleted boolean NOT NULL DEFAULT false,
+            deleted_name text,
+            created_by_id bigint REFERENCES posthog_user ON DELETE SET NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE INDEX IF NOT EXISTS warehouse_saved_query_team ON posthog_warehouse_saved_query(team_id,created_at,id);
+        CREATE INDEX IF NOT EXISTS warehouse_saved_query_folder_idx ON posthog_warehouse_saved_query(folder_id);
+        CREATE TABLE IF NOT EXISTS posthog_warehouse_saved_query_column_annotation (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            saved_query_id uuid NOT NULL REFERENCES posthog_warehouse_saved_query(id) ON DELETE CASCADE,
+            column_name text NOT NULL DEFAULT '',
+            description text NOT NULL,
+            description_source text NOT NULL DEFAULT 'user_edited',
+            ai_model text,
+            is_user_edited boolean NOT NULL DEFAULT false,
+            created_by_id bigint REFERENCES posthog_user ON DELETE SET NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(saved_query_id,column_name)
+        );
+        CREATE INDEX IF NOT EXISTS warehouse_sq_annotation_team ON posthog_warehouse_saved_query_column_annotation(team_id,saved_query_id,column_name);
+        COMMIT;
+    """, [])?
+}
+
+// Columns dict from a client `types` payload ([[name, clickhouse_type],...])
+// as sent for raw/client-typed views (editing.py _columns_from_client_types).
+// Returns "" when there is no usable types payload.
+priv fn warehouse_columns_from_types(body: std.json.Value) -> str {
+    let types = trend_field(body,"types")
+    if !types.is_array() || types.len()==0 { return "" }
+    let parts: Vec<str> = []
+    for i in 0..types.len() {
+        let item = types.at(i) ?? return ""
+        if !item.is_array() || item.len()<2 { return "" }
+        let n = item.at(0) ?? return ""
+        let t = item.at(1) ?? return ""
+        let name = n.as_str() ?? return ""
+        let typ = t.as_str() ?? return ""
+        if name.is_empty() || name.contains("\u{0}") || typ.contains("\u{0}") { return "" }
+        parts.push("${std.json.encode(name)}:{\"hogql\":${std.json.encode(typ)},\"clickhouse\":${std.json.encode(typ)},\"valid\":true}")
+    }
+    "{${std.text.join(parts,",")}}"
+}
+
+// Upsert/clear the view-level description annotation (column_name='').
+// desc is the validated description value ("" means clear).
+priv fn warehouse_apply_description(server: Server, team: str, sq_id: str, desc: str, present: bool) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    if !present { return }
+    if desc.is_empty() {
+        let _ = pg_query(server.pg,"DELETE FROM dashhog.posthog_warehouse_saved_query_column_annotation WHERE team_id=$$1 AND saved_query_id=$$2::uuid AND column_name=''",[team.clone(),sq_id.clone()])?
+        return
+    }
+    let uid = warehouse_user_id(server)
+    let _ = pg_query(server.pg,"""
+        INSERT INTO dashhog.posthog_warehouse_saved_query_column_annotation(team_id,saved_query_id,column_name,description,description_source,is_user_edited,created_by_id)
+        VALUES($$1,$$2::uuid,'',$$3,'user_edited',true,nullif($$4,'')::bigint)
+        ON CONFLICT(saved_query_id,column_name) DO UPDATE SET description=EXCLUDED.description,
+          description_source='user_edited',is_user_edited=true,updated_at=now()
+    """,[team.clone(),sq_id.clone(),desc.clone(),uid])?
+}
+
+// Shared validation of writable saved-query fields. Returns the error
+// response to send, or .None when valid. `current_query`/`current_rev` are
+// set on update ("" on create) for the edited_history_id conflict check
+// (editing.py:762-771: stale query edit -> ValidationError, i.e. 400).
+priv fn warehouse_validate_sq(server: Server, team: str, body: std.json.Value, is_create: bool, current_id: str) -> Option<Option<PgResponse>> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let name_node = trend_field(body,"name")
+    if is_create || body.get_view("name") is .Some(_) {
+        if name_node.is_null() { return .Some(warehouse_validation("This field may not be null.","null","name")) }
+        let name = name_node.as_str() ?? return .Some(warehouse_validation("Not a valid string.","invalid","name"))
+        if name.trim().is_empty() { return .Some(warehouse_validation("This field may not be blank.","blank","name")) }
+        if !warehouse_name_valid(name) {
+            let detail = if name=="models" { "The view name 'models' is reserved for the models namespace." } else { "$name is not a valid view name. View names can only contain letters, numbers, '_', '.', or '$' " }
+            return .Some(warehouse_validation(detail,"invalid","name"))
+        }
+    }
+    if is_create || body.get_view("query") is .Some(_) {
+        let q = trend_field(body,"query")
+        if q.is_null() { return .Some(warehouse_validation("This field may not be null.","null","query")) }
+        if q.is_object() {
+            let sql = field(q,"query")
+            if sql.is_empty() && q.get_view("query") is .Some(_) { return .Some(warehouse_validation("This field may not be blank.","blank","query")) }
+            if q.get_view("query") is .None { return .Some(warehouse_validation("This field is required.","required","query")) }
+        } else if !q.is_str() {
+            return .Some(warehouse_validation("Not a valid query definition.","invalid","query"))
+        }
+    }
+    let folder = trend_field(body,"folder_id")
+    if body.get_view("folder_id") is .Some(_) && !folder.is_null() {
+        let fid = folder.as_str() ?? ""
+        if warehouse_uuid_text(fid.clone()).is_empty() { return .Some(warehouse_validation("Invalid pk \"$fid\" - object does not exist.","does_not_exist","folder_id")) }
+        let exists = pg_query(server.pg,"SELECT EXISTS(SELECT 1 FROM dashhog.posthog_warehouse_saved_query_folder WHERE team_id=$$1 AND id=$$2::uuid)",[team.clone(),fid.clone()])?
+        if exists!="t" { return .Some(warehouse_validation("Invalid pk \"$fid\" - object does not exist.","does_not_exist","folder_id")) }
+    }
+    let freq = trend_field(body,"sync_frequency")
+    if body.get_view("sync_frequency") is .Some(_) && !freq.is_null() {
+        let fv = freq.as_str() ?? ""
+        if warehouse_sync_frequency_ok(fv) is .None { return .Some(warehouse_validation("\"$fv\" is not a valid choice.","invalid","sync_frequency")) }
+    }
+    let desc = trend_field(body,"description")
+    if body.get_view("description") is .Some(_) && !desc.is_null() && !desc.is_str() {
+        return .Some(warehouse_validation("Not a valid string.","invalid","description"))
+    }
+    let inc = trend_field(body,"incremental")
+    if body.get_view("incremental") is .Some(_) && !inc.is_null() && !inc.is_object() {
+        return .Some(warehouse_validation("Not a valid incremental configuration.","invalid","incremental"))
+    }
+    if body.get_view("is_test") is .Some(_) && trend_field(body,"is_test").as_bool() is .None {
+        return .Some(warehouse_validation("Must be a valid boolean.","invalid","is_test"))
+    }
+    if !current_id.is_empty() {
+        let soft = trend_field(body,"soft_update").as_bool() ?? false
+        let q = trend_field(body,"query")
+        if body.get_view("query") is .Some(_) && !soft && !q.is_null() {
+            let state = pg_query(server.pg,"SELECT jsonb_build_object('query',query,'query_revision',query_revision)::text FROM dashhog.posthog_warehouse_saved_query WHERE team_id=$$1 AND id=$$2::uuid AND NOT deleted",[team.clone(),current_id.clone()])?
+            if state.is_empty() { return .Some(warehouse_not_found()) }
+            let parsed_state = std.json.Value.parse(state) ?? return .Some(warehouse_bad("Invalid request."))
+            let stored_q = trend_field(parsed_state,"query")
+            // Compare as jsonb in Postgres (key order is canonical there).
+            let same = pg_query(server.pg,"SELECT ($$1::jsonb = $$2::jsonb)",[stored_q.encode(),q.encode()])?
+            if same!="t" {
+                let given = trend_field(body,"edited_history_id").as_str() ?? ""
+                let rev = trend_field(parsed_state,"query_revision").as_str() ?? ""
+                let matches = warehouse_uuid_text(given.clone())==rev
+                if !rev.is_empty() && !matches { return .Some(warehouse_bad("The query was modified by someone else.")) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn warehouse_sq_detail(server: Server, team: str, id: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let doc = warehouse_sq_detail_doc("s")
+    let row = pg_query(server.pg,"""
+        SELECT $doc FROM dashhog.posthog_warehouse_saved_query s
+        LEFT JOIN dashhog.posthog_user u ON u.id=s.created_by_id
+        LEFT JOIN dashhog.posthog_warehouse_saved_query_folder f ON f.id=s.folder_id
+        WHERE s.team_id=$$1 AND s.id=$$2::uuid AND NOT s.deleted
+    """,[team.clone(),id.clone()])?
+    if row.is_empty() { return warehouse_not_found() }
+    pg_response(200,row)
+}
+
+priv fn warehouse_sq_list(server: Server, req: Request, family: str, team: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let limit_raw = pg_filter(req.query,"limit")
+    let limit = if limit_raw.is_empty() { 1000 } else { std.text.parse_u64(limit_raw) ?? 0 }
+    let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+    let mut_offset = offset
+    if limit_raw.is_empty() {
+        let page = std.text.parse_u64(pg_filter(req.query,"page")) ?? 1
+        if page>1 { mut_offset=(page-1)*limit }
+    }
+    let offset = mut_offset
+    if limit==0 || limit>2147483647 || offset>2147483647 { return warehouse_bad("Invalid pagination.") }
+    if limit>1000 { limit=1000 }
+    let inc_raw = std.text.ascii_lower_str(pg_filter(req.query,"include_columns"))
+    let include_cols = !(inc_raw=="false" || inc_raw=="0" || inc_raw=="no")
+    let search = pg_filter(req.query,"search")
+    if search.contains("\u{0}") { return warehouse_bad("Invalid search.") }
+    let doc = warehouse_sq_list_doc("s",include_cols)
+    let url = "/api/$family/$team/warehouse_saved_queries/?"
+    for pair in req.query.split("&") {
+        if !pair.is_empty() && !pair.starts_with("offset=") && !pair.starts_with("limit=") && !pair.starts_with("page=") { url.push("$pair&") }
+    }
+    url.push("limit=$limit&offset=")
+    let row = pg_query(server.pg,"""
+        WITH candidates AS (
+            SELECT s.* FROM dashhog.posthog_warehouse_saved_query s
+            WHERE s.team_id=$$1 AND NOT coalesce(s.deleted,false)
+              AND coalesce(s.origin,'')<>'endpoint'
+              AND (strpos(lower(s.name),lower($$4))>0)
+        ), page AS (SELECT * FROM candidates ORDER BY created_at DESC,id DESC LIMIT $$2 OFFSET $$3)
+        SELECT jsonb_build_object('count',(SELECT count(*) FROM candidates),'next',
+            CASE WHEN (SELECT count(*) FROM candidates)>$$2::bigint+$$3::bigint THEN $$5||($$2+$$3)::text END,
+            'previous',CASE WHEN $$3>0 THEN $$5||greatest($$3-$$2,0)::text END,
+            'results',coalesce((SELECT jsonb_agg($doc ORDER BY s.created_at DESC,s.id DESC)
+                FROM page s
+                LEFT JOIN dashhog.posthog_user u ON u.id=s.created_by_id
+                LEFT JOIN dashhog.posthog_warehouse_saved_query_folder f ON f.id=s.folder_id),'[]')
+        ) FROM (SELECT 1 AS one) dummy
+    """,[team.clone(),"$limit","$offset",search.clone(),url.clone()])?
+    pg_response(200,row)
+}
+
+priv fn warehouse_sq_create(server: Server, req: Request, team: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let body = std.json.Value.parse(req.body) ?? return warehouse_bad("Invalid request.")
+    if !body.is_object() { return warehouse_bad("Invalid request.") }
+    if req.body.contains("\u{0}") { return warehouse_bad("Invalid request.") }
+    let name = field(body,"name")
+    // UPSERT by name (viewset.py:394-408): an existing non-deleted view with
+    // this name is partially updated and answered 200, not 201.
+    let existing = if name.is_empty() { "" } else {
+        pg_query(server.pg,"SELECT id::text FROM dashhog.posthog_warehouse_saved_query WHERE team_id=$$1 AND name=$$2 AND NOT deleted ORDER BY created_at DESC LIMIT 1",[team.clone(),name.clone()])?
+    }
+    let is_create = existing.is_empty()
+    let verr = warehouse_validate_sq(server,team,body,is_create,existing)?
+    if verr is .Some(err) { return err }
+    let uid = warehouse_user_id(server)
+    let folder_node = trend_field(body,"folder_id")
+    let folder_given = body.get_view("folder_id") is .Some(_)
+    let folder_id = if folder_node.is_null() { "" } else { folder_node.as_str() ?? "" }
+    let freq_node = trend_field(body,"sync_frequency")
+    let freq_given = body.get_view("sync_frequency") is .Some(_)
+    let freq = if freq_given && !freq_node.is_null() { warehouse_sync_frequency_ok(freq_node.as_str() ?? "") ?? "" } else { "" }
+    let inc_node = trend_field(body,"incremental")
+    let inc_given = body.get_view("incremental") is .Some(_)
+    let inc_json = if inc_given { inc_node.encode() } else { "null" }
+    let test_given = body.get_view("is_test") is .Some(_)
+    let is_test = trend_field(body,"is_test").as_bool() ?? false
+    let types_cols = warehouse_columns_from_types(body)
+    let cols_json = if types_cols.is_empty() { "{}" } else { types_cols.clone() }
+    let col_source = if types_cols.is_empty() { "clickhouse_probe" } else { "client_types" }
+    let desc_present = body.get_view("description") is .Some(_)
+    let desc = if desc_present { field(body,"description") } else { "" }
+    let id = if is_create {
+        let q = trend_field(body,"query")
+        let new_id = pg_query(server.pg,"""
+            INSERT INTO dashhog.posthog_warehouse_saved_query(team_id,name,query,columns,column_source,incremental_config,folder_id,sync_frequency,is_test,expires_at,created_by_id,status)
+            VALUES($$1,$$2,$$3::jsonb,$$4::jsonb,$$5,
+              CASE WHEN $$6='null' THEN null ELSE $$6::jsonb END,
+              nullif($$7,'')::uuid,nullif($$8,''),
+              $$9::boolean,
+              CASE WHEN $$9::boolean THEN now()+interval '7 days' END,
+              nullif($$10,'')::bigint,'Modified')
+            RETURNING id::text
+        """,[team.clone(),name.clone(),q.encode(),cols_json,col_source.clone(),inc_json.clone(),folder_id.clone(),freq.clone(),"$is_test",uid.clone()])?
+        if new_id.is_empty() { return warehouse_bad("Invalid request.") }
+        new_id
+    } else {
+        // Partial update of the upsert target.
+        let q_node = trend_field(body,"query")
+        let q_json = if body.get_view("query") is .Some(_) { q_node.encode() } else { "null" }
+        let changed = pg_query(server.pg,"""
+            UPDATE dashhog.posthog_warehouse_saved_query SET
+              query=CASE WHEN $$3::jsonb='null' THEN query ELSE $$3::jsonb END,
+              query_revision=CASE WHEN $$3::jsonb='null' OR query=$$3::jsonb THEN query_revision ELSE gen_random_uuid() END,
+              query_updated_at=CASE WHEN $$3::jsonb='null' OR query=$$3::jsonb THEN query_updated_at ELSE now() END,
+              status=CASE WHEN $$3::jsonb='null' OR query=$$3::jsonb THEN status ELSE 'Modified' END,
+              columns=CASE WHEN $$4::jsonb='{}'::jsonb THEN columns ELSE $$4::jsonb END,
+              column_source=CASE WHEN $$4::jsonb='{}'::jsonb THEN column_source ELSE $$5 END,
+              incremental_config=CASE WHEN $$6 THEN CASE WHEN $$7='null' THEN null ELSE $$7::jsonb END ELSE incremental_config END,
+              folder_id=CASE WHEN $$8 THEN nullif($$9,'')::uuid ELSE folder_id END,
+              sync_frequency=CASE WHEN $$10 THEN nullif($$11,'') ELSE sync_frequency END,
+              is_test=CASE WHEN $$12 THEN $$13::boolean ELSE is_test END,
+              updated_at=now()
+            WHERE team_id=$$1 AND id=$$2::uuid AND NOT deleted RETURNING id::text
+        """,[team.clone(),existing.clone(),q_json.clone(),cols_json.clone(),col_source.clone(),"$inc_given",inc_json.clone(),"$folder_given",folder_id.clone(),"$freq_given",freq.clone(),"$test_given","$is_test"])?
+        if changed.is_empty() { return warehouse_not_found() }
+        existing.clone()
+    }
+    warehouse_apply_description(server,team,id.clone(),desc,desc_present)?
+    let detail_opt = warehouse_sq_detail(server,team,id)?
+    let detail = detail_opt ?? return warehouse_not_found()
+    if is_create { return pg_response(201,detail.body.clone()) }
+    pg_response(200,detail.body.clone())
+}
+
+priv fn warehouse_sq_update(server: Server, req: Request, team: str, pk: str, full: bool) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let body = std.json.Value.parse(req.body) ?? return warehouse_bad("Invalid request.")
+    if !body.is_object() { return warehouse_bad("Invalid request.") }
+    if req.body.contains("\u{0}") { return warehouse_bad("Invalid request.") }
+    let exists = pg_query(server.pg,"SELECT id::text FROM dashhog.posthog_warehouse_saved_query WHERE team_id=$$1 AND id=$$2::uuid AND NOT deleted",[team.clone(),pk.clone()])?
+    if exists.is_empty() { return warehouse_not_found() }
+    let verr = warehouse_validate_sq(server,team,body,false,pk)?
+    if verr is .Some(err) { return err }
+    let q_node = trend_field(body,"query")
+    let q_given = body.get_view("query") is .Some(_)
+    let q_json = if q_given { q_node.encode() } else { "null" }
+    let name_given = body.get_view("name") is .Some(_)
+    let new_name = field(body,"name")
+    let folder_node = trend_field(body,"folder_id")
+    let folder_given = body.get_view("folder_id") is .Some(_)
+    let folder_id = if folder_node.is_null() { "" } else { folder_node.as_str() ?? "" }
+    let freq_node = trend_field(body,"sync_frequency")
+    let freq_given = body.get_view("sync_frequency") is .Some(_)
+    let freq = if freq_given && !freq_node.is_null() { warehouse_sync_frequency_ok(freq_node.as_str() ?? "") ?? "" } else { "" }
+    let inc_node = trend_field(body,"incremental")
+    let inc_given = body.get_view("incremental") is .Some(_)
+    let inc_json = if inc_given { inc_node.encode() } else { "null" }
+    let test_given = body.get_view("is_test") is .Some(_)
+    let is_test = trend_field(body,"is_test").as_bool() ?? false
+    let types_cols = warehouse_columns_from_types(body)
+    let cols_json = if types_cols.is_empty() { "{}" } else { types_cols.clone() }
+    let col_source = if types_cols.is_empty() { "clickhouse_probe" } else { "client_types" }
+    let desc_present = body.get_view("description") is .Some(_)
+    let desc = if desc_present { field(body,"description") } else { "" }
+    let changed = pg_query(server.pg,"""
+        UPDATE dashhog.posthog_warehouse_saved_query SET
+          name=CASE WHEN $$3::boolean THEN $$4 ELSE name END,
+          query=CASE WHEN $$5::jsonb='null' THEN query ELSE $$5::jsonb END,
+          query_revision=CASE WHEN $$5::jsonb='null' OR query=$$5::jsonb THEN query_revision ELSE gen_random_uuid() END,
+          query_updated_at=CASE WHEN $$5::jsonb='null' OR query=$$5::jsonb THEN query_updated_at ELSE now() END,
+          status=CASE WHEN $$5::jsonb='null' OR query=$$5::jsonb THEN status ELSE 'Modified' END,
+          columns=CASE WHEN $$6::jsonb='{}'::jsonb THEN columns ELSE $$6::jsonb END,
+          column_source=CASE WHEN $$6::jsonb='{}'::jsonb THEN column_source ELSE $$7 END,
+          incremental_config=CASE WHEN $$8::boolean THEN CASE WHEN $$9='null' THEN null ELSE $$9::jsonb END ELSE incremental_config END,
+          folder_id=CASE WHEN $$10::boolean THEN nullif($$11,'')::uuid ELSE folder_id END,
+          sync_frequency=CASE WHEN $$12::boolean THEN nullif($$13,'') ELSE sync_frequency END,
+          is_test=CASE WHEN $$14::boolean THEN $$15::boolean ELSE is_test END,
+          updated_at=now()
+        WHERE team_id=$$1 AND id=$$2::uuid AND NOT deleted RETURNING id::text
+    """,[team.clone(),pk.clone(),"$name_given",new_name.clone(),q_json.clone(),cols_json.clone(),col_source.clone(),"$inc_given",inc_json.clone(),"$folder_given",folder_id.clone(),"$freq_given",freq.clone(),"$test_given","$is_test"])?
+    if changed.is_empty() { return warehouse_not_found() }
+    let _ = full
+    warehouse_apply_description(server,team,pk.clone(),desc,desc_present)?
+    warehouse_sq_detail(server,team,pk)?
+}
+
+priv fn warehouse_sq_action(server: Server, req: Request, team: str, pk: str, action: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let exists = pg_query(server.pg,"SELECT EXISTS(SELECT 1 FROM dashhog.posthog_warehouse_saved_query WHERE team_id=$$1 AND id=$$2::uuid AND NOT deleted)",[team.clone(),pk.clone()])?
+    if exists!="t" { return warehouse_not_found() }
+    if action=="ancestors" || action=="descendants" {
+        if req.method!="POST" { return warehouse_405(req.method.clone()) }
+        let body = if req.body.is_empty() { std.json.Value.parse("{}") ?? .Null } else { std.json.Value.parse(req.body) ?? return warehouse_bad("Invalid request.") }
+        if !body.is_object() && !body.is_null() { return warehouse_bad("Invalid request.") }
+        let key = if action=="ancestors" { "ancestors" } else { "descendants" }
+        return pg_response(200,"{\"$key\":[]}")
+    }
+    if action=="dependencies" {
+        if req.method!="GET" { return warehouse_405(req.method.clone()) }
+        return pg_response(200,r#"{"upstream_count":0,"downstream_count":0}"#)
+    }
+    if action=="run_history" {
+        if req.method!="GET" { return warehouse_405(req.method.clone()) }
+        return pg_response(200,r#"{"run_history":[]}"#)
+    }
+    if action=="activity" {
+        if req.method!="GET" { return warehouse_405(req.method.clone()) }
+        return pg_response(200,r#"{"count":0,"next":null,"previous":null,"results":[]}"#)
+    }
+    if action=="run" {
+        if req.method!="POST" { return warehouse_405(req.method.clone()) }
+        let body = if req.body.is_empty() { std.json.Value.parse("{}") ?? .Null } else { std.json.Value.parse(req.body) ?? return warehouse_bad("Invalid request.") }
+        if !body.is_object() { return warehouse_bad("Invalid request.") }
+        let fresh = trend_field(body,"full_refresh")
+        if body.get_view("full_refresh") is .Some(_) && fresh.as_bool() is .None { return warehouse_bad("Invalid request.") }
+        let dir = trend_field(body,"direction")
+        if body.get_view("direction") is .Some(_) && !dir.is_null() {
+            let dv = dir.as_str() ?? ""
+            if dv!="upstream" && dv!="downstream" { return warehouse_bad("Invalid direction.") }
+            if fresh.as_bool() ?? false { return warehouse_validation("You cannot use full_refresh with an upstream or downstream run.","invalid","full_refresh") }
+        }
+        let eng = trend_field(body,"engine")
+        if body.get_view("engine") is .Some(_) && !eng.is_null() {
+            let ev = eng.as_str() ?? ""
+            if ev!="clickhouse" && ev!="trino" { return warehouse_bad("Invalid engine.") }
+        }
+        let _ = pg_query(server.pg,"UPDATE dashhog.posthog_warehouse_saved_query SET last_run_at=now(),updated_at=now() WHERE team_id=$$1 AND id=$$2::uuid",[team.clone(),pk.clone()])?
+        return pg_response(200,"{\"node_ids\":[\"$pk\"],\"skipped\":[]}")
+    }
+    if action=="materialize" {
+        if req.method!="POST" { return warehouse_405(req.method.clone()) }
+        let body = if req.body.is_empty() { std.json.Value.parse("{}") ?? .Null } else { std.json.Value.parse(req.body) ?? return warehouse_bad("Invalid request.") }
+        if !body.is_object() { return warehouse_bad("Invalid request.") }
+        let freq_node = trend_field(body,"sync_frequency")
+        let freq = if body.get_view("sync_frequency") is .Some(_) && !freq_node.is_null() {
+            let fv = freq_node.as_str() ?? ""
+            let ok = warehouse_sync_frequency_ok(fv)
+            if ok is .None || fv=="never" { return warehouse_bad("Invalid sync_frequency.") }
+            ok ?? "24hour"
+        } else { "24hour" }
+        let _ = pg_query(server.pg,"UPDATE dashhog.posthog_warehouse_saved_query SET is_materialized=true,sync_frequency=$$3,updated_at=now() WHERE team_id=$$1 AND id=$$2::uuid",[team.clone(),pk.clone(),freq.clone()])?
+        return pg_response(200,"")
+    }
+    if action=="revert_materialization" {
+        if req.method!="POST" { return warehouse_405(req.method.clone()) }
+        let _ = pg_query(server.pg,"UPDATE dashhog.posthog_warehouse_saved_query SET is_materialized=false,sync_frequency=null,updated_at=now() WHERE team_id=$$1 AND id=$$2::uuid",[team.clone(),pk.clone()])?
+        return pg_response(200,"")
+    }
+    if action=="resume" {
+        if req.method!="POST" { return warehouse_405(req.method.clone()) }
+        let body = if req.body.is_empty() { std.json.Value.parse("{}") ?? .Null } else { std.json.Value.parse(req.body) ?? return warehouse_bad("Invalid request.") }
+        if !body.is_object() { return warehouse_bad("Invalid request.") }
+        return pg_response(200,r#"{"resumed":false}"#)
+    }
+    if action=="cancel" {
+        if req.method!="POST" { return warehouse_405(req.method.clone()) }
+        return pg_response(400,r#"{"error":"Cannot cancel a query that is not running"}"#)
+    }
+    if action=="rename_plan" {
+        if req.method!="POST" { return warehouse_405(req.method.clone()) }
+        let body = std.json.Value.parse(req.body) ?? return warehouse_bad("Invalid request.")
+        if !body.is_object() { return warehouse_bad("Invalid request.") }
+        let new_name = field(body,"name")
+        if !warehouse_name_valid(new_name) { return warehouse_validation("Invalid view name.","invalid","name") }
+        let rev = pg_query(server.pg,"SELECT query_revision::text FROM dashhog.posthog_warehouse_saved_query WHERE team_id=$$1 AND id=$$2::uuid",[team.clone(),pk.clone()])?
+        return pg_response(200,"{\"name\":${std.json.encode(new_name)},\"dependents\":[],\"blocked\":[],\"joins\":[],\"plan_token\":\"$rev\"}")
+    }
+    if action=="rename" {
+        if req.method!="POST" { return warehouse_405(req.method.clone()) }
+        let body = std.json.Value.parse(req.body) ?? return warehouse_bad("Invalid request.")
+        if !body.is_object() { return warehouse_bad("Invalid request.") }
+        let new_name = field(body,"name")
+        if !warehouse_name_valid(new_name) { return warehouse_validation("Invalid view name.","invalid","name") }
+        if field(body,"plan_token").is_empty() { return warehouse_validation("This field is required.","required","plan_token") }
+        let clash = pg_query(server.pg,"SELECT EXISTS(SELECT 1 FROM dashhog.posthog_warehouse_saved_query WHERE team_id=$$1 AND name=$$2 AND id<>$$3::uuid AND NOT deleted)",[team.clone(),new_name.clone(),pk.clone()])?
+        if clash=="t" { return warehouse_validation("A view with this name already exists.","invalid","name") }
+        let _ = pg_query(server.pg,"UPDATE dashhog.posthog_warehouse_saved_query SET name=$$3,updated_at=now() WHERE team_id=$$1 AND id=$$2::uuid",[team.clone(),pk.clone(),new_name.clone()])?
+        return warehouse_sq_detail(server,team,pk)?
+    }
+    warehouse_not_found()
+}
+
+priv fn warehouse_sq_api(server: Server, req: Request, family: str, team: str, rest: Vec<str>) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let method = req.method.clone()
+    // Collection-level actions (detail=False): check_incremental, resume_schedules.
+    if rest.len()==1 && rest[0]=="check_incremental" {
+        if method!="POST" { return warehouse_405(method) }
+        let body = std.json.Value.parse(req.body) ?? return warehouse_bad("Invalid request.")
+        if !body.is_object() { return warehouse_bad("Invalid request.") }
+        if field(body,"query").is_empty() { return warehouse_validation("This field is required.","required","query") }
+        return pg_response(200,r#"{"eligible":false,"key_candidates":[],"unique_key_candidates":[],"key_candidate_types":{},"blockers":["Incremental materialization is not available for this view."],"warnings":[]}"#)
+    }
+    if rest.len()==1 && rest[0]=="resume_schedules" {
+        if method!="POST" { return warehouse_405(method) }
+        let body = std.json.Value.parse(req.body) ?? return warehouse_bad("Invalid request.")
+        if !body.is_object() { return warehouse_bad("Invalid request.") }
+        let ids = trend_field(body,"view_ids")
+        if !ids.is_array() || ids.len()==0 { return warehouse_validation("This field is required.","required","view_ids") }
+        for i in 0..ids.len() {
+            let v = (ids.at(i) ?? return warehouse_bad("Invalid request.")).as_str() ?? return warehouse_bad("Invalid request.")
+            if warehouse_uuid_text(v.clone()).is_empty() { return warehouse_bad("Invalid view_ids.") }
+        }
+        return pg_response(202,"")
+    }
+    if rest.is_empty() {
+        if method=="GET" { return warehouse_sq_list(server,req,family,team)? }
+        if method=="POST" { return warehouse_sq_create(server,req,team)? }
+        return warehouse_405(method)
+    }
+    let parsed = std.Uuid.parse(rest[0].clone()) ?? return warehouse_not_found()
+    let pk = parsed.text()
+    if rest.len()==1 {
+        if method=="GET" { return warehouse_sq_detail(server,team,pk)? }
+        if method=="PATCH" { return warehouse_sq_update(server,req,team,pk,false)? }
+        if method=="PUT" { return warehouse_sq_update(server,req,team,pk,true)? }
+        if method=="DELETE" {
+            // Soft delete (viewset.py:416-432); dependents/DAG refusal is upstream-only.
+            let row = pg_query(server.pg,"UPDATE dashhog.posthog_warehouse_saved_query SET deleted=true,deleted_name=name,updated_at=now() WHERE team_id=$$1 AND id=$$2::uuid AND NOT deleted RETURNING id::text",[team.clone(),pk])?
+            if row.is_empty() { return warehouse_not_found() }
+            return pg_response(204,"")
+        }
+        return warehouse_405(method)
+    }
+    if rest.len()==2 {
+        return warehouse_sq_action(server,req,team,pk,rest[1].clone())?
+    }
+    warehouse_not_found()
+}
+
+priv fn warehouse_folder_validate(server: Server, team: str, body: std.json.Value, exclude_id: str) -> Option<Option<PgResponse>> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let name_node = trend_field(body,"name")
+    if name_node.is_null() { return .Some(warehouse_validation("This field is required.","required","name")) }
+    let name = (name_node.as_str() ?? return .Some(warehouse_validation("Not a valid string.","invalid","name"))).trim()
+    if name.is_empty() { return .Some(warehouse_validation("Folder name cannot be empty.","invalid","name")) }
+    if name.len()>128 { return .Some(warehouse_validation("Ensure this field has no more than 128 characters.","max_length","name")) }
+    let clash = if exclude_id.is_empty() {
+        pg_query(server.pg,"SELECT EXISTS(SELECT 1 FROM dashhog.posthog_warehouse_saved_query_folder WHERE team_id=$$1 AND name=$$2)",[team.clone(),name.clone()])?
+    } else {
+        pg_query(server.pg,"SELECT EXISTS(SELECT 1 FROM dashhog.posthog_warehouse_saved_query_folder WHERE team_id=$$1 AND name=$$2 AND id<>$$3::uuid)",[team.clone(),name.clone(),exclude_id.clone()])?
+    }
+    if clash=="t" { return .Some(warehouse_validation("A folder with this name already exists.","invalid","name")) }
+    .None
+}
+
+priv fn warehouse_folder_detail(server: Server, team: str, id: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let doc = warehouse_folder_doc()
+    let row = pg_query(server.pg,"""
+        SELECT $doc FROM dashhog.posthog_warehouse_saved_query_folder f
+        LEFT JOIN dashhog.posthog_user u ON u.id=f.created_by_id
+        WHERE f.team_id=$$1 AND f.id=$$2::uuid
+    """,[team.clone(),id.clone()])?
+    if row.is_empty() { return warehouse_not_found() }
+    pg_response(200,row)
+}
+
+priv fn warehouse_folder_api(server: Server, req: Request, team: str, rest: Vec<str>) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let method = req.method.clone()
+    // http_method_names = ["get","post","patch","delete"] (folders.py:62):
+    // PUT (and anything else) is a 405.
+    if rest.is_empty() {
+        if method=="GET" {
+            let doc = warehouse_folder_doc()
+            let rows = pg_query(server.pg,"""
+                SELECT coalesce(jsonb_agg($doc ORDER BY f.name),'[]') FROM dashhog.posthog_warehouse_saved_query_folder f
+                LEFT JOIN dashhog.posthog_user u ON u.id=f.created_by_id
+                WHERE f.team_id=$$1
+            """,[team.clone()])?
+            return pg_response(200,rows)
+        }
+        if method=="POST" {
+            let body = std.json.Value.parse(req.body) ?? return warehouse_bad("Invalid request.")
+            if !body.is_object() { return warehouse_bad("Invalid request.") }
+            let verr = warehouse_folder_validate(server,team,body,"")?
+            if verr is .Some(err) { return err }
+            let name = field(body,"name").trim()
+            let uid = warehouse_user_id(server)
+            let id = pg_query(server.pg,"INSERT INTO dashhog.posthog_warehouse_saved_query_folder(team_id,name,created_by_id) VALUES($$1,$$2,nullif($$3,'')::bigint) RETURNING id::text",[team.clone(),name,uid])?
+            if id.is_empty() { return warehouse_bad("Invalid request.") }
+            return warehouse_folder_detail(server,team,id.clone())?
+        }
+        return warehouse_405(method)
+    }
+    let parsed = std.Uuid.parse(rest[0].clone()) ?? return warehouse_not_found()
+    let pk = parsed.text()
+    if rest.len()!=1 { return warehouse_not_found() }
+    if method=="GET" { return warehouse_folder_detail(server,team,pk)? }
+    if method=="PATCH" {
+        let body = std.json.Value.parse(req.body) ?? return warehouse_bad("Invalid request.")
+        if !body.is_object() { return warehouse_bad("Invalid request.") }
+        let exists = pg_query(server.pg,"SELECT EXISTS(SELECT 1 FROM dashhog.posthog_warehouse_saved_query_folder WHERE team_id=$$1 AND id=$$2::uuid)",[team.clone(),pk.clone()])?
+        if exists!="t" { return warehouse_not_found() }
+        if body.get_view("name") is .Some(_) {
+            let verr = warehouse_folder_validate(server,team,body,pk.clone())?
+            if verr is .Some(err) { return err }
+            let name = field(body,"name").trim()
+            let _ = pg_query(server.pg,"UPDATE dashhog.posthog_warehouse_saved_query_folder SET name=$$3,updated_at=now() WHERE team_id=$$1 AND id=$$2::uuid",[team.clone(),pk.clone(),name])?
+        }
+        return warehouse_folder_detail(server,team,pk)?
+    }
+    if method=="DELETE" {
+        // Upstream soft-deletes the folder's non-endpoint views and unfiles
+        // endpoint views (folders.py:94-132); the FK ON DELETE SET NULL
+        // unfiles the rest. Dependency-order refusal is deferred (no DAG).
+        let exists = pg_query(server.pg,"SELECT EXISTS(SELECT 1 FROM dashhog.posthog_warehouse_saved_query_folder WHERE team_id=$$1 AND id=$$2::uuid)",[team.clone(),pk.clone()])?
+        if exists!="t" { return warehouse_not_found() }
+        let _ = pg_query(server.pg,"UPDATE dashhog.posthog_warehouse_saved_query SET deleted=true,deleted_name=name,updated_at=now() WHERE team_id=$$1 AND folder_id=$$2::uuid AND coalesce(origin,'')<>'endpoint' AND NOT coalesce(deleted,false)",[team.clone(),pk.clone()])?
+        let _ = pg_query(server.pg,"DELETE FROM dashhog.posthog_warehouse_saved_query_folder WHERE team_id=$$1 AND id=$$2::uuid",[team.clone(),pk])?
+        return pg_response(204,"")
+    }
+    warehouse_405(method)
+}
+
+priv fn warehouse_annotation_api(server: Server, req: Request, team: str, rest: Vec<str>) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let method = req.method.clone()
+    let doc = warehouse_annotation_doc()
+    if rest.is_empty() {
+        if method=="GET" {
+            let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+            let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+            if limit==0 || limit>2147483647 || offset>2147483647 { return warehouse_bad("Invalid pagination.") }
+            let sq_filter = pg_filter(req.query,"saved_query_id")
+            if !sq_filter.is_empty() && warehouse_uuid_text(sq_filter.clone()).is_empty() { return warehouse_bad("Invalid saved_query_id.") }
+            let url = "/api/projects/$team/saved_query_column_annotations/?"
+            for pair in req.query.split("&") {
+                if !pair.is_empty() && !pair.starts_with("offset=") && !pair.starts_with("limit=") { url.push("$pair&") }
+            }
+            url.push("limit=$limit&offset=")
+            let row = pg_query(server.pg,"""
+                WITH candidates AS (
+                    SELECT a.* FROM dashhog.posthog_warehouse_saved_query_column_annotation a
+                    JOIN dashhog.posthog_warehouse_saved_query s ON s.id=a.saved_query_id
+                    WHERE a.team_id=$$1 AND NOT coalesce(s.deleted,false)
+                      AND ($$4='' OR a.saved_query_id=$$4::uuid)
+                ), page AS (SELECT * FROM candidates ORDER BY column_name,id LIMIT $$2 OFFSET $$3)
+                SELECT jsonb_build_object('count',(SELECT count(*) FROM candidates),'next',
+                    CASE WHEN (SELECT count(*) FROM candidates)>$$2::bigint+$$3::bigint THEN $$5||($$2+$$3)::text END,
+                    'previous',CASE WHEN $$3>0 THEN $$5||greatest($$3-$$2,0)::text END,
+                    'results',coalesce((SELECT jsonb_agg($doc ORDER BY a.column_name,a.id) FROM page a),'[]'))
+                FROM (SELECT 1) dummy
+            """,[team.clone(),"$limit","$offset",sq_filter.clone(),url.clone()])?
+            return pg_response(200,row)
+        }
+        if method=="POST" {
+            let body = std.json.Value.parse(req.body) ?? return warehouse_bad("Invalid request.")
+            if !body.is_object() { return warehouse_bad("Invalid request.") }
+            let sq_node = trend_field(body,"saved_query")
+            if sq_node.is_null() { return warehouse_validation("This field is required.","required","saved_query") }
+            let sq_raw = sq_node.as_str() ?? return warehouse_validation("Not a valid UUID.","invalid","saved_query")
+            let parsed_sq = std.Uuid.parse(sq_raw.clone()) ?? return warehouse_validation("Invalid pk \"$sq_raw\" - object does not exist.","does_not_exist","saved_query")
+            let sq_id = parsed_sq.text()
+            let desc_node = trend_field(body,"description")
+            if desc_node.is_null() { return warehouse_validation("This field is required.","required","description") }
+            let desc = desc_node.as_str() ?? return warehouse_validation("Not a valid string.","invalid","description")
+            if desc.is_empty() { return warehouse_validation("This field may not be blank.","blank","description") }
+            let col_node = trend_field(body,"column_name")
+            let column_name = if col_node.is_null() { "" } else { col_node.as_str() ?? return warehouse_validation("Not a valid string.","invalid","column_name") }
+            let parent = pg_query(server.pg,"SELECT COALESCE(columns::text,'{}') FROM dashhog.posthog_warehouse_saved_query WHERE team_id=$$1 AND id=$$2::uuid AND NOT deleted",[team.clone(),sq_id.clone()])?
+            if parent.is_empty() { return warehouse_validation("Invalid pk \"$sq_raw\" - object does not exist.","does_not_exist","saved_query") }
+            if !column_name.is_empty() {
+                let cols = std.json.Value.parse(parent) ?? .Null
+                if cols.is_object() && cols.len()>0 && cols.get_view(column_name.clone()) is .None {
+                    return warehouse_validation("Column '$column_name' does not exist on this view.","invalid","column_name")
+                }
+                if cols.is_array() {
+                    let found = false
+                    for i in 0..cols.len() {
+                        let item = cols.at(i) ?? continue
+                        if field(item,"name")==column_name || field(item,"key")==column_name { found=true }
+                    }
+                    if cols.len()>0 && !found { return warehouse_validation("Column '$column_name' does not exist on this view.","invalid","column_name") }
+                }
+            }
+            let uid = warehouse_user_id(server)
+            let id = pg_query(server.pg,"""
+                INSERT INTO dashhog.posthog_warehouse_saved_query_column_annotation(team_id,saved_query_id,column_name,description,description_source,is_user_edited,created_by_id)
+                VALUES($$1,$$2::uuid,$$3,$$4,'user_edited',true,nullif($$5,'')::bigint)
+                ON CONFLICT(saved_query_id,column_name) DO UPDATE SET description=EXCLUDED.description,
+                  description_source='user_edited',is_user_edited=true,updated_at=now()
+                RETURNING id::text
+            """,[team.clone(),sq_id.clone(),column_name.clone(),desc.clone(),uid])?
+            if id.is_empty() { return warehouse_bad("Invalid request.") }
+            let row = pg_query(server.pg,"SELECT $doc FROM dashhog.posthog_warehouse_saved_query_column_annotation a WHERE a.team_id=$$1 AND a.id=$$2::uuid",[team.clone(),id])?
+            return pg_response(201,row)
+        }
+        return warehouse_405(method)
+    }
+    let parsed = std.Uuid.parse(rest[0].clone()) ?? return warehouse_not_found()
+    let pk = parsed.text()
+    if rest.len()!=1 { return warehouse_not_found() }
+    if method=="GET" {
+        let row = pg_query(server.pg,"SELECT $doc FROM dashhog.posthog_warehouse_saved_query_column_annotation a WHERE a.team_id=$$1 AND a.id=$$2::uuid",[team.clone(),pk])?
+        if row.is_empty() { return warehouse_not_found() }
+        return pg_response(200,row)
+    }
+    if method=="PATCH" || method=="PUT" {
+        let body = std.json.Value.parse(req.body) ?? return warehouse_bad("Invalid request.")
+        if !body.is_object() { return warehouse_bad("Invalid request.") }
+        let exists = pg_query(server.pg,"SELECT EXISTS(SELECT 1 FROM dashhog.posthog_warehouse_saved_query_column_annotation a JOIN dashhog.posthog_warehouse_saved_query s ON s.id=a.saved_query_id WHERE a.team_id=$$1 AND a.id=$$2::uuid AND NOT coalesce(s.deleted,false))",[team.clone(),pk.clone()])?
+        if exists!="t" { return warehouse_not_found() }
+        // Only description is writable on update (column_annotation_base.py:87-96).
+        if body.get_view("description") is .Some(_) {
+            let desc_node = trend_field(body,"description")
+            if desc_node.is_null() { return warehouse_validation("This field may not be null.","null","description") }
+            let desc = desc_node.as_str() ?? return warehouse_validation("Not a valid string.","invalid","description")
+            if desc.is_empty() { return warehouse_validation("This field may not be blank.","blank","description") }
+            let _ = pg_query(server.pg,"UPDATE dashhog.posthog_warehouse_saved_query_column_annotation SET description=$$3,description_source='user_edited',is_user_edited=true,updated_at=now() WHERE team_id=$$1 AND id=$$2::uuid",[team.clone(),pk.clone(),desc])?
+        }
+        let row = pg_query(server.pg,"SELECT $doc FROM dashhog.posthog_warehouse_saved_query_column_annotation a WHERE a.team_id=$$1 AND a.id=$$2::uuid",[team.clone(),pk])?
+        return pg_response(200,row)
+    }
+    if method=="DELETE" {
+        let row = pg_query(server.pg,"DELETE FROM dashhog.posthog_warehouse_saved_query_column_annotation WHERE team_id=$$1 AND id=$$2::uuid RETURNING id::text",[team.clone(),pk])?
+        if row.is_empty() { return warehouse_not_found() }
+        return pg_response(204,"")
+    }
+    warehouse_405(method)
+}
+
+// @route
+priv fn warehouse_saved_queries_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" { return .None }
+    let resource = parts[4].clone()
+    if resource!="warehouse_saved_queries" && resource!="warehouse_saved_query_folders" && resource!="saved_query_column_annotations" { return .None }
+    if req.body.contains("\u{0}") { return warehouse_bad("Invalid request.") }
+    let team = "${server.team_id}"
+    let rest: Vec<str> = []
+    if parts.len()>5 {
+        for i in 5..parts.len() { rest.push(parts[i].clone()) }
+    }
+    if resource=="warehouse_saved_queries" { return warehouse_sq_api(server,req,parts[2].clone(),team,rest)? }
+    if resource=="warehouse_saved_query_folders" { return warehouse_folder_api(server,req,team,rest)? }
+    warehouse_annotation_api(server,req,team,rest)?
+}
+
+test "warehouse saved query name validation mirrors upstream regex" {
+    assert warehouse_name_valid("event_view")
+    assert warehouse_name_valid("models.event_view")
+    assert warehouse_name_valid("_staging$1")
+    assert !warehouse_name_valid("1view")
+    assert !warehouse_name_valid("has space")
+    assert !warehouse_name_valid("has-dash")
+    assert !warehouse_name_valid("models")
+    assert !warehouse_name_valid("")
+}
+
+test "warehouse sync frequency choices clamp deprecated cadences" {
+    assert (warehouse_sync_frequency_ok("24hour") ?? "")=="24hour"
+    assert (warehouse_sync_frequency_ok("1min") ?? "")=="15min"
+    assert (warehouse_sync_frequency_ok("5min") ?? "")=="15min"
+    assert warehouse_sync_frequency_ok("3hour").is_none()
+    assert warehouse_sync_frequency_ok("").is_none()
+}
