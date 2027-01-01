@@ -1,0 +1,397 @@
+namespace dashhog
+
+// Batch exports parity-v1: stored export definitions only.
+// Upstream (pin verify/posthog.rev):
+// - Router: products/batch_exports/backend/routes.py:14-16 registers
+//   r"batch_exports" on the projects router (team scoped, ["team_id"]), with
+//   nested runs/backfills routers at routes.py:25-34.
+// - ViewSet: products/batch_exports/backend/presentation/views/batch_export/
+//   exports.py:665-806 (ModelViewSet; pause exports.py:689-707, unpause
+//   exports.py:710-733, test action exports.py:774-785).
+// - Serializer/fields/defaults/validation:
+//   exports.py:78-159 (request), exports.py:175-269 (response),
+//   exports.py:271-555 (validate: interval offsets, model-scoped attrs,
+//   hogql_query required for hogql, HTTP only for events).
+// - Model: products/batch_exports/backend/models/batch_export.py:263-487
+//   (BatchExport: UUID pk, team, name, destination FK, source FK, interval,
+//   paused, deleted, created_at/last_updated_at, last_modified_by,
+//   last_paused_at, start_at/end_at, schema, model, incremental_mode,
+//   filters, timezone, interval_offset; offset_day/hour are derived
+//   properties at batch_export.py:425-467).
+// - Destination types / models / intervals / incremental modes:
+//   products/batch_exports/backend/facade/enums.py:17-86.
+// - Runs: presentation/views/batch_export/runs.py:162-253 (list/retrieve,
+//   retry -> 201 {backfill_id}, cancel -> {cancelled:true}).
+// - Backfills: presentation/views/batch_export/backfills.py:93-178 (create
+//   -> 201 {backfill_id}, list/retrieve, cancel -> {cancelled:true}).
+// OUT OF SCOPE (documented): actual export execution (Temporal/Dagster
+// schedules, cloud-storage and warehouse destinations, destination tests
+// exports.py:753-806 beyond the empty `test` guard, HogQL query validation
+// against ClickHouse, integration credential resolution). No runs are ever
+// created here, so `latest_runs` is [] and runs list/retrieve/cancel/retry
+// report the not-found shape. Backfill rows are stored with status
+// "Starting"; their runs/progress are never produced.
+
+// @migrate
+priv fn batch_exports_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(5521740,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_batchexport (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            data jsonb NOT NULL DEFAULT '{}',
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(team_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS batchexport_team ON posthog_batchexport(team_id,id);
+        CREATE TABLE IF NOT EXISTS posthog_batchexportbackfill (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            batch_export_id uuid NOT NULL REFERENCES posthog_batchexport(id) ON DELETE CASCADE,
+            status text NOT NULL DEFAULT 'Starting',
+            data jsonb NOT NULL DEFAULT '{}',
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(team_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS batchexportbackfill_parent ON posthog_batchexportbackfill(team_id,batch_export_id,id);
+        COMMIT;
+    """, [])?
+}
+
+// Response field expressions over a posthog_batchexport row (alias-less).
+// Defaults/derived fields mirror BatchExportSerializer (exports.py:175-269)
+// and the model properties (batch_export.py:425-467).
+priv fn batch_export_doc() -> str {
+    let out = "(data - 'id' - 'team_id' - 'created_at' - 'last_updated_at' - 'last_modified_by' - 'schema' - 'interval_offset') || jsonb_build_object("
+    out.push("'id',id::text,'team_id',team_id,")
+    out.push("'name',coalesce(data->'name','null'::jsonb),")
+    out.push("'model',coalesce(data->'model','\"events\"'::jsonb),")
+    out.push("'destination',jsonb_build_object('type',data->'destination'->'type','config',coalesce(data->'destination'->'config','{}'::jsonb) - 'aws_access_key_id' - 'aws_secret_access_key','integration',coalesce(data->'destination'->'integration','null'::jsonb)),")
+    out.push("'interval',coalesce(data->'interval','null'::jsonb),")
+    out.push("'paused',coalesce(nullif(data->>'paused','null')::boolean,false),")
+    out.push("'created_at',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),")
+    out.push("'last_updated_at',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),")
+    out.push("'last_paused_at',coalesce(data->'last_paused_at','null'::jsonb),")
+    out.push("'start_at',coalesce(data->'start_at','null'::jsonb),")
+    out.push("'end_at',coalesce(data->'end_at','null'::jsonb),")
+    out.push("'latest_runs','[]'::jsonb,")
+    out.push("'hogql_query',coalesce(data->'hogql_query','null'::jsonb),")
+    out.push("'hogql_modifiers',coalesce(data->'hogql_modifiers','null'::jsonb),")
+    out.push("'primary_key',coalesce(data->'primary_key','null'::jsonb),")
+    out.push("'version_key',coalesce(data->'version_key','null'::jsonb),")
+    out.push("'incremental_mode',coalesce(data->'incremental_mode','\"APPEND\"'::jsonb),")
+    out.push("'schema',coalesce(data->'schema','null'::jsonb),")
+    out.push("'filters',coalesce(data->'filters','null'::jsonb),")
+    out.push("'timezone',CASE WHEN data->'timezone' IS NULL OR data->'timezone'='null'::jsonb THEN '\"UTC\"'::jsonb ELSE data->'timezone' END,")
+    out.push("'offset_day',CASE WHEN data->>'interval'='week' THEN coalesce((data->>'offset_day')::int,0) ELSE NULL END,")
+    out.push("'offset_hour',CASE WHEN data->>'interval' IN ('day','week') THEN coalesce((data->>'offset_hour')::int,0) ELSE NULL END)")
+    out
+}
+
+priv fn batch_export_backfill_doc() -> str {
+    let out = "(data - 'id' - 'batch_export' - 'team' - 'status' - 'progress') || jsonb_build_object("
+    out.push("'id',id::text,")
+    out.push("'progress',CASE WHEN status='Completed' THEN jsonb_build_object('total_runs',1,'finished_runs',1,'progress',1) ELSE 'null'::jsonb END,")
+    out.push("'start_at',coalesce(data->'start_at','null'::jsonb),")
+    out.push("'end_at',coalesce(data->'end_at','null'::jsonb),")
+    out.push("'status',status,")
+    out.push("'created_at',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),")
+    out.push("'finished_at',coalesce(data->'finished_at','null'::jsonb),")
+    out.push("'last_updated_at',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),")
+    out.push("'total_records_count',coalesce(data->'total_records_count','null'::jsonb),")
+    out.push("'adjusted_start_at',coalesce(data->'adjusted_start_at','null'::jsonb),")
+    out.push("'team',team_id,")
+    out.push("'batch_export',batch_export_id::text)")
+    out
+}
+
+// DRF integer-ish value: JSON number or numeric string, integral.
+priv fn batch_export_u64(value: std.json.Value) -> Option<u64> {
+    let n = value.as_f64() ?? (std.num.parse_f64((value.as_str() ?? "").trim()) ?? return .None)
+    if !std.f64.is_finite(n) || n != std.f64.round(n) || n < 0.0 || n > 9007199254740991.0 { return .None }
+    .Some(n.to_u64())
+}
+
+priv fn batch_export_str_list(body: std.json.Value, name: str) -> bool {
+    let value = trend_field(body, name)
+    if value.is_null() { return true }
+    if !value.is_array() || value.len() == 0 { return false }
+    let seen: Vec<str> = []
+    for i in 0..value.len() {
+        let item = value.at(i) ?? return false
+        let text = item.as_str() ?? return false
+        if text.is_empty() || seen.contains(text.clone()) { return false }
+        seen.push(text.clone())
+    }
+    true
+}
+
+// Returns "" when valid, else the offending field name. `current` is the
+// stored data ({} on create); `partial` is a PATCH.
+priv fn batch_export_invalid_field(body: std.json.Value, current: std.json.Value, partial: bool) -> str {
+    let models: Vec<str> = ["events", "persons", "sessions", "hogql"]
+    let intervals: Vec<str> = ["hour", "day", "week", "every 5 minutes", "every 15 minutes"]
+    let destinations: Vec<str> = ["AwsS3", "S3Compatible", "Snowflake", "Postgres", "Redshift", "BigQuery", "Databricks", "AzureBlob", "Workflows", "HTTP", "NoOp", "FileDownload"]
+    let modes: Vec<str> = ["APPEND", "MERGE"]
+    // Effective model/interval: request value, else stored, else default.
+    let model = if body.get_view("model") is .Some(_) && !trend_field(body, "model").is_null() {
+            trend_field(body, "model").as_str() ?? return "model"
+        } else if current.get_view("model") is .Some(_) && !trend_field(current, "model").is_null() {
+            trend_field(current, "model").as_str() ?? "events"
+        } else { "events" }
+    if body.get_view("model") is .Some(_) && !trend_field(body, "model").is_null() && !models.contains(model.clone()) { return "model" }
+    if current.get_view("model") is .Some(_) && body.get_view("model") is .Some(_) && !trend_field(body, "model").is_null() {
+        let stored = trend_field(current, "model").as_str() ?? "events"
+        if model != stored { return "model" }
+    }
+    if !partial || body.get_view("name") is .Some(_) {
+        let name = trend_field(body, "name")
+        let text = name.as_str() ?? return "name"
+        if text.trim().is_empty() { return "name" }
+    }
+    let interval = if body.get_view("interval") is .Some(_) && !trend_field(body, "interval").is_null() {
+            trend_field(body, "interval").as_str() ?? return "interval"
+        } else if current.get_view("interval") is .Some(_) && !trend_field(current, "interval").is_null() {
+            trend_field(current, "interval").as_str() ?? ""
+        } else { "" }
+    if !partial && interval.is_empty() { return "interval" }
+    if body.get_view("interval") is .Some(_) && !intervals.contains(interval.clone()) { return "interval" }
+    let destination = trend_field(body, "destination")
+    if !partial && body.get_view("destination") is .None { return "destination" }
+    if body.get_view("destination") is .Some(_) {
+        if !destination.is_object() { return "destination" }
+        let dtype = trend_field(destination, "type").as_str() ?? return "destination"
+        if !destinations.contains(dtype) { return "destination" }
+        if !partial && destination.get_view("config") is .None { return "destination" }
+        if destination.get_view("config") is .Some(_) && !trend_field(destination, "config").is_object() { return "destination" }
+        if dtype == "HTTP" && model != "events" { return "destination" }
+    }
+    if body.get_view("incremental_mode") is .Some(_) && !trend_field(body, "incremental_mode").is_null() {
+        let mode = trend_field(body, "incremental_mode").as_str() ?? return "incremental_mode"
+        if !modes.contains(mode) { return "incremental_mode" }
+    }
+    if body.get_view("timezone") is .Some(_) && !trend_field(body, "timezone").is_null() {
+        let text = trend_field(body, "timezone").as_str() ?? return "timezone"
+        if text.is_empty() { return "timezone" }
+    }
+    if body.get_view("paused") is .Some(_) && !trend_field(body, "paused").is_null() && trend_field(body, "paused").as_bool() is .None { return "paused" }
+    if body.get_view("offset_day") is .Some(_) && !trend_field(body, "offset_day").is_null() {
+        let n = batch_export_u64(trend_field(body, "offset_day")) ?? return "offset_day"
+        if n > 6 { return "offset_day" }
+        if interval != "week" { return "offset_day" }
+    }
+    if body.get_view("offset_hour") is .Some(_) && !trend_field(body, "offset_hour").is_null() {
+        let n = batch_export_u64(trend_field(body, "offset_hour")) ?? return "offset_hour"
+        if n > 23 { return "offset_hour" }
+        if interval != "day" && interval != "week" { return "offset_hour" }
+    }
+    // Model-scoped attributes (exports.py:285-303).
+    if !trend_field(body, "filters").is_null() && model != "events" { return "filters" }
+    if !trend_field(body, "filters").is_null() && !trend_field(body, "filters").is_array() { return "filters" }
+    if !trend_field(body, "hogql_query").is_null() && model != "hogql" { return "hogql_query" }
+    if !trend_field(body, "hogql_modifiers").is_null() && model != "hogql" { return "hogql_modifiers" }
+    if !batch_export_str_list(body, "primary_key") { return "primary_key" }
+    if !trend_field(body, "primary_key").is_null() && model != "hogql" { return "primary_key" }
+    if !batch_export_str_list(body, "version_key") { return "version_key" }
+    if !trend_field(body, "version_key").is_null() && model != "hogql" { return "version_key" }
+    if model == "hogql" && trend_field(body, "hogql_query").is_null() && trend_field(current, "hogql_query").is_null() { return "hogql_query" }
+    ""
+}
+
+priv fn batch_export_error(field: str) -> Option<PgResponse> {
+    let message = if field == "name" || field == "interval" || field == "destination" { "This field is required." } else { "Invalid value." }
+    pg_response(400, "{\"$field\":[\"$message\"]}")
+}
+
+priv fn batch_export_not_found() -> Option<PgResponse> {
+    pg_response(404, r#"{"detail":"Not found."}"#)
+}
+
+priv fn batch_export_method_not_allowed(method: str) -> Option<PgResponse> {
+    let lower = std.text.ascii_lower_str(method)
+    pg_response(405, "{\"detail\":${std.json.encode("Method \"$lower\" not allowed.")}}")
+}
+
+priv fn batch_export_exists(server: Server, team: str, pk: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let row = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_batchexport WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(), pk.clone()])?
+    if row.is_empty() { return batch_export_not_found() }
+    .None
+}
+
+// @route
+priv fn batch_exports_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="batch_exports" { return .None }
+    let method = req.method.clone()
+    let team = "${server.team_id}"
+    let doc = batch_export_doc()
+    let missing = PgResponse { status: 404, body: r#"{"detail":"Not found."}"# }
+    let empty_page = r#"{"count":0,"next":null,"previous":null,"results":[]}"#
+    // Collection: GET list / POST create.
+    if parts.len()==5 {
+        if method=="GET" {
+            let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+            let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+            if limit==0 || limit>2147483647 || offset>2147483647 { return pg_response(400,"{}") }
+            let row = pg_query(server.pg, """
+                SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_batchexport WHERE team_id=$$1),'next',null,'previous',null,
+                    'results',coalesce(jsonb_agg($doc ORDER BY created_at DESC,id DESC),'[]'))
+                FROM (SELECT *,row_number() OVER (ORDER BY created_at DESC,id DESC) rn FROM dashhog.posthog_batchexport WHERE team_id=$$1) s
+                WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+            """, [team.clone(),"$offset","$limit"])?
+            return pg_response(200,row)
+        }
+        if method=="POST" {
+            let body = std.json.Value.parse(req.body) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+            if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            let empty = std.json.Value.parse("{}") ?? fail std.Malformed { at: 0 }
+            let bad = batch_export_invalid_field(body, empty, false)
+            if !bad.is_empty() { return batch_export_error(bad) }
+            let created_id = pg_query(server.pg, "INSERT INTO dashhog.posthog_batchexport(team_id,data) VALUES($$1,$$2::jsonb - 'id' - 'team_id' - 'last_modified_by' - 'schema') RETURNING id::text", [team.clone(),body.encode()])?
+            if created_id.is_empty() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_batchexport WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(),created_id])?
+            return pg_response(201,row)
+        }
+        return batch_export_method_not_allowed(method)
+    }
+    // Non-detail action: GET batch_exports/test/?destination=... (exports.py:774-785).
+    if parts.len()==6 && parts[5]=="test" && method=="GET" {
+        if pg_filter(req.query,"destination").is_empty() { return pg_response(400,"") }
+        return pg_response(404,"")
+    }
+    let pk = std.Uuid.parse(parts[5]) ?? return .Some(missing)
+    let pk_text = pk.text()
+    if parts.len()==6 {
+        if method=="GET" {
+            let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_batchexport WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(),pk_text.clone()])?
+            if row.is_empty() { return .Some(missing) }
+            return pg_response(200,row)
+        }
+        if (method=="PATCH" || method=="PUT") {
+            let body = std.json.Value.parse(req.body) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+            if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            let current_text = pg_query(server.pg, "SELECT data::text FROM dashhog.posthog_batchexport WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(),pk_text.clone()])?
+            if current_text.is_empty() { return .Some(missing) }
+            let current = std.json.Value.parse(current_text) ?? fail std.Malformed { at: 0 }
+            let bad = batch_export_invalid_field(body, current, method=="PATCH")
+            if !bad.is_empty() { return batch_export_error(bad) }
+            let row = pg_query(server.pg, """
+                UPDATE dashhog.posthog_batchexport SET data=(data||$$3::jsonb) - 'id' - 'team_id' - 'last_modified_by' - 'schema', updated_at=now()
+                WHERE team_id=$$1 AND id=$$2::uuid
+                RETURNING $doc
+            """, [team.clone(),pk_text.clone(),body.encode()])?
+            if row.is_empty() { return .Some(missing) }
+            return pg_response(200,row)
+        }
+        if method=="DELETE" {
+            let row = pg_query(server.pg, "DELETE FROM dashhog.posthog_batchexport WHERE team_id=$$1 AND id=$$2::uuid RETURNING id::text", [team.clone(),pk_text.clone()])?
+            if row.is_empty() { return .Some(missing) }
+            return pg_response(204,"")
+        }
+        return batch_export_method_not_allowed(method)
+    }
+    if parts.len()==7 {
+        let action = parts[6].clone()
+        if action=="pause" || action=="unpause" {
+            if method!="POST" { return batch_export_method_not_allowed(method) }
+            if action=="unpause" && !req.body.trim().is_empty() {
+                let body = std.json.Value.parse(req.body) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+                if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+                if body.get_view("backfill") is .Some(_) && !trend_field(body, "backfill").is_null() && trend_field(body, "backfill").as_bool() is .None { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            }
+            let paused = if action=="pause" { "true" } else { "false" }
+            let extra = if action=="pause" { ",'{last_paused_at}',to_jsonb(to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'))" } else { "" }
+            let sql = "UPDATE dashhog.posthog_batchexport SET data=jsonb_set(data,'{paused}','$paused'::jsonb$extra), updated_at=now() WHERE team_id=$$1 AND id=$$2::uuid RETURNING id::text"
+            let row = pg_query(server.pg, sql, [team.clone(),pk_text.clone()])?
+            if row.is_empty() { return .Some(missing) }
+            return pg_response(200, "{\"paused\":$paused}")
+        }
+        if action=="runs" {
+            if method!="GET" { return batch_export_method_not_allowed(method) }
+            if batch_export_exists(server, team, pk_text)? is .Some(resp) { return .Some(resp) }
+            return pg_response(200, empty_page)
+        }
+        if action=="backfills" {
+            if method=="GET" {
+                if batch_export_exists(server, team, pk_text)? is .Some(resp) { return .Some(resp) }
+                let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 50
+                let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+                if limit==0 || limit>2147483647 || offset>2147483647 { return pg_response(400,"{}") }
+                let bdoc = batch_export_backfill_doc()
+                let row = pg_query(server.pg, """
+                    SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_batchexportbackfill WHERE team_id=$$1 AND batch_export_id=$$2::uuid),'next',null,'previous',null,
+                        'results',coalesce(jsonb_agg($bdoc ORDER BY created_at DESC,id DESC),'[]'))
+                    FROM (SELECT *,row_number() OVER (ORDER BY created_at DESC,id DESC) rn FROM dashhog.posthog_batchexportbackfill WHERE team_id=$$1 AND batch_export_id=$$2::uuid) s
+                    WHERE rn>$$3::bigint AND rn<=$$3::bigint+$$4::bigint
+                """, [team.clone(),pk_text.clone(),"$offset","$limit"])?
+                return pg_response(200,row)
+            }
+            if method=="POST" {
+                let exists = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_batchexport WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(),pk_text.clone()])?
+                if exists.is_empty() { return pg_response(404, r#"{"detail":"BatchExport not found."}"#) }
+                let text = if req.body.trim().is_empty() { "{}" } else { req.body.clone() }
+                let body = std.json.Value.parse(text) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+                if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+                if body.get_view("start_at") is .Some(_) && !trend_field(body, "start_at").is_null() && trend_field(body, "start_at").as_str() is .None { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+                if body.get_view("end_at") is .Some(_) && !trend_field(body, "end_at").is_null() && trend_field(body, "end_at").as_str() is .None { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+                let created_id = pg_query(server.pg, "INSERT INTO dashhog.posthog_batchexportbackfill(team_id,batch_export_id,data) VALUES($$1,$$2::uuid,$$3::jsonb - 'id' - 'batch_export' - 'team' - 'status') RETURNING id::text", [team.clone(),pk_text.clone(),body.encode()])?
+                if created_id.is_empty() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+                return pg_response(201, "{\"backfill_id\":\"$created_id\"}")
+            }
+            return batch_export_method_not_allowed(method)
+        }
+        return .Some(missing)
+    }
+    if parts.len()==8 || parts.len()==9 {
+        let sub = parts[6].clone()
+        if sub!="runs" && sub!="backfills" { return .Some(missing) }
+        let sub_pk = std.Uuid.parse(parts[7]) ?? return .Some(missing)
+        let sub_text = sub_pk.text()
+        if parts.len()==8 {
+            if method!="GET" { return batch_export_method_not_allowed(method) }
+            if batch_export_exists(server, team, pk_text)? is .Some(resp) { return .Some(resp) }
+            if sub=="runs" { return .Some(missing) }
+            let bdoc = batch_export_backfill_doc()
+            let row = pg_query(server.pg, "SELECT $bdoc FROM dashhog.posthog_batchexportbackfill WHERE team_id=$$1 AND batch_export_id=$$2::uuid AND id=$$3::uuid", [team.clone(),pk_text.clone(),sub_text.clone()])?
+            if row.is_empty() { return .Some(missing) }
+            return pg_response(200,row)
+        }
+        let action = parts[8].clone()
+        if sub=="runs" && (action=="cancel" || action=="retry") {
+            if method!="POST" { return batch_export_method_not_allowed(method) }
+            return .Some(missing)
+        }
+        if sub=="backfills" && action=="cancel" {
+            if method!="POST" { return batch_export_method_not_allowed(method) }
+            let status = pg_query(server.pg, "SELECT status FROM dashhog.posthog_batchexportbackfill WHERE team_id=$$1 AND batch_export_id=$$2::uuid AND id=$$3::uuid", [team.clone(),pk_text.clone(),sub_text.clone()])?
+            if status.is_empty() { return .Some(missing) }
+            if status!="Starting" && status!="Running" { return pg_response(400, r#"{"detail":"Only a starting or running backfill can be cancelled."}"#) }
+            let row = pg_query(server.pg, "UPDATE dashhog.posthog_batchexportbackfill SET status='Cancelled', data=jsonb_set(data,'{finished_at}',to_jsonb(to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'))), updated_at=now() WHERE team_id=$$1 AND batch_export_id=$$2::uuid AND id=$$3::uuid RETURNING id::text", [team.clone(),pk_text.clone(),sub_text.clone()])?
+            if row.is_empty() { return .Some(missing) }
+            return pg_response(200, r#"{"cancelled":true}"#)
+        }
+        return .Some(missing)
+    }
+    .Some(missing)
+}
+
+test "batch export validation mirrors serializer field rules" {
+    let empty = std.json.Value.parse("{}")?
+    let missing_name = std.json.Value.parse(r#"{"interval":"hour","destination":{"type":"NoOp","config":{}}}"#)?
+    assert batch_export_invalid_field(missing_name, empty, false) == "name"
+    let hourly_offset = std.json.Value.parse(r#"{"name":"x","interval":"hour","offset_hour":2,"destination":{"type":"NoOp","config":{}}}"#)?
+    assert batch_export_invalid_field(hourly_offset, empty, false) == "offset_hour"
+    let hogql_no_query = std.json.Value.parse(r#"{"name":"x","interval":"day","model":"hogql","destination":{"type":"NoOp","config":{}}}"#)?
+    assert batch_export_invalid_field(hogql_no_query, empty, false) == "hogql_query"
+    let filters_on_persons = std.json.Value.parse(r#"{"name":"x","interval":"hour","model":"persons","filters":[],"destination":{"type":"NoOp","config":{}}}"#)?
+    assert batch_export_invalid_field(filters_on_persons, empty, false) == "filters"
+    let ok = std.json.Value.parse(r#"{"name":"x","interval":"week","offset_day":1,"offset_hour":2,"destination":{"type":"AwsS3","config":{"bucket_name":"b","region":"us-east-1","prefix":"p/"}}}"#)?
+    assert batch_export_invalid_field(ok, empty, false) == ""
+    let dup_keys = std.json.Value.parse(r#"{"interval":"hour","model":"hogql","hogql_query":"SELECT 1","primary_key":["id","id"]}"#)?
+    assert batch_export_invalid_field(dup_keys, empty, true) == "primary_key"
+}
