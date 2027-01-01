@@ -1,29 +1,76 @@
 namespace dashhog
 
 // DashboardSerializer._update_tiles, DashboardsViewSet and DashboardTile at
-// verify/posthog.rev. All helpers run under write_dashboard's scoped team lock.
+// verify/posthog.rev (products/dashboards/backend/presentation/views/dashboard.py
+// _update_tiles button/widget branches:3020-3067, _copy_button_if_shared:1847-1868;
+// models/dashboard_tile.py). All helpers run under write_dashboard's scoped team lock.
+// Button tiles are link metadata only (frontend ButtonTileCard push/window.open):
+// there is no execution or click-tracking endpoint upstream, so creating/updating
+// validates and stores {url,text,placement,style} and nothing runs server-side.
+// Widget tiles store {widget_type,config,...} metadata; rendering runs widget
+// queries through the widget endpoints (widget_registry/prepare_widget_tile_create
+// validation and product-access checks upstream), which are NOT ported here.
+
+priv fn button_url_ok(url: str) -> bool {
+    // ButtonTileSerializer.validate_url (dashboard.py:1126-1136) + parameterized
+    // cases in tests/api/test_dashboard_button_tiles.py:103-122: full http(s) URL
+    // or an absolute pathname; empty, bare paths and random text are rejected.
+    if url.is_empty() || url.len() > 2000 { return false }
+    if url.starts_with("/") {
+        for bad in [" ", "<", ">", "{", "}", "|", "^", "`"] {
+            if url.contains(bad) { return false }
+        }
+        if url.contains("\"") { return false }
+        return true
+    }
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+priv fn button_tile_fields_ok(url: str, text: str) -> bool {
+    // tests/api/test_dashboard_button_tiles.py:19-80 defaults (left/primary) and
+    // :115-122 text required; placement/style choices at dashboard_tile.py:36-39
+    // are checked by button_tile_enums_ok.
+    !text.is_empty() && text.len() <= 200 && button_url_ok(url)
+}
+
+priv fn button_tile_enums_ok(placement: str, style: str) -> bool {
+    (placement == "left" || placement == "right") && (style == "primary" || style == "secondary")
+}
 priv fn dashboard_tile_sql() -> str {
     """
     CREATE OR REPLACE FUNCTION patch_tile(tid bigint, did bigint, patch jsonb)
     RETURNS bigint LANGUAGE plpgsql SET search_path=dashhog AS $$tile$$
     DECLARE
         tile posthog_dashboardtile;
+        btn posthog_buttontile;
+        wdg posthog_dashboardwidget;
         body_patch jsonb := patch->'text';
+        btn_patch jsonb := patch->'button_tile';
+        wid_patch jsonb := patch->'widget';
         box jsonb;
         card posthog_text;
+        btn_url text;
+        btn_text text;
+        w_type text;
     BEGIN
-        IF jsonb_typeof(patch)<>'object' OR patch->>'widget' IS NOT NULL OR patch->>'button_tile' IS NOT NULL THEN
+        IF jsonb_typeof(patch)<>'object' THEN RAISE invalid_parameter_value; END IF;
+        IF (CASE WHEN body_patch IS NOT NULL AND body_patch<>'null' THEN 1 ELSE 0 END
+          + CASE WHEN btn_patch IS NOT NULL AND btn_patch<>'null' THEN 1 ELSE 0 END
+          + CASE WHEN wid_patch IS NOT NULL AND wid_patch<>'null' THEN 1 ELSE 0 END)>1 THEN
             RAISE invalid_parameter_value;
         END IF;
         IF patch->>'id' IS NOT NULL THEN
             SELECT * INTO tile FROM posthog_dashboardtile
                 WHERE team_id=tid AND dashboard_id=did AND id=(patch->>'id')::bigint;
             IF NOT FOUND THEN RAISE invalid_parameter_value; END IF;
-        ELSIF jsonb_typeof(body_patch) IS DISTINCT FROM 'object' THEN
+        ELSIF body_patch IS NULL AND btn_patch IS NULL AND wid_patch IS NULL THEN
+            RAISE invalid_parameter_value;
+        ELSIF jsonb_typeof(coalesce(body_patch,btn_patch,wid_patch))<>'object' THEN
             RAISE invalid_parameter_value;
         END IF;
         IF body_patch IS NOT NULL AND body_patch<>'null' THEN
             IF jsonb_typeof(body_patch)<>'object' OR tile.insight_id IS NOT NULL
+               OR tile.button_tile_id IS NOT NULL OR tile.widget_id IS NOT NULL
                OR (body_patch->>'id')::bigint IS DISTINCT FROM tile.text_id
                OR jsonb_typeof(body_patch->'body') NOT IN ('string','null')
                OR jsonb_typeof(body_patch->'agent_context') NOT IN ('string','null') THEN
@@ -44,9 +91,80 @@ priv fn dashboard_tile_sql() -> str {
                     modified=true,last_modified_at=now() WHERE team_id=tid AND id=tile.text_id;
             END IF;
         END IF;
+        IF btn_patch IS NOT NULL AND btn_patch<>'null' THEN
+            IF jsonb_typeof(btn_patch)<>'object' OR tile.insight_id IS NOT NULL
+               OR tile.text_id IS NOT NULL OR tile.widget_id IS NOT NULL
+               OR jsonb_typeof(btn_patch->'url') NOT IN ('string','null')
+               OR jsonb_typeof(btn_patch->'text') NOT IN ('string','null')
+               OR jsonb_typeof(btn_patch->'placement') NOT IN ('string','null')
+               OR jsonb_typeof(btn_patch->'style') NOT IN ('string','null') THEN
+                RAISE invalid_parameter_value;
+            END IF;
+            IF tile.button_tile_id IS NOT NULL THEN
+                IF (btn_patch->>'id')::uuid IS DISTINCT FROM tile.button_tile_id THEN
+                    RAISE invalid_parameter_value;
+                END IF;
+                SELECT * INTO STRICT btn FROM posthog_buttontile WHERE team_id=tid AND id=tile.button_tile_id;
+            ELSIF btn_patch->>'id' IS NOT NULL THEN RAISE invalid_parameter_value;
+            END IF;
+            btn_url := coalesce(btn_patch->>'url',btn.url,'');
+            btn_text := coalesce(btn_patch->>'text',btn.text,'');
+            IF btn_patch ? 'placement' AND btn_patch->>'placement' NOT IN ('left','right') THEN RAISE invalid_parameter_value; END IF;
+            IF btn_patch ? 'style' AND btn_patch->>'style' NOT IN ('primary','secondary') THEN RAISE invalid_parameter_value; END IF;
+            IF length(btn_text)=0 OR length(btn_text)>200 OR length(btn_url)>2000
+               OR NOT (btn_url ~ '^/[a-zA-Z0-9._~:/?#\\[\\]@!$&''()*+,;=%-]*$' OR btn_url ~ '^https?://[^[:space:]]+$') THEN
+                RAISE invalid_parameter_value;
+            END IF;
+            IF btn_patch ? 'url' THEN btn.url := btn_url; END IF;
+            IF btn_patch ? 'text' THEN btn.text := btn_text; END IF;
+            IF btn_patch ? 'placement' THEN btn.placement := btn_patch->>'placement'; END IF;
+            IF btn_patch ? 'style' THEN btn.style := btn_patch->>'style'; END IF;
+            -- Button shared by copy_tile is detached on first edit (_copy_button_if_shared).
+            IF tile.button_tile_id IS NULL OR EXISTS (SELECT FROM posthog_dashboardtile
+                WHERE team_id=tid AND button_tile_id=tile.button_tile_id AND id<>tile.id) THEN
+                INSERT INTO posthog_buttontile(team_id,url,text,placement,style)
+                    VALUES(tid,btn.url,btn.text,coalesce(btn.placement,'left'),coalesce(btn.style,'primary'))
+                    RETURNING id INTO tile.button_tile_id;
+            ELSE
+                UPDATE posthog_buttontile SET url=btn.url,text=btn.text,placement=btn.placement,
+                    style=btn.style,last_modified_at=now() WHERE team_id=tid AND id=tile.button_tile_id;
+            END IF;
+        END IF;
+        IF wid_patch IS NOT NULL AND wid_patch<>'null' THEN
+            IF jsonb_typeof(wid_patch)<>'object' OR tile.insight_id IS NOT NULL
+               OR tile.text_id IS NOT NULL OR tile.button_tile_id IS NOT NULL
+               OR jsonb_typeof(wid_patch->'widget_type') NOT IN ('string','null')
+               OR jsonb_typeof(wid_patch->'name') NOT IN ('string','null')
+               OR jsonb_typeof(wid_patch->'description') NOT IN ('string','null')
+               OR jsonb_typeof(wid_patch->'config') NOT IN ('object','null') THEN
+                RAISE invalid_parameter_value;
+            END IF;
+            IF tile.widget_id IS NOT NULL THEN
+                IF (wid_patch->>'id')::uuid IS DISTINCT FROM tile.widget_id THEN
+                    RAISE invalid_parameter_value;
+                END IF;
+                SELECT * INTO STRICT wdg FROM posthog_dashboardwidget WHERE team_id=tid AND id=tile.widget_id;
+            ELSIF wid_patch->>'id' IS NOT NULL THEN RAISE invalid_parameter_value;
+            END IF;
+            w_type := coalesce(wid_patch->>'widget_type',wdg.widget_type,'');
+            IF length(w_type)=0 OR length(w_type)>64 THEN RAISE invalid_parameter_value; END IF;
+            IF wid_patch ? 'widget_type' THEN wdg.widget_type := w_type; END IF;
+            IF wid_patch ? 'name' THEN wdg.name := wid_patch->>'name'; END IF;
+            IF wid_patch ? 'description' THEN wdg.description := coalesce(wid_patch->>'description',''); END IF;
+            IF wid_patch ? 'config' THEN wdg.config := coalesce(wid_patch->'config','{}'::jsonb); END IF;
+            IF tile.widget_id IS NULL THEN
+                INSERT INTO posthog_dashboardwidget(team_id,widget_type,name,description,config)
+                    VALUES(tid,wdg.widget_type,wdg.name,coalesce(wdg.description,''),wdg.config)
+                    RETURNING id INTO tile.widget_id;
+            ELSE
+                UPDATE posthog_dashboardwidget SET widget_type=wdg.widget_type,name=wdg.name,
+                    description=wdg.description,config=wdg.config,last_modified_at=now()
+                    WHERE team_id=tid AND id=tile.widget_id;
+            END IF;
+        END IF;
         IF tile.id IS NULL THEN
-            INSERT INTO posthog_dashboardtile(team_id,dashboard_id,text_id)
-                VALUES(tid,did,tile.text_id) RETURNING * INTO tile;
+            INSERT INTO posthog_dashboardtile(team_id,dashboard_id,text_id,button_tile_id,widget_id)
+                VALUES(tid,did,tile.text_id,tile.button_tile_id,tile.widget_id) RETURNING * INTO tile;
         END IF;
         IF patch ? 'layouts' THEN
             IF jsonb_typeof(patch->'layouts')<>'object' THEN RAISE invalid_parameter_value; END IF;
@@ -63,8 +181,8 @@ priv fn dashboard_tile_sql() -> str {
         END IF;
         IF jsonb_typeof(patch->'filters_overrides') NOT IN ('object','null') THEN RAISE invalid_parameter_value; END IF;
         SELECT * INTO tile FROM jsonb_populate_record(tile,patch-ARRAY[
-            'id','team_id','dashboard_id','insight_id','text_id','layouts']);
-        UPDATE posthog_dashboardtile SET text_id=tile.text_id,layouts=tile.layouts,color=tile.color,
+            'id','team_id','dashboard_id','insight_id','text_id','button_tile_id','widget_id','layouts']);
+        UPDATE posthog_dashboardtile SET text_id=tile.text_id,button_tile_id=tile.button_tile_id,widget_id=tile.widget_id,layouts=tile.layouts,color=tile.color,
             filters_overrides=tile.filters_overrides,show_description=tile.show_description,
             transparent_background=tile.transparent_background,group_key=tile.group_key,badge=tile.badge,deleted=tile.deleted
             WHERE team_id=tid AND dashboard_id=did AND id=tile.id;
@@ -151,15 +269,20 @@ priv fn dashboard_tile_sql() -> str {
                     filters_overrides=tile.filters_overrides,show_description=tile.show_description,
                     transparent_background=tile.transparent_background,group_key=null,badge=tile.badge
                     WHERE team_id=tid AND dashboard_id=dest AND deleted
-                    AND (insight_id=tile.insight_id OR text_id=tile.text_id);
+                    AND (insight_id=tile.insight_id OR text_id=tile.text_id OR button_tile_id=tile.button_tile_id);
                 IF FOUND THEN RETURN (SELECT doc FROM dashboard_details WHERE team_id=tid AND id=did); END IF;
-                INSERT INTO posthog_dashboardtile(team_id,dashboard_id,insight_id,text_id,layouts,color,
+                IF tile.widget_id IS NOT NULL THEN
+                    INSERT INTO posthog_dashboardwidget(team_id,widget_type,name,description,config)
+                        SELECT tid,widget_type,name,description,config FROM posthog_dashboardwidget
+                        WHERE team_id=tid AND id=tile.widget_id RETURNING id INTO tile.widget_id;
+                END IF;
+                INSERT INTO posthog_dashboardtile(team_id,dashboard_id,insight_id,text_id,button_tile_id,widget_id,layouts,color,
                     filters_overrides,show_description,transparent_background,badge)
-                VALUES(tid,dest,tile.insight_id,tile.text_id,tile.layouts,tile.color,tile.filters_overrides,
+                VALUES(tid,dest,tile.insight_id,tile.text_id,tile.button_tile_id,tile.widget_id,tile.layouts,tile.color,tile.filters_overrides,
                     tile.show_description,tile.transparent_background,tile.badge);
             ELSIF src<>dest THEN
                 DELETE FROM posthog_dashboardtile WHERE team_id=tid AND dashboard_id=dest AND deleted
-                    AND (insight_id=tile.insight_id OR text_id=tile.text_id);
+                    AND (insight_id=tile.insight_id OR text_id=tile.text_id OR button_tile_id=tile.button_tile_id OR widget_id=tile.widget_id);
                 UPDATE posthog_dashboardtile SET dashboard_id=dest,group_key=null
                     WHERE team_id=tid AND dashboard_id=src AND id=tile_id;
             END IF;
@@ -183,4 +306,28 @@ priv fn dashboard_tile_sql() -> str {
         RETURN (SELECT doc FROM dashboard_tiles WHERE team_id=tid AND dashboard_id=did AND id=tile_id);
     END $$action$$;
     """
+}
+
+// Upstream expectations ported from products/dashboards/backend/tests/api/
+// test_dashboard_button_tiles.py at verify/posthog.rev: create defaults
+// left/primary (:19-33), pathname URLs accepted (:36-46), custom placement/style
+// (:48-62), URL validation matrix (:103-113), text required (:115-122).
+test "button tile url validation matches upstream matrix" {
+    assert button_url_ok("https://example.com/path?q=1")
+    assert button_url_ok("/dashboard/123")
+    assert button_url_ok("/insights?filter=active")
+    assert !button_url_ok("dashboard/123")
+    assert !button_url_ok("")
+    assert !button_url_ok("not a url")
+    assert !button_url_ok("/with space")
+}
+
+test "button tile fields require text and enum placement/style" {
+    assert button_tile_fields_ok("https://example.com", "Visit site")
+    assert button_tile_fields_ok("/dashboards", "Go")
+    assert !button_tile_fields_ok("https://example.com", "")
+    assert button_tile_enums_ok("left", "primary")
+    assert button_tile_enums_ok("right", "secondary")
+    assert !button_tile_enums_ok("center", "primary")
+    assert !button_tile_enums_ok("left", "ghost")
 }

@@ -7,7 +7,7 @@ priv fn dashboard_api(server: Server, req: Request) -> Option<PgResponse> needs 
     let parts = path.split("/")
     if parts.len() < 5 || parts[1] != "api" || (parts[2] != "projects" && parts[2] != "environments") || parts[3] != "1" { return .None }
     let resource = parts[4]
-    if resource != "dashboards" && resource != "dashboard_tiles" && resource != "insights" { return .None }
+    if resource != "dashboards" && resource != "dashboard_tiles" && resource != "insights" && resource != "dashboard_templates" { return .None }
     let bad = PgResponse { status: 400, body: r#"{"detail":"Invalid request."}"# }
     let missing = PgResponse { status: 404, body: r#"{"detail":"Not found."}"# }
     let lookup = if parts.len() > 5 { parts[5].clone() } else { "" }
@@ -24,6 +24,14 @@ priv fn dashboard_api(server: Server, req: Request) -> Option<PgResponse> needs 
         if parts.len() == 8 && sub != "refresh" && sub != "passwords" { return .Some(missing) }
         if parts.len() == 9 && sub != "passwords" { return .Some(missing) }
         return dashboard_sharing(server,req,lookup,sub,subid)?
+    }
+    if resource == "dashboard_templates" {
+        // DashboardTemplateViewSet (products/dashboards/backend/routes.py:20-25,
+        // presentation/views/dashboard_templates.py): list/retrieve/create/
+        // partial_update + json_schema action. copy_between_projects is a
+        // documented reject below (no cross-project copy in this subset).
+        if parts.len() > 6 { return .Some(missing) }
+        return dashboard_templates_api(server,req,lookup)?
     }
     if parts.len() > 7 { return .Some(missing) }
     if !action.is_empty() {
@@ -174,6 +182,489 @@ priv fn dashboard_list(server: Server, req: Request, family: str, resource: str)
     """, ["$team",server.instance.team.clone(),server.instance.org.clone(),"$limit","$offset",url,
         search,short,"$pinned",saved,"$favorite",ids,mode,dashboard,order,std.json.encode(tags)])?
     pg_response(200,result)
+}
+
+// --- Dashboard templates -----------------------------------------------------
+// DashboardTemplateViewSet (presentation/views/dashboard_templates.py) over
+// logic/template_library.py visibility (:60-102), create/update (:194-256) and
+// the serializer shape (:117-157). Bounded subset: list/detail/create/patch
+// (soft delete/restore via PATCH deleted, upstream ForbidDestroyModel makes
+// DELETE a 405) plus the json_schema action. Rejected: copy_between_projects
+// (404 here; upstream POST action at dashboard_templates.py copy action),
+// staff/non-staff authoring split (this API treats the caller as admin, like
+// user_access_level elsewhere), group/customization validation, and full-text
+// relevance ranking for search (substring match instead).
+
+priv fn dashboard_template_schema_json() -> str {
+    // presentation/dashboard_template_schema.json at verify/posthog.rev, served
+    // by the json_schema action (cache_page 120 upstream; test_dashboard_templates.py:617-743).
+    r#"{
+    "type": "object",
+    "required": ["template_name", "dashboard_description", "dashboard_filters", "tiles"],
+    "properties": {
+        "id": {
+            "description": "The id of the dashboard template",
+            "type": "string"
+        },
+        "template_name": {
+            "description": "The name of the dashboard template",
+            "type": "string"
+        },
+        "team_id": {
+            "description": "The team this dashboard template belongs to",
+            "type": ["number", "null"]
+        },
+        "created_at": {
+            "description": "When the dashboard template was created",
+            "type": "string"
+        },
+        "image_url": {
+            "description": "The image of the dashboard template",
+            "type": ["string", "null"]
+        },
+        "dashboard_description": {
+            "description": "The description of the dashboard template",
+            "type": "string"
+        },
+        "dashboard_filters": {
+            "description": "The filters of the dashboard template",
+            "type": "object"
+        },
+        "tiles": {
+            "description": "The tiles of the dashboard template",
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "agent_context": {
+                        "description": "Optional context for AI agents. Maximum 10000 characters.",
+                        "type": ["string", "null"],
+                        "maxLength": 10000
+                    },
+                    "group_key": {
+                        "description": "Key of the tile group this tile joins. Tiles with the same key belong together.",
+                        "type": ["string", "null"],
+                        "maxLength": 100
+                    }
+                }
+            }
+        },
+        "variables": {
+            "description": "The variables of the dashboard template",
+            "anyOf": [
+                {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["id", "name", "type", "default", "description", "required"],
+                        "properties": {
+                            "id": {
+                                "description": "The id of the variable",
+                                "type": "string"
+                            },
+                            "name": {
+                                "description": "The name of the variable",
+                                "type": "string"
+                            },
+                            "type": {
+                                "description": "The type of the variable",
+                                "enum": ["event"]
+                            },
+                            "default": {
+                                "description": "The default value of the variable",
+                                "type": "object"
+                            },
+                            "description": {
+                                "description": "The description of the variable",
+                                "type": "string"
+                            },
+                            "required": {
+                                "description": "Whether the variable is required",
+                                "type": "boolean"
+                            }
+                        }
+                    }
+                },
+                {
+                    "type": "null"
+                }
+            ]
+        },
+        "customization": {
+            "description": "Display settings that the new dashboard starts with, such as tile spacing and tile groups",
+            "type": ["object", "null"]
+        },
+        "tags": {
+            "description": "The tags of the dashboard template",
+            "type": "array",
+            "items": {
+                "type": "string"
+            }
+        },
+        "is_featured": {
+            "description": "Whether this template is manually marked as featured in the UI",
+            "type": "boolean"
+        }
+    }
+}"#
+}
+
+priv fn template_visible(scope_filter: str, row_scope: str, same_team: bool, same_org: bool) -> bool {
+    if scope_filter == "feature_flag" { return row_scope == "feature_flag" }
+    if scope_filter == "global" { return row_scope == "global" }
+    if scope_filter == "team" { return same_team && row_scope == "team" }
+    if scope_filter == "organization" { return same_org && row_scope == "organization" }
+    same_team || row_scope == "global" || (same_org && row_scope == "organization")
+}
+
+priv fn template_tiles_without_agent_context(tiles: std.json.Value) -> std.json.Value {
+    // logic/template_library.py:168-174,204-205,249-250: non-team templates strip
+    // top-level agent_context from every tile.
+    if !tiles.is_array() { return tiles.clone() }
+    let cleaned: Vec<std.json.Value> = []
+    for i in 0..tiles.len() {
+        let tile = tiles.at(i) ?? .Null
+        if tile.is_object() {
+            cleaned.push(capture_overlay(tile,std.json.object().finish(),["agent_context"]))
+        } else { cleaned.push(tile.clone()) }
+    }
+    std.json.Value.parse(std.json.encode(cleaned)) ?? tiles
+}
+
+priv fn template_refs_walk(v: std.json.Value, mut actions: Vec<str>, mut cohorts: Vec<str>, mut warehouse: Vec<str>) {
+    if v is .Object { keys, values } {
+        let kind = field(v,"kind")
+        if kind == "ActionsNode" {
+            let id = trend_field(v,"id").encode()
+            if !actions.contains(id) { actions.push(id) }
+        }
+        if kind == "DataWarehouseNode" {
+            let table = field(v,"table_name")
+            if !table.is_empty() && !warehouse.contains(table) { warehouse.push(table) }
+        }
+        if field(v,"type") == "cohort" {
+            let id = trend_field(v,"value").encode()
+            if !cohorts.contains(id) { cohorts.push(id) }
+        }
+        for i in 0..values.len() { template_refs_walk(values[i].clone(), mut actions, mut cohorts, mut warehouse) }
+    } else if v is .List { items } {
+        for i in 0..items.len() { template_refs_walk(items[i].clone(), mut actions, mut cohorts, mut warehouse) }
+    }
+}
+
+priv fn template_non_portable(tiles: std.json.Value) -> std.json.Value {
+    // logic/template_library.py:359-387: only tile.query is walked; actions and
+    // cohorts are distinct counts, warehouse tables distinct and sorted. Null
+    // outside retrieve (list/create/update), per dashboard_templates.py
+    // get_non_portable_references; this fn is only called for detail.
+    let actions: Vec<str> = []
+    let cohorts: Vec<str> = []
+    let warehouse: Vec<str> = []
+    if tiles.is_array() {
+        for i in 0..tiles.len() {
+            let tile = tiles.at(i) ?? .Null
+            if tile.is_object() { template_refs_walk(trend_field(tile,"query"),mut actions,mut cohorts,mut warehouse) }
+        }
+    }
+    warehouse.sort()
+    let out = std.json.object()
+    out.push("actions",std.json.Value.parse("${actions.len()}") ?? std.json.Value.Null)
+    out.push("cohorts",std.json.Value.parse("${cohorts.len()}") ?? std.json.Value.Null)
+    out.push("warehouse_tables",std.json.Value.parse(std.json.encode(warehouse)) ?? std.json.Value.Null)
+    out.finish()
+}
+
+priv fn catalog_template(key: str) -> std.json.Value {
+    // Entries are parsed one at a time: the assembled catalog exceeds the
+    // Blood JSON parser's whole-document budget, while Postgres (the seeding
+    // consumer) parses the assembled string directly.
+    for entry_text in dashboard_template_entries() {
+        let entry = std.json.Value.parse(entry_text) ?? .Null
+        if field(entry,"_key") == key { return entry }
+    }
+    std.json.Value.Null
+}
+
+priv fn dashboard_templates_api(server: Server, req: Request, lookup: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let bad = PgResponse { status: 400, body: r#"{"detail":"Invalid request."}"# }
+    let missing = PgResponse { status: 404, body: r#"{"detail":"Not found."}"# }
+    let method_not_allowed = PgResponse { status: 405, body: r#"{"detail":"Method not allowed."}"# }
+    if lookup == "json_schema" {
+        if req.method != "GET" { return .Some(method_not_allowed) }
+        return pg_response(200,dashboard_template_schema_json())
+    }
+    if lookup == "copy_between_projects" { return .Some(missing) }
+    let team = "${server.team_id}"
+    let scope = server.instance.team
+    let org = server.instance.org
+    let scoped = "EXISTS(SELECT FROM dashhog.posthog_team WHERE id=$$1 AND uuid=$$2 AND organization_id=$$3)"
+    let doc_fields = "jsonb_build_object('id',t.id,'template_name',t.template_name,'dashboard_description',t.dashboard_description,'dashboard_filters',t.dashboard_filters,'tags',coalesce(t.tags,'[]'::jsonb),'tiles',t.tiles,'variables',t.variables,'customization',t.customization,'deleted',coalesce(t.deleted,false),'created_at',t.created_at,'created_by',author,'image_url',t.image_url,'team_id',t.team_id,'scope',t.scope,'availability_contexts',t.availability_contexts,'is_featured',t.is_featured,'non_portable_references',null)"
+    let scope_filter = pg_filter(req.query,"scope")
+    let featured_filter = if req.query.contains("is_featured=true") { "true" } else if req.query.contains("is_featured=false") { "false" } else { "" }
+    let visibility = """
+        NOT t.hidden AND $scoped AND (
+        CASE WHEN $$4='feature_flag' THEN t.scope='feature_flag'
+             WHEN $$4='global' THEN t.scope='global'
+             WHEN $$4='team' THEN t.team_id=$$1 AND t.scope='team'
+             WHEN $$4='organization' THEN t.scope='organization' AND tm.organization_id=$$3
+             ELSE t.team_id=$$1 OR t.scope='global' OR (t.scope='organization' AND tm.organization_id=$$3) END)
+        AND ($$5='' OR t.is_featured=nullif($$5,'')::boolean)
+        AND NOT ($$5='true' AND $$4<>'feature_flag' AND t.scope='feature_flag')
+        """
+    let visibility2 = """
+        NOT t.hidden AND $scoped AND (
+        CASE WHEN $$5='feature_flag' THEN t.scope='feature_flag'
+             WHEN $$5='global' THEN t.scope='global'
+             WHEN $$5='team' THEN t.team_id=$$1 AND t.scope='team'
+             WHEN $$5='organization' THEN t.scope='organization' AND tm.organization_id=$$3
+             ELSE t.team_id=$$1 OR t.scope='global' OR (t.scope='organization' AND tm.organization_id=$$3) END)
+        AND ($$6='' OR t.is_featured=nullif($$6,'')::boolean)
+        AND NOT ($$6='true' AND $$5<>'feature_flag' AND t.scope='feature_flag')
+        """
+    if req.method == "GET" && lookup.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit == 0 || limit > 1000 || offset > 2147483647 { return pg_response(400,"{}") }
+        let search = pg_filter(req.query,"search")
+        let ordering = pg_filter(req.query,"ordering")
+        let url = "/api/projects/$team/dashboard_templates/?"
+        for pair in req.query.split("&") {
+            if !pair.is_empty() && !pair.starts_with("offset=") && !pair.starts_with("limit=") { url.push("$pair&") }
+        }
+        url.push("limit=$limit&offset=")
+        let result = pg_query(server.pg, """
+            WITH entries AS (
+                SELECT $doc_fields doc,t.is_featured,t.template_name,t.created_at,t.id FROM dashhog.posthog_dashboardtemplate t
+                CROSS JOIN dashhog.dashboard_author
+                LEFT JOIN dashhog.posthog_team tm ON tm.id=t.team_id
+                WHERE NOT coalesce(t.deleted,false) AND $visibility
+                  AND ($$6='' OR strpos(lower(concat_ws(' ',t.template_name,t.dashboard_description,coalesce(t.tags::text,''))),lower($$6))>0)
+            ), matches AS (
+                SELECT doc,row_number() OVER (ORDER BY
+                    t_is_featured DESC,
+                    CASE WHEN $$7='-template_name' THEN lower(template_name) END DESC,
+                    CASE WHEN $$7 IN ('','template_name') THEN lower(template_name) END,
+                    CASE WHEN $$7='created_at' THEN created_at END,
+                    CASE WHEN $$7='-created_at' THEN created_at END DESC,
+                    CASE WHEN $$7='-created_at' THEN id END DESC,id) pos FROM (
+                    SELECT doc,is_featured AS t_is_featured,template_name,created_at,id FROM entries
+                ) numbered
+            )
+            SELECT jsonb_build_object('count',count(*),
+                'next',CASE WHEN count(*)>$$8::bigint+$$9::bigint THEN $$10::text || ($$8+$$9)::text END,
+                'previous',CASE WHEN $$9>0 THEN $$10 || greatest($$9-$$8,0)::text END,
+                'results',coalesce(jsonb_agg(doc ORDER BY pos) FILTER (WHERE pos>$$9 AND pos<=$$8+$$9),'[]'))
+            FROM matches
+        """, [team,scope.clone(),org.clone(),scope_filter,featured_filter,search,ordering,"$limit","$offset",url])?
+        return pg_response(200,result)
+    }
+    if req.method == "GET" && !lookup.is_empty() {
+        let row = pg_query(server.pg,"""
+            SELECT ($doc_fields) || jsonb_build_object('tiles',t.tiles) FROM dashhog.posthog_dashboardtemplate t
+            CROSS JOIN dashhog.dashboard_author
+            LEFT JOIN dashhog.posthog_team tm ON tm.id=t.team_id
+            WHERE NOT coalesce(t.deleted,false) AND t.id::text=$$4 AND $visibility2
+        """,[team,scope.clone(),org.clone(),lookup.clone(),scope_filter,featured_filter])?
+        if row.is_empty() { return .Some(missing) }
+        let doc = std.json.Value.parse(row) ?? fail std.Malformed { at: 0 }
+        let refs = template_non_portable(trend_field(doc,"tiles"))
+        let patch = std.json.object()
+        patch.push("non_portable_references",refs)
+        return pg_response(200,capture_overlay(doc,patch.finish(),[]).encode())
+    }
+    if req.method == "DELETE" { return pg_response(405,r#"{"detail":"Method \"delete\" not allowed."}"#) }
+    if req.method != "POST" && req.method != "PATCH" && req.method != "PUT" { return .Some(method_not_allowed) }
+    let changes = std.json.Value.parse(req.body) ?? return .Some(bad)
+    if !changes.is_object() { return .Some(bad) }
+    if changes.get_view("tags") is .Some(tags) {
+        if !tags.is_array() { return .Some(bad) }
+        for i in 0..tags.len() {
+            if !(tags.at(i) ?? .Null).is_str() { return .Some(bad) }
+        }
+    }
+    let org_cap = "Your organization has reached the limit of 100 dashboard templates. Delete a template before creating or restoring another."
+    let org_count = "SELECT count(*) FROM dashhog.posthog_dashboardtemplate WHERE NOT hidden AND NOT coalesce(deleted,false) AND team_id IN (SELECT id FROM dashhog.posthog_team WHERE organization_id=$$1)"
+    if req.method == "POST" {
+        if !lookup.is_empty() { return .Some(missing) }
+        let tiles = trend_field(changes,"tiles")
+        if !tiles.is_array() || tiles.len() == 0 {
+            return pg_response(400,r#"{"detail":"You need to provide tiles for the template."}"#)
+        }
+        let new_scope = field(changes,"scope")
+        if new_scope.is_empty() { new_scope = "team" }
+        if new_scope != "team" && new_scope != "organization" && new_scope != "global" && new_scope != "feature_flag" { return .Some(bad) }
+        let featured = trend_field(changes,"is_featured")
+        if changes.get_view("is_featured") is .Some(_) && featured.as_bool() is .None { return .Some(bad) }
+        let count_row = pg_query(server.pg,org_count,[org.clone()])?
+        if (std.text.parse_u64(count_row) ?? 0) >= 100 { return pg_response(400,"{\"detail\":${std.json.encode(org_cap)}}") }
+        let new_name = field(changes,"template_name")
+        if !new_name.is_empty() {
+            let clash = pg_query(server.pg,"""
+                SELECT t.id::text FROM dashhog.posthog_dashboardtemplate t WHERE t.team_id=$$1 AND NOT coalesce(t.deleted,false) AND t.template_name=$$4 AND $scoped LIMIT 1
+            """,[team.clone(),scope.clone(),org.clone(),new_name.clone()])?
+            if !clash.is_empty() {
+                return pg_response(400,r#"{"detail":"A dashboard template with this name already exists for this project."}"#)
+            }
+        }
+        let stored_tiles = if new_scope == "team" { tiles } else { template_tiles_without_agent_context(tiles) }
+        let row = pg_query(server.pg,"""
+            INSERT INTO dashhog.posthog_dashboardtemplate(team_id,template_name,dashboard_description,dashboard_filters,tiles,variables,customization,tags,image_url,scope,availability_contexts,is_featured)
+            VALUES($$1,$$4,$$5,$$6::jsonb,$$7::jsonb,$$8::jsonb,$$9::jsonb,$$10::jsonb,$$11,$$12,$$13::jsonb,$$14::boolean)
+            RETURNING id::text
+        """,[team.clone(),scope.clone(),org.clone(),new_name,field(changes,"dashboard_description"),
+            trend_field(changes,"dashboard_filters").encode(),stored_tiles.encode(),
+            trend_field(changes,"variables").encode(),trend_field(changes,"customization").encode(),
+            trend_field(changes,"tags").encode(),field(changes,"image_url"),new_scope,
+            trend_field(changes,"availability_contexts").encode(),
+            if featured.as_bool() == .Some(true) { "true" } else { "false" }])?
+        if row.is_empty() { return .Some(bad) }
+        let created = pg_query(server.pg,"""
+            SELECT ($doc_fields) FROM dashhog.posthog_dashboardtemplate t
+            CROSS JOIN dashhog.dashboard_author
+            WHERE t.id::text=$$1
+        """,[row])?
+        if created.is_empty() { return .Some(bad) }
+        return pg_response(201,created)
+    }
+    if lookup.is_empty() { return .Some(missing) }
+    let current = pg_query(server.pg,"""
+        SELECT jsonb_build_object('id',t.id,'scope',t.scope,'deleted',t.deleted,'template_name',t.template_name,'team_id',t.team_id)
+        FROM dashhog.posthog_dashboardtemplate t
+        LEFT JOIN dashhog.posthog_team tm ON tm.id=t.team_id
+        WHERE t.id::text=$$4 AND $visibility2
+    """,[team.clone(),scope.clone(),org.clone(),lookup.clone(),scope_filter,featured_filter])?
+    if current.is_empty() { return .Some(missing) }
+    let cur = std.json.Value.parse(current) ?? fail std.Malformed { at: 0 }
+    let restoring = changes.get_view("deleted") is .Some(_) && trend_field(changes,"deleted").as_bool() != .Some(true) && trend_field(cur,"deleted").as_bool() == .Some(true)
+    if restoring {
+        let count_row = pg_query(server.pg,org_count,[org.clone()])?
+        if (std.text.parse_u64(count_row) ?? 0) >= 100 { return pg_response(400,"{\"detail\":${std.json.encode(org_cap)}}") }
+    }
+    let effective_scope = if changes.get_view("scope") is .Some(_) { field(changes,"scope") } else { field(cur,"scope") }
+    if changes.get_view("scope") is .Some(_) && effective_scope != "team" && effective_scope != "organization" && effective_scope != "global" && effective_scope != "feature_flag" { return .Some(bad) }
+    let effective_name = if changes.get_view("template_name") is .Some(_) { field(changes,"template_name") } else { field(cur,"template_name") }
+    if !effective_name.is_empty() && effective_name != field(cur,"template_name") {
+        let clash = pg_query(server.pg,"""
+            SELECT t.id::text FROM dashhog.posthog_dashboardtemplate t WHERE t.team_id=$$1 AND t.id::text<>$$5 AND NOT coalesce(t.deleted,false) AND t.template_name=$$4 AND $scoped LIMIT 1
+        """,[team.clone(),scope.clone(),org.clone(),effective_name.clone(),lookup.clone()])?
+        if !clash.is_empty() {
+            return pg_response(400,r#"{"detail":"A dashboard template with this name already exists for this project."}"#)
+        }
+    }
+    if effective_scope == "organization" && !effective_name.is_empty() {
+        let clash = pg_query(server.pg,"""
+            SELECT t.id::text FROM dashhog.posthog_dashboardtemplate t
+            JOIN dashhog.posthog_team tm ON tm.id=t.team_id
+            WHERE tm.organization_id=$$3 AND t.scope='organization' AND t.id::text<>$$5
+              AND NOT coalesce(t.deleted,false) AND t.template_name=$$4 LIMIT 1
+        """,[team.clone(),scope.clone(),org.clone(),effective_name.clone(),lookup.clone()])?
+        if !clash.is_empty() {
+            return pg_response(400,r#"{"template_name":["An organization template with this name already exists in this organization."]}"#)
+        }
+    }
+    let tiles_arg = if changes.get_view("tiles") is .Some(_tiles) {
+        let supplied = trend_field(changes,"tiles")
+        if !supplied.is_array() { return .Some(bad) }
+        if effective_scope == "team" { supplied.encode() } else { template_tiles_without_agent_context(supplied).encode() }
+    } else { "" }
+    let deleted_arg = if changes.get_view("deleted") is .Some(_d) {
+        if trend_field(changes,"deleted").is_null() { "null" } else if trend_field(changes,"deleted").as_bool() == .Some(true) { "true" } else { "false" }
+    } else { "" }
+    let row = pg_query(server.pg,"""
+        UPDATE dashhog.posthog_dashboardtemplate t SET
+            template_name=CASE WHEN $$5::boolean THEN $$6 ELSE t.template_name END,
+            dashboard_description=CASE WHEN $$7::boolean THEN $$8 ELSE t.dashboard_description END,
+            dashboard_filters=CASE WHEN $$9::boolean THEN $$10::jsonb ELSE t.dashboard_filters END,
+            tiles=CASE WHEN $$11::boolean THEN $$12::jsonb ELSE t.tiles END,
+            variables=CASE WHEN $$13::boolean THEN $$14::jsonb ELSE t.variables END,
+            customization=CASE WHEN $$15::boolean THEN $$16::jsonb ELSE t.customization END,
+            tags=CASE WHEN $$17::boolean THEN $$18::jsonb ELSE t.tags END,
+            image_url=CASE WHEN $$19::boolean THEN $$20 ELSE t.image_url END,
+            scope=CASE WHEN $$21::boolean THEN $$22 ELSE t.scope END,
+            availability_contexts=CASE WHEN $$23::boolean THEN $$24::jsonb ELSE t.availability_contexts END,
+            is_featured=CASE WHEN $$25::boolean THEN $$26::boolean ELSE t.is_featured END,
+            deleted=CASE WHEN $$27='null' THEN NULL WHEN $$27='' THEN t.deleted ELSE $$27::boolean END,
+            team_id=CASE WHEN $$22='team' AND t.scope='global' AND t.team_id IS NULL THEN $$1 ELSE t.team_id END
+        FROM dashhog.dashboard_author
+        WHERE t.id::text=$$4
+        RETURNING ($doc_fields)
+    """,[team,scope.clone(),org.clone(),lookup.clone(),
+        if changes.get_view("template_name") is .Some(_) { "true" } else { "false" },effective_name,
+        if changes.get_view("dashboard_description") is .Some(_) { "true" } else { "false" },field(changes,"dashboard_description"),
+        if changes.get_view("dashboard_filters") is .Some(_) { "true" } else { "false" },trend_field(changes,"dashboard_filters").encode(),
+        if changes.get_view("tiles") is .Some(_) { "true" } else { "false" },tiles_arg,
+        if changes.get_view("variables") is .Some(_) { "true" } else { "false" },trend_field(changes,"variables").encode(),
+        if changes.get_view("customization") is .Some(_) { "true" } else { "false" },trend_field(changes,"customization").encode(),
+        if changes.get_view("tags") is .Some(_) { "true" } else { "false" },trend_field(changes,"tags").encode(),
+        if changes.get_view("image_url") is .Some(_) { "true" } else { "false" },field(changes,"image_url"),
+        if changes.get_view("scope") is .Some(_) { "true" } else { "false" },effective_scope,
+        if changes.get_view("availability_contexts") is .Some(_) { "true" } else { "false" },trend_field(changes,"availability_contexts").encode(),
+        if changes.get_view("is_featured") is .Some(_) { "true" } else { "false" },
+        if trend_field(changes,"is_featured").as_bool() == .Some(true) { "true" } else { "false" },
+        deleted_arg])?
+    if row.is_empty() { return .Some(missing) }
+    pg_response(200,row)
+}
+
+test "builtin template catalog seeds ten globals plus hidden DEFAULT_APP" {
+    let entries = dashboard_template_entries()
+    assert entries.len() == 11
+    assert dashboard_template_catalog().len() > 30000
+    let seeded: u64 = 0
+    let names = ""
+    for entry_text in entries {
+        let entry = std.json.Value.parse(entry_text) ?? fail std.Malformed { at: 0 }
+        if trend_field(entry,"_seed").as_bool() == .Some(true) && trend_field(entry,"_hidden").as_bool() != .Some(true) { seeded = seeded + 1 }
+        names = "$names ${field(entry,"template_name")};"
+    }
+    assert seeded == 10
+    assert names.contains("Website Metrics")
+    assert names.contains("Flagged Feature Usage")
+    let fallback = catalog_template("DEFAULT_APP")
+    assert field(fallback,"template_name") == "Product analytics"
+    assert trend_field(fallback,"tiles").len() == 6
+    assert catalog_template("WEBSITE_TRAFFIC").is_null()
+}
+
+test "template visibility mirrors upstream scope filters" {
+    assert template_visible("global","global",false,false)
+    assert !template_visible("global","team",true,false)
+    assert template_visible("team","team",true,false)
+    assert !template_visible("team","team",false,true)
+    assert template_visible("organization","organization",false,true)
+    assert !template_visible("organization","organization",false,false)
+    assert template_visible("feature_flag","feature_flag",false,false)
+    assert template_visible("","team",true,false)
+    assert template_visible("","organization",false,true)
+    assert !template_visible("","team",false,false)
+    assert !template_visible("","feature_flag",false,false)
+}
+
+test "non-portable references match upstream template cases" {
+    let tiles = std.json.Value.parse(r#"[{"name":"Action and cohort series","type":"INSIGHT","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"ActionsNode","id":12345}],"properties":[{"type":"cohort","value":999}]}},"layouts":{}},{"name":"Warehouse series","type":"INSIGHT","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"DataWarehouseNode","table_name":"stripe_invoices"}]}},"layouts":{}}]"#) ?? fail std.Malformed { at: 0 }
+    let refs = template_non_portable(tiles).encode()
+    assert refs.contains("\"actions\":1")
+    assert refs.contains("\"cohorts\":1")
+    assert refs.contains("\"warehouse_tables\":[\"stripe_invoices\"]")
+    let event_only = std.json.Value.parse(r#"[{"type":"INSIGHT","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"$pageview"}]}}}]"#) ?? fail std.Malformed { at: 0 }
+    let empty_refs = template_non_portable(event_only).encode()
+    assert empty_refs.contains("\"actions\":0")
+    assert empty_refs.contains("\"warehouse_tables\":[]")
+}
+
+test "non-team templates strip tile agent_context" {
+    let tiles = std.json.Value.parse(r#"[{"type":"TEXT","body":"hi","agent_context":"secret"},{"type":"INSIGHT","query":{}}]"#) ?? fail std.Malformed { at: 0 }
+    let stripped = template_tiles_without_agent_context(tiles).encode()
+    assert !stripped.contains("secret")
+    assert stripped.contains("\"body\":\"hi\"")
+}
+
+test "template json_schema carries required fields and tile minimum" {
+    let schema = dashboard_template_schema_json()
+    assert schema.contains("\"template_name\"")
+    assert schema.contains("\"minItems\": 1")
+    assert schema.contains("\"is_featured\"")
 }
 
 // --- Shared / public dashboards -------------------------------------------------

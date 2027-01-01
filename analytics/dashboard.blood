@@ -1,6 +1,14 @@
 namespace dashhog
 
 // products/dashboards/backend/{models/dashboard*,presentation/views/dashboard}.py
+// Dashboard templates (models/dashboard_templates.py, logic/template_library.py,
+// logic/template_instantiation.py, presentation/views/dashboard_templates.py in
+// products/dashboards/backend) and button/widget tiles (models/dashboard_tile.py
+// ButtonTile + models/dashboard_widget.py DashboardWidget) fold into the tables
+// below. Upstream has no templates/*.json catalog under products/dashboards: the
+// global catalog is DB rows seeded at migration time, so the builtin catalog is
+// embedded as generated Blood data (see dashboard_template_catalog) and seeded
+// into posthog_dashboardtemplate on migrate.
 // and products/product_analytics/backend/{models,presentation}/insight.py at
 // verify/posthog.rev. Keep placement identity across removal and re-addition.
 // Composite FKs also enforce scope for writes outside the HTTP handler.
@@ -12,6 +20,52 @@ namespace dashhog
 // pre-refresh grace token) and of the 24h password unlock token are stored,
 // plus one Django-PBKDF2 share-password hash. Raw tokens are returned exactly
 // once, by the authenticated enable/refresh response that minted them.
+
+// Builtin dashboard-template catalog, generated at build time from upstream:
+//   - products/demo/backend/logic/dashboard_template_seeds/01_website_metrics.json
+//     .. 08_real_time_analytics.json (loaded sorted by
+//     products/demo/backend/logic/dashboard_template_seeds/__init__.py:22-27,
+//     seeded as global rows by seed_dev_dashboard_templates there:30-50)
+//   - _PRODUCT_ANALYTICS_TEMPLATE / _FEATURE_FLAG_TEMPLATE dicts in
+//     posthog/management/commands/ensure_migration_defaults.py:88,249 (seeded
+//     global via create_global_template_if_missing, logic/templates.py:38-42)
+//   - legacy_signup_template() tiles in
+//     products/dashboards/backend/models/dashboard_templates.py:554ff, kept
+//     hidden (not listable) as the DEFAULT_APP instantiation source
+//     (logic/template_instantiation.py:465-473, original_template at
+//     models/dashboard_templates.py:62-72).
+// Entry ids are deterministic uuid5(NAMESPACE_OID, "dashhog/dashboard-template/"+name).
+// `_source` names the upstream file each entry was derived from. 11 entries:
+// 10 seeded listable globals (one feature_flag-scoped) + 1 hidden DEFAULT_APP.
+priv fn dashboard_template_entry_0() -> str { r#"{"template_name":"Website Metrics","dashboard_description":"Understand how many users are visiting your website, the most popular pages, and in which countries is your website being visited from.","dashboard_filters":{},"tags":[],"tiles":[{"name":"Website Unique Users (Total)","type":"INSIGHT","color":"blue","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"dau","name":"$pageview","event":"$pageview"}],"interval":"day","dateRange":{"date_from":"-30d","explicitDate":false},"properties":[],"trendsFilter":{"display":"BoldNumber","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"compareFilter":{"compare":true},"breakdownFilter":{"breakdown_type":"event"},"filterTestAccounts":false}},"layouts":{"sm":{"h":5,"i":"wm-1","w":6,"x":0,"y":0,"minH":5,"minW":3},"xs":{"h":5,"i":"wm-1","w":1,"x":0,"y":0,"minH":5,"minW":1}},"description":"Shows the number of unique users over the last 30 days."},{"name":"Top Website Pages (Overall)","type":"INSIGHT","color":"black","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"unique_session","name":"$pageview","event":"$pageview"}],"interval":"day","dateRange":{"date_from":"-30d","explicitDate":false},"properties":{"type":"AND","values":[{"type":"AND","values":[{"key":"$current_url","type":"event","value":"?","operator":"not_icontains"}]}]},"trendsFilter":{"display":"ActionsBarValue","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown":"$current_url","breakdown_type":"event"},"filterTestAccounts":false}},"layouts":{"sm":{"h":8,"i":"wm-2","w":6,"x":0,"y":5,"minH":5,"minW":3},"xs":{"h":5,"i":"wm-2","w":1,"x":0,"y":5,"minH":5,"minW":1}},"description":""},{"name":"Website Users by Location","type":"INSIGHT","color":null,"query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"dau","name":"$pageview","event":"$pageview"}],"interval":"day","dateRange":{"date_from":"-30d","explicitDate":false},"properties":[],"trendsFilter":{"display":"WorldMap","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown":"$geoip_country_code","breakdown_type":"person"},"filterTestAccounts":false}},"layouts":{"sm":{"h":8,"i":"wm-3","w":12,"x":0,"y":13,"minH":5,"minW":3},"xs":{"h":5,"i":"wm-3","w":1,"x":0,"y":10,"minH":5,"minW":1}},"description":""}],"variables":[],"image_url":"https://posthog.com/template_art/growth-dash.png","scope":"global","_id":"3a376fd0-15aa-5d8d-854d-3191898520d0","_seed":true,"_source":"01_website_metrics.json"}"# }
+priv fn dashboard_template_entry_1() -> str { r#"{"template_name":"AARRR – Pirate Metrics","dashboard_description":"The AARRR framework, also known as \"pirate metrics\" or the AARRR funnel, is a classic framework for understanding customer behavior. Useful for marketers, product managers and growth hackers at startups.","dashboard_filters":{},"tags":[],"tiles":[{"body":"\u0023\u0023\u0023 Acquisition\n\nEdit the insights below to match your acquisition events. [Pirate metrics guide](https://posthog.com/blog/aarrr-pirate-funnel)","type":"TEXT","color":null,"layouts":{"sm":{"h":4,"i":"aar-1","w":12,"x":0,"y":0,"minH":2,"minW":3},"xs":{"h":4,"i":"aar-1","w":1,"x":0,"y":0,"minH":2,"minW":1}}},{"name":"Activation conversion","type":"INSIGHT","color":null,"query":{"kind":"InsightVizNode","source":{"kind":"FunnelsQuery","series":["{SIGNED_UP}","{LOGGED_ID}"],"dateRange":{"date_from":"-90d","explicitDate":false},"properties":[],"funnelsFilter":{"layout":"horizontal","exclusions":[],"funnelVizType":"steps","funnelOrderType":"ordered","funnelStepReference":"total","funnelWindowInterval":1,"breakdownAttributionType":"first_touch","funnelWindowIntervalUnit":"week"},"breakdownFilter":{"breakdown_type":"event"},"filterTestAccounts":true}},"layouts":{"sm":{"h":5,"i":"aar-2","w":6,"x":0,"y":4,"minH":5,"minW":3},"xs":{"h":5,"i":"aar-2","w":1,"x":0,"y":4,"minH":5,"minW":1}},"description":"Signup to login within one week."},{"name":"Weekly user retention","type":"INSIGHT","color":null,"query":{"kind":"InsightVizNode","source":{"kind":"RetentionQuery","dateRange":{"date_from":"-7d","explicitDate":false},"properties":[],"retentionFilter":{"period":"Week","targetEntity":"{LOGGED_ID}","retentionType":"retention_recurring","totalIntervals":9,"returningEntity":"{LOGGED_ID}","retentionReference":"total"},"filterTestAccounts":true}},"layouts":{"sm":{"h":7,"i":"aar-3","w":6,"x":6,"y":4,"minH":5,"minW":3},"xs":{"h":7,"i":"aar-3","w":1,"x":0,"y":9,"minH":5,"minW":1}},"description":"Users who performed the login event and returned."}],"variables":[{"id":"SIGNED_UP","name":"User signed up","type":"event","default":{},"required":true,"description":"User signing up"},{"id":"LOGGED_ID","name":"User logged in","type":"event","default":{},"required":true,"description":"A user login"}],"image_url":"https://posthog.com/template_art/aarrr-dash.png","scope":"global","_id":"773e265d-8bdf-5da1-b5d4-1fb4ed51fa7b","_seed":true,"_source":"02_aarrr_pirate_metrics.json"}"# }
+priv fn dashboard_template_entry_2() -> str { r#"{"template_name":"CSP Violation Reports","dashboard_description":"Monitor pages violating your Content Security Policy: volume trends, directives, URLs, and recent raw events.","dashboard_filters":{"date_to":null,"date_from":null,"properties":[],"breakdown_filter":null},"tags":[],"tiles":[{"name":"Violations (DAU)","type":"INSIGHT","color":null,"query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"dau","name":"$csp_violation","event":"$csp_violation"}],"interval":"day","properties":[],"trendsFilter":{"display":"BoldNumber","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"filterTestAccounts":false}},"layouts":{"sm":{"h":3,"i":"csp-1","w":4,"x":0,"y":0,"minH":1,"minW":1},"xs":{"h":5,"i":"csp-1","w":1,"x":0,"y":0,"minH":1,"minW":1}},"description":""},{"name":"Violations over time","type":"INSIGHT","color":null,"query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"total","name":"$csp_violation","event":"$csp_violation"}],"interval":"day","properties":[],"trendsFilter":{"display":"ActionsLineGraph","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"filterTestAccounts":false}},"layouts":{"sm":{"h":3,"i":"csp-2","w":8,"x":4,"y":0,"minH":1,"minW":1},"xs":{"h":5,"i":"csp-2","w":1,"x":0,"y":5,"minH":1,"minW":1}},"description":""},{"name":"By violated directive","type":"INSIGHT","color":null,"query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"total","name":"$csp_violation","event":"$csp_violation"}],"interval":"day","properties":[],"trendsFilter":{"display":"ActionsPie","showLegend":true,"yAxisScaleType":"linear","showValuesOnSeries":true,"smoothingIntervals":1,"showPercentStackView":true,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown":"$csp_violated_directive","breakdown_type":"event"},"filterTestAccounts":false}},"layouts":{"sm":{"h":5,"i":"csp-3","w":6,"x":0,"y":3,"minH":1,"minW":1},"xs":{"h":5,"i":"csp-3","w":1,"x":0,"y":10,"minH":1,"minW":1}},"description":""},{"name":"Recent violations","type":"INSIGHT","color":null,"query":{"kind":"DataVisualizationNode","source":{"kind":"HogQLQuery","query":"SELECT timestamp,\n       properties.$csp_violated_directive,\n       properties.$current_url\n  FROM events\n WHERE timestamp >= now() - interval 7 day\n   AND event = '$csp_violation'\n ORDER BY timestamp DESC\n LIMIT 100"},"display":"ActionsTable"},"layouts":{"sm":{"h":5,"i":"csp-4","w":6,"x":6,"y":3,"minH":1,"minW":1},"xs":{"h":5,"i":"csp-4","w":1,"x":0,"y":15,"minH":1,"minW":1}},"description":""}],"variables":[],"image_url":"https://res.cloudinary.com/dmukukwp6/image/upload/Group_9520_67a2ff6557.png","scope":"global","_id":"29049a7c-6b4b-5017-ae7b-00f9ea01d10a","_seed":true,"_source":"03_csp_violation_reports.json"}"# }
+priv fn dashboard_template_entry_3() -> str { r#"{"template_name":"API usage metrics","dashboard_description":"Monitor programmatic API usage of data","dashboard_filters":{},"tags":["api","monitoring"],"tiles":[{"name":"API - number of queries","type":"INSIGHT","color":null,"query":{"kind":"DataVisualizationNode","source":{"kind":"HogQLQuery","name":null,"tags":null,"query":"select event_date, count(1) as number_of_queries\nfrom query_log\nwhere is_personal_api_key_request and event_date >= today() - interval 21 day\ngroup by event_date\norder by event_date asc","values":null,"explain":null,"filters":{"dateRange":null,"properties":null,"filterTestAccounts":null},"version":null,"response":null,"modifiers":null,"variables":{}},"display":"ActionsLineGraph","chartSettings":{"xAxis":{"column":"event_date"},"yAxis":[{"column":"number_of_queries","settings":{"formatting":{"prefix":"","suffix":""}}}],"showLegend":true,"seriesBreakdownColumn":null},"tableSettings":{"conditionalFormatting":[]}},"layouts":{"sm":{"h":5,"i":"2643681","w":6,"x":0,"y":0,"minH":1,"minW":1,"moved":false,"static":false},"xs":{"h":5,"i":"2643681","w":1,"x":0,"y":0,"minH":1,"minW":1}},"description":""},{"name":"API - last 20 queries","type":"INSIGHT","color":null,"query":{"kind":"DataVisualizationNode","source":{"kind":"HogQLQuery","name":null,"tags":null,"query":"select event_time as finished_at, query_duration_ms, query, created_by \nfrom query_log\nwhere is_personal_api_key_request\n    and event_date = today()\norder by event_time desc\nlimit 20","values":null,"explain":null,"filters":{"dateRange":null,"properties":null,"filterTestAccounts":null},"version":null,"response":null,"modifiers":null,"variables":{}},"display":"ActionsTable","chartSettings":{"xAxis":{"column":"query_start_time"},"yAxis":[{"column":"query_duration_ms","settings":{"formatting":{"prefix":"","suffix":""}}},{"column":"created_by","settings":{"formatting":{"prefix":"","suffix":""}}}],"seriesBreakdownColumn":null},"tableSettings":{"columns":[{"column":"finished_at","settings":{"formatting":{"prefix":"","suffix":""}}},{"column":"query_duration_ms","settings":{"formatting":{"prefix":"","suffix":""}}},{"column":"query","settings":{"formatting":{"prefix":"","suffix":""}}},{"column":"created_by","settings":{"formatting":{"prefix":"","suffix":""}}}],"conditionalFormatting":[]}},"layouts":{"sm":{"h":5,"i":"2643705","w":12,"x":0,"y":5,"minH":1,"minW":1,"moved":false,"static":false},"xs":{"h":5,"i":"2643705","w":1,"x":0,"y":20,"minH":1,"minW":1}},"description":""}],"variables":[],"image_url":null,"scope":"global","availability_contexts":[],"_id":"9a8da178-14db-5eba-a517-82d4c7f37f98","_seed":true,"_source":"04_api_usage_metrics.json"}"# }
+priv fn dashboard_template_entry_4() -> str { r#"{"template_name":"Landing Pages Report","dashboard_description":"Analyze trends on landing pages, including where users come from, browser, and device type.","dashboard_filters":{"date_to":null,"date_from":"-30d","properties":[]},"tags":[],"tiles":[{"body":"\u0023\u0023\u0023 How to use this dashboard\n\nFilter by **Current URL** to focus on specific landing pages.\n\nThis seed includes a subset of tiles from the production template.","type":"TEXT","color":null,"layouts":{"sm":{"h":4,"i":"257126","w":12,"x":0,"y":0,"minH":2,"minW":3,"moved":false,"static":false},"xs":{"h":6,"i":"257126","w":1,"x":0,"y":50,"minH":2,"minW":1}}},{"name":"Unique Sessions Trend","type":"INSIGHT","color":null,"query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"unique_session","name":"$pageview","event":"$pageview","custom_name":"Unique Sessions"}],"interval":"day","dateRange":{"date_from":"-30d","explicitDate":false},"properties":[],"trendsFilter":{"display":"ActionsAreaGraph","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":true,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown_type":"event"},"filterTestAccounts":true}},"layouts":{"sm":{"h":7,"i":"256443","w":12,"x":0,"y":4,"minH":5,"minW":3,"moved":false,"static":false},"xs":{"h":5,"i":"256443","w":1,"x":0,"y":20,"minH":5,"minW":1}},"description":"Unique sessions on landing page(s)"},{"name":"Most Popular Landing Pages","type":"INSIGHT","color":null,"query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"unique_session","name":"$pageview","event":"$pageview"}],"interval":"day","dateRange":{"date_from":"-30d","explicitDate":false},"properties":[],"trendsFilter":{"display":"ActionsTable","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"compareFilter":{"compare":false},"breakdownFilter":{"breakdown":"$current_url","breakdown_type":"event","breakdown_normalize_url":true},"filterTestAccounts":true}},"layouts":{"sm":{"h":8,"i":"256402","w":6,"x":0,"y":15,"minH":5,"minW":3,"moved":false,"static":false},"xs":{"h":5,"i":"256402","w":1,"x":0,"y":0,"minH":5,"minW":1}},"description":"Breakdown of most popular landing pages by unique sessions"}],"variables":[],"image_url":"https://posthog.com/template_art/website-dash.png","scope":"global","availability_contexts":null,"_id":"f17cca19-5f22-59a7-822b-ff9b94d846ea","_seed":true,"_source":"05_landing_pages_report.json"}"# }
+priv fn dashboard_template_entry_5() -> str { r#"{"template_name":"Mobile Analytics","dashboard_description":"A collection of mobile app focused insights","dashboard_filters":{"date_to":null,"date_from":null,"properties":[{"key":"$lib","type":"event","value":["posthog-ios","posthog-android","posthog-react-native","posthog-flutter"],"operator":"exact"}]},"tags":[],"tiles":[{"name":"DAU","type":"INSIGHT","color":null,"query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"dau","name":"All events"}],"interval":"day","dateRange":{"date_from":"-7d","explicitDate":false},"properties":{"type":"AND","values":[{"type":"AND","values":[{"type":"AND","values":[{"key":"$lib","type":"event","value":["posthog-ios","posthog-android","posthog-react-native","posthog-flutter"],"operator":"exact"}]}]},{"type":"AND","values":[{"key":"$lib","type":"event","value":["posthog-ios","posthog-android","posthog-react-native","posthog-flutter"],"operator":"exact"}]}]},"trendsFilter":{"display":"ActionsLineGraph","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown_type":"event"},"filterTestAccounts":true}},"layouts":{"sm":{"h":5,"i":"638548","w":3,"x":6,"y":0,"minH":5,"minW":3,"moved":false,"static":false},"xs":{"h":5,"i":"638548","w":1,"x":0,"y":0,"minH":5,"minW":1}},"description":"unique users from all events grouped by Day"},{"name":"Adoption by country","type":"INSIGHT","color":null,"query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"total","name":"All events"}],"interval":"day","dateRange":{"date_from":"-7d","explicitDate":false},"properties":{"type":"AND","values":[{"type":"AND","values":[{"type":"AND","values":[{"key":"$lib","type":"event","value":["posthog-ios","posthog-android","posthog-react-native","posthog-flutter"],"operator":"exact"}]}]},{"type":"AND","values":[{"key":"$lib","type":"event","value":["posthog-ios","posthog-android","posthog-react-native","posthog-flutter"],"operator":"exact"}]}]},"trendsFilter":{"display":"WorldMap","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown":"$geoip_country_code","breakdown_type":"event"},"filterTestAccounts":true}},"layouts":{"sm":{"h":5,"i":"638552","w":6,"x":0,"y":0,"minH":5,"minW":3,"moved":false,"static":false},"xs":{"h":5,"i":"638552","w":1,"x":0,"y":35,"minH":5,"minW":1}},"description":""},{"name":"Most common screens","type":"INSIGHT","color":null,"query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"total","name":"$screen","event":"$screen"}],"interval":"day","dateRange":{"date_from":"-7d","explicitDate":false},"properties":{"type":"AND","values":[{"type":"AND","values":[{"type":"AND","values":[{"key":"$lib","type":"event","value":["posthog-ios","posthog-android","posthog-react-native","posthog-flutter"],"operator":"exact"}]}]},{"type":"AND","values":[{"key":"$lib","type":"event","value":["posthog-ios","posthog-android","posthog-react-native","posthog-flutter"],"operator":"exact"}]}]},"trendsFilter":{"display":"ActionsBarValue","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown":"$screen_name","breakdown_type":"event"},"filterTestAccounts":true}},"layouts":{"sm":{"h":5,"i":"638546","w":4,"x":0,"y":20,"minH":5,"minW":3,"moved":false,"static":false},"xs":{"h":5,"i":"638546","w":1,"x":0,"y":30,"minH":5,"minW":1}},"description":""}],"variables":[],"image_url":"https://posthog.com/template_art/mobile-dash.png","scope":"global","availability_contexts":null,"_id":"a60655ee-2105-54e9-a7eb-67a20469277b","_seed":true,"_source":"06_mobile_analytics.json"}"# }
+priv fn dashboard_template_entry_6() -> str { r#"{"template_name":"Product Analytics","dashboard_description":"High-level overview of your product including daily active users, weekly active users, retention, and growth accounting.","dashboard_filters":{},"tags":[],"tiles":[{"name":"Daily active users (DAUs)","type":"INSIGHT","color":"blue","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":["{DAILY_ACTIVE_USER}"],"interval":"day","dateRange":{"date_from":"-30d","explicitDate":false},"properties":[],"trendsFilter":{"display":"ActionsLineGraph","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown_type":"event"},"filterTestAccounts":false}},"layouts":{"sm":{"h":5,"w":6,"x":0,"y":0,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":0,"minH":5,"minW":3}},"description":"Shows the number of unique users that use your app every day."},{"name":"Weekly active users (WAUs)","type":"INSIGHT","color":"green","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":["{WEEKLY_ACTIVE_USER}"],"interval":"week","dateRange":{"date_from":"-90d","explicitDate":false},"properties":[],"trendsFilter":{"display":"ActionsLineGraph","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown_type":"event"},"filterTestAccounts":false}},"layouts":{"sm":{"h":5,"w":6,"x":6,"y":0,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":5,"minH":5,"minW":3}},"description":"Shows the number of unique users that use your app every week."},{"name":"Retention","type":"INSIGHT","color":"blue","query":{"kind":"InsightVizNode","source":{"kind":"RetentionQuery","dateRange":{"date_from":"-7d","explicitDate":false},"properties":[],"retentionFilter":{"period":"Week","targetEntity":"{DAILY_ACTIVE_USER}","retentionType":"retention_first_time","totalIntervals":11,"returningEntity":"{DAILY_ACTIVE_USER}"},"filterTestAccounts":false}},"layouts":{"sm":{"h":5,"w":6,"x":6,"y":5,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":10,"minH":5,"minW":3}},"description":"Weekly retention of your users."}],"variables":[{"id":"DAILY_ACTIVE_USER","name":"Daily active user event","type":"event","default":{"id":"$pageview","math":"dau","name":"$pageview","type":"events"},"required":false,"description":"The event you use to define a daily active user. Defaults to pageview, but mobile apps should use an event like screenview."},{"id":"WEEKLY_ACTIVE_USER","name":"Weekly active user event","type":"event","default":{"id":"$pageview","math":"weekly_active","name":"$pageview","type":"events"},"required":false,"description":"The event you use to define a weekly active user. Defaults to pageview, but mobile apps should use an event like screenview."}],"image_url":"https://posthog.com/template_art/analytics-dash.png","scope":"global","availability_contexts":null,"_id":"130b8eeb-6fdc-5d6c-976e-aae9f2af8fc6","_seed":true,"_source":"07_product_analytics.json"}"# }
+priv fn dashboard_template_entry_7() -> str { r#"{"template_name":"Real time analytics","dashboard_description":"Understand your site or app traffic in (near) real time.","dashboard_filters":{"date_to":null,"date_from":"dStart","properties":[{"key":"dateDiff('minute', timestamp, now()) < 30","type":"hogql","value":null}]},"tags":[],"tiles":[{"name":"Unique users (last 30 minutes)","type":"INSIGHT","color":null,"query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"dau","name":"All events","properties":[{"key":"dateDiff('minute', timestamp, now()) < 30","type":"hogql"}]}],"interval":"day","dateRange":{"date_from":"dStart","explicitDate":false},"properties":[],"trendsFilter":{"display":"BoldNumber","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown_type":"event"},"filterTestAccounts":true}},"layouts":{"sm":{"h":5,"i":"308997","w":3,"x":3,"y":0,"minH":4,"minW":3,"moved":false,"static":false},"xs":{"h":5,"i":"308997","w":1,"x":0,"y":25,"minH":4,"minW":1}},"description":"Number of unique users recently."},{"name":"Unique sessions (last 30 minutes)","type":"INSIGHT","color":null,"query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"unique_session","name":"All events","properties":[{"key":"dateDiff('minute', timestamp, now()) < 30","type":"hogql"}]}],"interval":"hour","dateRange":{"date_from":"dStart","explicitDate":false},"properties":[],"trendsFilter":{"display":"BoldNumber","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown_type":"event"},"filterTestAccounts":true}},"layouts":{"sm":{"h":5,"i":"308996","w":3,"x":0,"y":0,"minH":4,"minW":3,"moved":false,"static":false},"xs":{"h":5,"i":"308996","w":1,"x":0,"y":30,"minH":4,"minW":1}},"description":"Number of unique sessions recently, events without session IDs are excluded."},{"name":"Unique users by location (last 30 minutes)","type":"INSIGHT","color":null,"query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"dau","name":"All events","properties":[{"key":"dateDiff('minute', timestamp, now()) < 30","type":"hogql"}]}],"interval":"day","dateRange":{"date_from":"dStart","explicitDate":false},"properties":[],"trendsFilter":{"display":"WorldMap","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown":"$geoip_country_code","breakdown_type":"person"},"filterTestAccounts":true}},"layouts":{"sm":{"h":5,"i":"309010","w":6,"x":6,"y":5,"minH":5,"minW":3,"moved":false,"static":false},"xs":{"h":5,"i":"309010","w":1,"x":0,"y":15,"minH":5,"minW":1}},"description":"Where your recent users are from."}],"variables":[],"image_url":"https://posthog.com/template_art/realtime-dash.png","scope":"global","availability_contexts":null,"_id":"61f0de33-11c0-5241-9bf1-23b57290d045","_seed":true,"_source":"08_real_time_analytics.json"}"# }
+priv fn dashboard_template_entry_8() -> str { r#"{"template_name":"Product analytics","dashboard_description":"High-level overview of your product including daily active users, weekly active users, retention, and growth accounting.","dashboard_filters":{},"tiles":[{"name":"Daily active users (DAUs)","type":"INSIGHT","color":"blue","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"$pageview","name":"$pageview","math":"dau"}],"dateRange":{"date_from":"-30d"},"trendsFilter":{},"breakdownFilter":{},"compareFilter":{}}},"layouts":{"sm":{"h":5,"w":6,"x":0,"y":0,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":0,"minH":5,"minW":3}},"description":"Shows the number of unique users that use your app every day."},{"name":"Weekly active users (WAUs)","type":"INSIGHT","color":"green","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"$pageview","name":"$pageview","math":"dau"}],"dateRange":{"date_from":"-90d"},"interval":"week","trendsFilter":{},"breakdownFilter":{},"compareFilter":{}}},"layouts":{"sm":{"h":5,"w":6,"x":6,"y":0,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":5,"minH":5,"minW":3}},"description":"Shows the number of unique users that use your app every week."},{"name":"Retention","type":"INSIGHT","color":"blue","query":{"kind":"InsightVizNode","source":{"kind":"RetentionQuery","dateRange":{},"retentionFilter":{"period":"Week","retentionType":"retention_first_time","targetEntity":{"id":"$pageview","type":"events"},"returningEntity":{"id":"$pageview","type":"events"},"meanRetentionCalculation":"simple"}}},"layouts":{"sm":{"h":5,"w":6,"x":6,"y":5,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":10,"minH":5,"minW":3}},"description":"Weekly retention of your users."},{"name":"Growth accounting","type":"INSIGHT","color":"purple","query":{"kind":"InsightVizNode","source":{"kind":"LifecycleQuery","series":[{"kind":"EventsNode","event":"$pageview","name":"$pageview"}],"dateRange":{"date_from":"-30d"},"interval":"week","lifecycleFilter":{}}},"layouts":{"sm":{"h":5,"w":6,"x":0,"y":5,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":15,"minH":5,"minW":3}},"description":"How many of your users are new, returning, resurrecting, or dormant each week."},{"name":"Referring domain (last 14 days)","type":"INSIGHT","color":"black","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"$pageview","name":"$pageview","math":"dau"}],"dateRange":{"date_from":"-14d"},"breakdownFilter":{"breakdown":"$referring_domain"},"trendsFilter":{"display":"ActionsBarValue"},"compareFilter":{}}},"layouts":{"sm":{"h":5,"w":6,"x":0,"y":10,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":20,"minH":5,"minW":3}},"description":"Shows the most common referring domains for your users over the past 14 days."},{"name":"Pageview funnel, by browser","type":"INSIGHT","color":"green","query":{"kind":"InsightVizNode","source":{"kind":"FunnelsQuery","series":[{"kind":"EventsNode","event":"$pageview","name":"$pageview","custom_name":"First page view"},{"kind":"EventsNode","event":"$pageview","name":"$pageview","custom_name":"Second page view"},{"kind":"EventsNode","event":"$pageview","name":"$pageview","custom_name":"Third page view"}],"dateRange":{},"interval":"day","breakdownFilter":{"breakdown":"$browser"},"funnelsFilter":{"layout":"horizontal"}}},"layouts":{"sm":{"h":5,"w":6,"x":6,"y":10,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":25,"minH":5,"minW":3}},"description":"This example funnel shows how many of your users have completed 3 page views, broken down by browser."}],"tags":[],"scope":"global","_id":"7f1d5a9f-6923-5691-a8d8-8eb099d04b50","_seed":true,"_source":"ensure_migration_defaults.py:_PRODUCT_ANALYTICS_TEMPLATE"}"# }
+priv fn dashboard_template_entry_9() -> str { r#"{"template_name":"Flagged Feature Usage","dashboard_description":"Overview of engagement with the flagged feature including daily active users and weekly active users.","dashboard_filters":{},"tiles":[{"name":"Daily active users (DAUs)","type":"INSIGHT","color":"blue","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":["{ENGAGEMENT}"],"dateRange":{"date_from":"-30d"},"trendsFilter":{},"breakdownFilter":{},"compareFilter":{}}},"layouts":{"sm":{"h":5,"w":6,"x":0,"y":0,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":0,"minH":5,"minW":3}},"description":"Shows the number of unique users that use your feature every day."},{"name":"Weekly active users (WAUs)","type":"INSIGHT","color":"green","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":["{ENGAGEMENT}"],"dateRange":{"date_from":"-90d"},"interval":"week","trendsFilter":{},"breakdownFilter":{},"compareFilter":{}}},"layouts":{"sm":{"h":5,"w":6,"x":6,"y":0,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":5,"minH":5,"minW":3}},"description":"Shows the number of unique users that use your feature every week."}],"tags":[],"variables":[{"id":"ENGAGEMENT","name":"Engagement","type":"event","default":{"name":"$pageview","id":"$pageview"},"required":true,"description":"The event you use to define a user using the new feature"}],"scope":"feature_flag","_id":"2e35cb07-5814-52c7-8291-d21507af2a74","_seed":true,"_source":"ensure_migration_defaults.py:_FEATURE_FLAG_TEMPLATE"}"# }
+priv fn dashboard_template_entry_10() -> str { r#"{"template_name":"Product analytics","dashboard_description":"A starter view of how people use your app: how many visit, whether they come back, where traffic comes from, and how they move through your pages.","dashboard_filters":{},"tiles":[{"name":"Daily active users (DAUs)","type":"INSIGHT","color":"blue","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"GroupNode","operator":"OR","nodes":[{"kind":"EventsNode","event":"$pageview","name":"$pageview"},{"kind":"EventsNode","event":"$screen","name":"$screen"}],"math":"dau","name":"Pageview or screen"}],"interval":"day","dateRange":{"date_from":"-30d","explicitDate":false},"properties":[],"trendsFilter":{"display":"ActionsLineGraph","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown_type":"event"},"filterTestAccounts":false}},"layouts":{"sm":{"h":5,"w":6,"x":0,"y":0,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":0,"minH":5,"minW":3}},"description":"Shows the number of unique users that view a page or screen in your app every day."},{"name":"Weekly active users (WAUs)","type":"INSIGHT","color":"green","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"GroupNode","operator":"OR","nodes":[{"kind":"EventsNode","event":"$pageview","name":"$pageview"},{"kind":"EventsNode","event":"$screen","name":"$screen"}],"math":"dau","name":"Pageview or screen"}],"interval":"week","dateRange":{"date_from":"-90d","explicitDate":false},"properties":[],"trendsFilter":{"display":"ActionsLineGraph","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown_type":"event"},"filterTestAccounts":false}},"layouts":{"sm":{"h":5,"w":6,"x":6,"y":0,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":5,"minH":5,"minW":3}},"description":"Shows the number of unique users that view a page or screen in your app every week."},{"name":"Retention","type":"INSIGHT","color":"blue","query":{"kind":"InsightVizNode","source":{"kind":"RetentionQuery","dateRange":{"date_from":"-7d","explicitDate":false},"properties":[],"retentionFilter":{"period":"Week","targetEntity":{"id":"$pageview","type":"events"},"retentionType":"retention_first_time","totalIntervals":11,"returningEntity":{"id":"$pageview","type":"events"}},"filterTestAccounts":false}},"layouts":{"sm":{"h":5,"w":6,"x":6,"y":5,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":10,"minH":5,"minW":3}},"description":"Weekly retention of your users based on pageviews."},{"name":"Growth accounting","type":"INSIGHT","color":"purple","query":{"kind":"InsightVizNode","source":{"kind":"LifecycleQuery","series":[{"kind":"EventsNode","name":"$pageview","event":"$pageview"}],"interval":"week","dateRange":{"date_from":"-30d","explicitDate":false},"properties":[],"lifecycleFilter":{"showLegend":false},"filterTestAccounts":false}},"layouts":{"sm":{"h":5,"w":6,"x":0,"y":5,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":15,"minH":5,"minW":3}},"description":"How many of your users are new, returning, resurrecting, or dormant each week based on pageviews."},{"name":"Referring domain (last 14 days)","type":"INSIGHT","color":"black","query":{"kind":"InsightVizNode","source":{"kind":"TrendsQuery","series":[{"kind":"EventsNode","math":"dau","name":"$pageview","event":"$pageview"}],"interval":"day","dateRange":{"date_from":"-14d","explicitDate":false},"properties":[],"trendsFilter":{"display":"ActionsBarValue","showLegend":false,"yAxisScaleType":"linear","showValuesOnSeries":false,"smoothingIntervals":1,"showPercentStackView":false,"aggregationAxisFormat":"numeric","showAlertThresholdLines":false},"breakdownFilter":{"breakdown":"$referring_domain","breakdown_type":"event"},"filterTestAccounts":false}},"layouts":{"sm":{"h":5,"w":6,"x":0,"y":10,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":20,"minH":5,"minW":3}},"description":"Shows the most common referring domains for your users over the past 14 days. Pageviews only."},{"name":"Pageview funnel, by browser","type":"INSIGHT","color":"green","query":{"kind":"InsightVizNode","source":{"kind":"FunnelsQuery","series":[{"kind":"EventsNode","name":"$pageview","event":"$pageview","custom_name":"First page view"},{"kind":"EventsNode","name":"$pageview","event":"$pageview","custom_name":"Second page view"},{"kind":"EventsNode","name":"$pageview","event":"$pageview","custom_name":"Third page view"}],"interval":"day","dateRange":{"date_from":"-7d","explicitDate":false},"properties":[],"funnelsFilter":{"layout":"horizontal","exclusions":[],"funnelVizType":"steps","funnelOrderType":"ordered","funnelStepReference":"total","funnelWindowInterval":14,"breakdownAttributionType":"first_touch","funnelWindowIntervalUnit":"day"},"breakdownFilter":{"breakdown":"$browser","breakdown_type":"event"},"filterTestAccounts":false}},"layouts":{"sm":{"h":5,"w":6,"x":6,"y":10,"minH":5,"minW":3},"xs":{"h":5,"w":1,"x":0,"y":25,"minH":5,"minW":3}},"description":"This example funnel shows how many of your users have completed 3 page views, broken down by browser. Pageviews only."}],"tags":[],"_id":"c62c5584-e7be-5ab3-a8fb-3d4c4aa13893","_seed":true,"_hidden":true,"_key":"DEFAULT_APP","scope":"global","_source":"models/dashboard_templates.py:legacy_signup_template"}"# }
+
+priv fn dashboard_template_entries() -> Vec<str> {
+    [dashboard_template_entry_0(),dashboard_template_entry_1(),dashboard_template_entry_2(),
+     dashboard_template_entry_3(),dashboard_template_entry_4(),dashboard_template_entry_5(),
+     dashboard_template_entry_6(),dashboard_template_entry_7(),dashboard_template_entry_8(),
+     dashboard_template_entry_9(),dashboard_template_entry_10()]
+}
+
+priv fn dashboard_template_catalog() -> str {
+    let entries = dashboard_template_entries()
+    let joined = "["
+    for i in 0..entries.len() {
+        if i > 0 { joined = "$joined," }
+        joined = "$joined${entries[i]}"
+    }
+    "$joined]"
+}
+
 priv fn dashboard_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     let _ = pg_query(pg, """
     BEGIN;
@@ -60,34 +114,106 @@ priv fn dashboard_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sy
         body varchar(4000), agent_context varchar(10000), modified boolean NOT NULL DEFAULT false, last_modified_at timestamptz NOT NULL DEFAULT now(),
         UNIQUE(team_id,id)
     );
+    CREATE TABLE IF NOT EXISTS posthog_buttontile (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        team_id bigint NOT NULL REFERENCES posthog_team,
+        url varchar(2000) NOT NULL DEFAULT '', text varchar(200) NOT NULL DEFAULT '',
+        placement varchar(10) NOT NULL DEFAULT 'left', style varchar(10) NOT NULL DEFAULT 'primary',
+        last_modified_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE(team_id,id)
+    );
+    CREATE TABLE IF NOT EXISTS posthog_dashboardwidget (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        team_id bigint NOT NULL REFERENCES posthog_team,
+        widget_type varchar(64) NOT NULL DEFAULT '', name varchar(400),
+        description text NOT NULL DEFAULT '', config jsonb NOT NULL DEFAULT '{}',
+        last_modified_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE(team_id,id)
+    );
+    CREATE TABLE IF NOT EXISTS posthog_dashboardtemplate (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        team_id bigint REFERENCES posthog_team,
+        template_name varchar(400), dashboard_description varchar(400),
+        dashboard_filters jsonb, tiles jsonb, variables jsonb, customization jsonb,
+        tags jsonb NOT NULL DEFAULT '[]', created_at timestamptz NOT NULL DEFAULT now(),
+        image_url varchar(8201), scope varchar(24), availability_contexts jsonb,
+        is_featured boolean NOT NULL DEFAULT false, deleted boolean,
+        hidden boolean NOT NULL DEFAULT false
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS dashboardtemplate_team_name_uidx
+        ON posthog_dashboardtemplate(team_id,template_name)
+        WHERE template_name IS NOT NULL AND deleted IS NOT TRUE;
     CREATE TABLE IF NOT EXISTS posthog_dashboardtile (
         id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
         team_id bigint NOT NULL, dashboard_id bigint NOT NULL, insight_id bigint, text_id bigint,
+        button_tile_id uuid, widget_id uuid,
         layouts jsonb NOT NULL DEFAULT '{}', color varchar(400), filters_overrides jsonb DEFAULT '{}',
         show_description boolean, transparent_background boolean, group_key varchar(100),
         badge varchar(20) CHECK (badge IN ('winner','cheeky-hog')),
         deleted boolean,
-        CHECK (num_nonnulls(insight_id,text_id)=1),
+        CONSTRAINT dash_tile_one_content CHECK (num_nonnulls(insight_id,text_id,button_tile_id,widget_id)=1),
         FOREIGN KEY(team_id,dashboard_id) REFERENCES posthog_dashboard(team_id,id),
         FOREIGN KEY(team_id,insight_id) REFERENCES posthog_insight(team_id,id),
         FOREIGN KEY(team_id,text_id) REFERENCES posthog_text(team_id,id),
-        UNIQUE(dashboard_id,insight_id), UNIQUE(dashboard_id,text_id)
+        FOREIGN KEY(team_id,button_tile_id) REFERENCES posthog_buttontile(team_id,id),
+        FOREIGN KEY(team_id,widget_id) REFERENCES posthog_dashboardwidget(team_id,id),
+        UNIQUE(dashboard_id,insight_id), UNIQUE(dashboard_id,text_id),
+        UNIQUE(dashboard_id,button_tile_id), UNIQUE(dashboard_id,widget_id)
     );
+    ALTER TABLE posthog_dashboardtile ADD COLUMN IF NOT EXISTS button_tile_id uuid;
+    ALTER TABLE posthog_dashboardtile ADD COLUMN IF NOT EXISTS widget_id uuid;
+    DO $$tilecols$$ BEGIN
+        IF NOT EXISTS (SELECT FROM pg_constraint WHERE conname='dash_tile_one_content') THEN
+            EXECUTE (SELECT 'ALTER TABLE posthog_dashboardtile DROP CONSTRAINT '||quote_ident(conname)
+                FROM pg_constraint WHERE conrelid='posthog_dashboardtile'::regclass AND contype='c'
+                AND pg_get_constraintdef(oid) LIKE '%num_nonnulls%' LIMIT 1);
+            ALTER TABLE posthog_dashboardtile ADD CONSTRAINT dash_tile_one_content
+                CHECK (num_nonnulls(insight_id,text_id,button_tile_id,widget_id)=1);
+        END IF;
+        IF NOT EXISTS (SELECT FROM pg_constraint WHERE conname='dash_tile_button_fk') THEN
+            ALTER TABLE posthog_dashboardtile ADD CONSTRAINT dash_tile_button_fk
+                FOREIGN KEY(team_id,button_tile_id) REFERENCES posthog_buttontile(team_id,id);
+        END IF;
+        IF NOT EXISTS (SELECT FROM pg_constraint WHERE conname='dash_tile_widget_fk') THEN
+            ALTER TABLE posthog_dashboardtile ADD CONSTRAINT dash_tile_widget_fk
+                FOREIGN KEY(team_id,widget_id) REFERENCES posthog_dashboardwidget(team_id,id);
+        END IF;
+    END $$tilecols$$;
+    CREATE UNIQUE INDEX IF NOT EXISTS dashboardtile_button_uidx
+        ON posthog_dashboardtile(dashboard_id,button_tile_id) WHERE button_tile_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS dashboardtile_widget_uidx
+        ON posthog_dashboardtile(dashboard_id,widget_id) WHERE widget_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS dashboardtile_insight ON posthog_dashboardtile(team_id,insight_id);
     CREATE OR REPLACE VIEW dashboard_author AS
         SELECT jsonb_build_object('id',id,'uuid',uuid,'first_name',first_name,'last_name',last_name,'email',email) AS author
         FROM posthog_user WHERE id=1;
+    INSERT INTO posthog_dashboardtemplate(id,template_name,dashboard_description,dashboard_filters,
+        tiles,variables,customization,tags,image_url,scope,availability_contexts,is_featured,hidden)
+    SELECT (e->>'_id')::uuid,e->>'template_name',e->>'dashboard_description',e->'dashboard_filters',
+        e->'tiles',e->'variables',e->'customization',coalesce(e->'tags','[]'::jsonb),e->>'image_url',
+        coalesce(e->>'scope','global'),e->'availability_contexts',
+        coalesce((e->>'is_featured')::boolean,false),coalesce((e->>'_hidden')::boolean,false)
+    FROM jsonb_array_elements($$1::jsonb) e WHERE coalesce(e->>'_seed','true')='true'
+    ON CONFLICT(id) DO NOTHING;
     ${saved_insight_sql()}
     CREATE OR REPLACE VIEW dashboard_tiles AS
       SELECT t.team_id,t.dashboard_id,t.id,
-        (to_jsonb(t)-ARRAY['team_id','dashboard_id','insight_id','text_id','deleted'])
+        (to_jsonb(t)-ARRAY['team_id','dashboard_id','insight_id','text_id','button_tile_id','widget_id','deleted'])
         || jsonb_build_object('insight',i.doc,'text',CASE WHEN x.id IS NOT NULL THEN
             (to_jsonb(x)-ARRAY['team_id','modified'])||jsonb_build_object('team',x.team_id,
               'created_by',author,'last_modified_by',CASE WHEN x.modified THEN author END) END,
-            'button_tile',null,'widget',null,'is_cached',false,'last_refresh',null,'order',null) doc
+            'button_tile',CASE WHEN b.id IS NOT NULL THEN jsonb_build_object('id',b.id,'url',b.url,'text',b.text,
+              'placement',b.placement,'style',b.style,'team',b.team_id,'created_by',author,
+              'last_modified_by',null,'last_modified_at',b.last_modified_at) END,
+            'widget',CASE WHEN w.id IS NOT NULL THEN jsonb_build_object('id',w.id,'widget_type',w.widget_type,
+              'name',w.name,'description',w.description,'config',w.config,'team',w.team_id,
+              'created_by',author,'last_modified_by',null,'last_modified_at',w.last_modified_at) END,
+            'is_cached',false,'last_refresh',null,'order',null) doc
       FROM posthog_dashboardtile t CROSS JOIN dashboard_author
       LEFT JOIN saved_insights i ON (i.team_id,i.id)=(t.team_id,t.insight_id)
       LEFT JOIN posthog_text x ON (x.team_id,x.id)=(t.team_id,t.text_id)
+      LEFT JOIN posthog_buttontile b ON (b.team_id,b.id)=(t.team_id,t.button_tile_id)
+      LEFT JOIN posthog_dashboardwidget w ON (w.team_id,w.id)=(t.team_id,t.widget_id)
       WHERE t.deleted IS NOT TRUE AND (t.insight_id IS NULL OR NOT i.deleted);
     -- is_shared mirrors Dashboard.is_sharing_enabled (dashboards backend
     -- models/dashboard.py:126-129) over the folded sharing row. Every secret
@@ -114,7 +240,7 @@ priv fn dashboard_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sy
     ${dashboard_tile_sql()}
     ${dashboard_write_sql()}
     COMMIT;
-    """, [])?
+    """, [dashboard_template_catalog()])?
 }
 
 // A single statement covers the resource, its placements and any text edits.
@@ -130,6 +256,13 @@ priv fn dashboard_write_sql() -> str {
         d posthog_dashboard;
         source posthog_dashboard;
         placement posthog_dashboardtile;
+        tpl posthog_dashboardtemplate;
+        tpl_tiles jsonb;
+        tpl_tile jsonb;
+        tpl_btn jsonb;
+        new_content bigint;
+        new_uuid uuid;
+        template_key text := coalesce(nullif(patch->>'use_template',''),'');
         item_id bigint := 0;
         edit jsonb;
         changed jsonb := '[]';
@@ -185,8 +318,9 @@ priv fn dashboard_write_sql() -> str {
                 jsonb_build_object('id',placement.id,'dashboard_id',placement.dashboard_id,'deleted',true));
         END IF;
         IF lookup='' THEN
-            IF patch->>'use_template' IS NOT NULL THEN RAISE invalid_parameter_value; END IF;
+            IF template_key<>'' AND patch->>'use_dashboard' IS NOT NULL THEN RAISE invalid_parameter_value; END IF;
             INSERT INTO posthog_dashboard(team_id) VALUES(tid) RETURNING * INTO d;
+            IF template_key<>'' THEN d.creation_mode:='template'; END IF;
             IF patch->>'use_dashboard' IS NOT NULL THEN
                 SELECT * INTO source FROM posthog_dashboard WHERE team_id=tid AND NOT deleted
                     AND id=(patch->>'use_dashboard')::bigint AND id<>d.id;
@@ -211,9 +345,21 @@ priv fn dashboard_write_sql() -> str {
                                 RETURNING id INTO placement.text_id;
                         END IF;
                     END IF;
-                    INSERT INTO posthog_dashboardtile(team_id,dashboard_id,insight_id,text_id,layouts,color,
+                    IF placement.button_tile_id IS NOT NULL AND (patch->>'duplicate_tiles')::boolean THEN
+                        INSERT INTO posthog_buttontile(team_id,url,text,placement,style)
+                            SELECT tid,url,text,placement,style FROM posthog_buttontile
+                            WHERE team_id=tid AND id=placement.button_tile_id RETURNING id INTO placement.button_tile_id;
+                        IF NOT FOUND THEN CONTINUE; END IF;
+                    END IF;
+                    IF placement.widget_id IS NOT NULL THEN
+                        INSERT INTO posthog_dashboardwidget(team_id,widget_type,name,description,config)
+                            SELECT tid,widget_type,name,description,config FROM posthog_dashboardwidget
+                            WHERE team_id=tid AND id=placement.widget_id RETURNING id INTO placement.widget_id;
+                        IF NOT FOUND THEN CONTINUE; END IF;
+                    END IF;
+                    INSERT INTO posthog_dashboardtile(team_id,dashboard_id,insight_id,text_id,button_tile_id,widget_id,layouts,color,
                         filters_overrides,show_description,transparent_background,group_key,badge)
-                    VALUES(tid,d.id,placement.insight_id,placement.text_id,placement.layouts,placement.color,
+                    VALUES(tid,d.id,placement.insight_id,placement.text_id,placement.button_tile_id,placement.widget_id,placement.layouts,placement.color,
                         placement.filters_overrides,placement.show_description,placement.transparent_background,
                         placement.group_key,placement.badge);
                 END LOOP;
@@ -237,6 +383,62 @@ priv fn dashboard_write_sql() -> str {
             OR jsonb_typeof(d.quick_filter_ids)<>'array' THEN RAISE invalid_parameter_value; END IF;
         IF patch ? 'grid_spacing' THEN d.customization := d.customization || jsonb_build_object('tile_spacing',patch->'grid_spacing'); END IF;
         IF patch ? 'layout_compaction' THEN d.customization := d.customization || jsonb_build_object('layout_compaction',patch->'layout_compaction'); END IF;
+        IF template_key<>'' THEN
+            IF template_key='WEBSITE_TRAFFIC' THEN RAISE invalid_parameter_value; END IF;
+            IF template_key='DEFAULT_APP' THEN
+                SELECT * INTO tpl FROM posthog_dashboardtemplate
+                    WHERE hidden AND template_name='Product analytics' LIMIT 1;
+            ELSE
+                SELECT * INTO tpl FROM posthog_dashboardtemplate WHERE deleted IS NOT TRUE
+                    AND template_name=template_key
+                    AND (team_id=tid OR posthog_dashboardtemplate.scope='global'
+                        OR (posthog_dashboardtemplate.scope='organization' AND team_id IN
+                            (SELECT t2.id FROM posthog_team t2 WHERE t2.organization_id=org)))
+                    ORDER BY (team_id=tid) DESC,id LIMIT 1;
+            END IF;
+            IF NOT FOUND THEN RAISE invalid_parameter_value; END IF;
+            d.name := coalesce(nullif(d.name,''),tpl.template_name);
+            d.filters := coalesce(tpl.dashboard_filters,'{}'::jsonb);
+            d.description := coalesce(tpl.dashboard_description,'');
+            d.customization := coalesce(tpl.customization,'{}'::jsonb) || d.customization;
+            IF jsonb_typeof(tpl.tags)='array' THEN d.tags := tpl.tags; END IF;
+            tpl_tiles := tpl.tiles;
+            FOR tpl_tile IN SELECT value FROM jsonb_array_elements(coalesce(tpl_tiles,'[]'::jsonb)) LOOP
+                IF tpl_tile->>'type'='INSIGHT' THEN
+                    INSERT INTO posthog_insight(team_id,name,description,query,tags)
+                    VALUES(tid,tpl_tile->>'name',tpl_tile->>'description',tpl_tile->'query',
+                        CASE WHEN jsonb_typeof(tpl_tile->'tags')='array' THEN tpl_tile->'tags' ELSE '[]'::jsonb END)
+                    RETURNING id INTO new_content;
+                    INSERT INTO posthog_dashboardtile(team_id,dashboard_id,insight_id,layouts,color,group_key)
+                    VALUES(tid,d.id,new_content,tpl_tile->'layouts',tpl_tile->>'color',tpl_tile->>'group_key');
+                ELSIF tpl_tile->>'type'='TEXT' THEN
+                    IF length(coalesce(tpl_tile->>'agent_context',''))>10000 THEN RAISE invalid_parameter_value; END IF;
+                    INSERT INTO posthog_text(team_id,body,agent_context)
+                    VALUES(tid,tpl_tile->>'body',tpl_tile->>'agent_context') RETURNING id INTO new_content;
+                    INSERT INTO posthog_dashboardtile(team_id,dashboard_id,text_id,layouts,color,group_key,transparent_background)
+                    VALUES(tid,d.id,new_content,tpl_tile->'layouts',tpl_tile->>'color',tpl_tile->>'group_key',
+                        (tpl_tile->>'transparent_background')::boolean);
+                ELSIF tpl_tile->>'type'='BUTTON' THEN
+                    tpl_btn := tpl_tile || coalesce(tpl_tile->'button_tile','{}'::jsonb);
+                    INSERT INTO posthog_buttontile(team_id,url,text,placement,style)
+                    VALUES(tid,coalesce(tpl_btn->>'url',''),coalesce(tpl_btn->>'text',''),
+                        CASE WHEN tpl_btn->>'placement' IN ('left','right') THEN tpl_btn->>'placement' ELSE 'left' END,
+                        CASE WHEN tpl_btn->>'style' IN ('primary','secondary') THEN tpl_btn->>'style' ELSE 'primary' END)
+                    RETURNING id INTO new_uuid;
+                    INSERT INTO posthog_dashboardtile(team_id,dashboard_id,button_tile_id,layouts,color,group_key,transparent_background)
+                    VALUES(tid,d.id,new_uuid,tpl_tile->'layouts',tpl_tile->>'color',tpl_tile->>'group_key',
+                        (tpl_tile->>'transparent_background')::boolean);
+                ELSIF tpl_tile->>'type'='WIDGET' THEN
+                    INSERT INTO posthog_dashboardwidget(team_id,widget_type,name,description,config)
+                    VALUES(tid,coalesce(tpl_tile->>'widget_type',''),tpl_tile->>'name',
+                        coalesce(tpl_tile->>'description',''),coalesce(tpl_tile->'config','{}'::jsonb))
+                    RETURNING id INTO new_uuid;
+                    INSERT INTO posthog_dashboardtile(team_id,dashboard_id,widget_id,layouts,color,group_key,transparent_background)
+                    VALUES(tid,d.id,new_uuid,tpl_tile->'layouts',tpl_tile->>'color',tpl_tile->>'group_key',
+                        (tpl_tile->>'transparent_background')::boolean);
+                END IF;
+            END LOOP;
+        END IF;
         UPDATE posthog_dashboard SET name=d.name,description=d.description,pinned=d.pinned,deleted=d.deleted,
             filters=d.filters,variables=d.variables,customization=d.customization,creation_mode=d.creation_mode,
             breakdown_colors=d.breakdown_colors,quick_filter_ids=d.quick_filter_ids,tags=d.tags
