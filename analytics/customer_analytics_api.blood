@@ -1,0 +1,505 @@
+namespace dashhog
+
+// Customer analytics accounts — parity-v1.
+// Upstream registration: products/customer_analytics/backend/routes.py:135
+//   routers.projects.register(r"accounts", AccountViewSet, "project_accounts", ["team_id"])
+// ViewSet: products/customer_analytics/backend/presentation/views/views.py:1917
+//   (AccountViewSet; list:2012 via facade_page_response, retrieve:2033,
+//    by_external_id:2058, create:2285, update:2310, partial_update:2353,
+//    destroy:2376 -> 201/200/204, 404 {"detail":"Not found."})
+// Serializer: .../presentation/views/serializers.py:1105 (AccountSerializer:
+//   id UUID, name<=400, external_id nullable/blank, properties JSON object,
+//   tags[], notebooks[], slack_summary_cadence daily|weekly|monthly,
+//   churned_at, ignored_at, created_at/by, updated_at)
+// Model: products/customer_analytics/backend/models/account.py:75-93
+//   (dedicated UUID model, team FK, name, nullable external_id unique per team
+//    when non-null, properties JSON, churned_at, ignored_at, slack cadence) —
+//   NOT group-backed in this revision, so stored team-scoped rows match the
+//   upstream storage shape; the remaining divergences are tags/notebooks
+//   (upstream TaggedItem + ResourceNotebook relations; here stored arrays,
+//   notebooks always []) and object-level access control / activity logging /
+//   relationship-managed delete conflicts, all deferred in parity-v1.
+
+// @migrate
+priv fn customer_analytics_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,7); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_customer_account (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            seq bigint GENERATED ALWAYS AS IDENTITY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            name text NOT NULL,
+            external_id text,
+            properties jsonb NOT NULL DEFAULT '{}'::jsonb,
+            tags jsonb NOT NULL DEFAULT '[]'::jsonb,
+            slack_summary_cadence text,
+            churned_at timestamptz,
+            ignored_at timestamptz,
+            created_by bigint,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS customer_account_external_id_team
+            ON posthog_customer_account(team_id, external_id) WHERE external_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS customer_account_team_seq
+            ON posthog_customer_account(team_id, seq);
+        COMMIT;
+    """, [])?
+}
+
+priv fn customer_account_method_not_allowed(method: str) -> Option<PgResponse> {
+    let detail = "Method \"${std.text.ascii_lower_str(method)}\" not allowed."
+    pg_response(405, "{\"detail\":${std.json.encode(detail)}}")
+}
+
+priv fn customer_account_invalid(detail: str, attr: str) -> Option<PgResponse> {
+    pg_response(400, "{\"type\":\"validation_error\",\"code\":\"invalid\",\"detail\":${std.json.encode(detail)},\"attr\":${std.json.encode(attr)}}")
+}
+
+priv fn customer_account_char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _c in text.chars() { count += 1 }
+    count
+}
+
+// DRF CharField: strings pass through, numbers coerce via str(), the rest fail.
+priv fn customer_account_char(value: std.json.Value) -> Option<str> {
+    if value.is_str() { return value.as_str() }
+    if value.is_number() { return .Some(value.encode()) }
+    .None
+}
+
+priv fn customer_account_datetime_ok(text: str) -> bool {
+    if (try std.time.parse_rfc3339(text)) is .Ok(_) { return true }
+    if text.len() == 10 && (try std.time.parse_date(text)) is .Ok(_) { return true }
+    false
+}
+
+// Simplified parse_company_domain (products/customer_analytics/backend/domain.py:11):
+// strip/lower, drop scheme/path/port, drop trailing dot and leading www.,
+// require dotted hostname labels. The upstream free-mailbox-provider blocklist
+// is not reproduced in parity-v1.
+priv fn customer_account_domain(raw: str) -> str {
+    let value = std.text.ascii_lower_str(raw.trim())
+    if value.is_empty() { return "" }
+    if value.starts_with("@") { value = value[1..].clone() }
+    if value.starts_with("//") { value = value[2..].clone() }
+    else if value.contains("://") {
+        let idx = value.find("://") ?? return ""
+        value = value[idx + 3..].clone()
+    }
+    for sep in ["/", "?", "#", ":"] {
+        if value.contains(sep) { value = value.split(sep)[0].clone() }
+    }
+    while value.ends_with(".") && value.len() > 0 { value = value[0..value.len() - 1].clone() }
+    if value.starts_with("www.") { value = value[4..].clone() }
+    if value.is_empty() || value.len() > 253 { return "" }
+    let labels = value.split(".")
+    if labels.len() < 2 { return "" }
+    for label in labels.clone() {
+        if label.is_empty() || label.len() > 63 { return "" }
+        if label.starts_with("-") || label.ends_with("-") { return "" }
+        for c in label.chars() {
+            if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45) { return "" }
+        }
+    }
+    value
+}
+
+priv fn customer_account_string_list(value: std.json.Value, strip_at: bool) -> (str, str) {
+    if !value.is_array() { return ("must be a list of strings.", "") }
+    let seen: Vec<str> = []
+    let encoded = "["
+    let first: bool = true
+    for i in 0..value.len() {
+        let item = value.at(i) ?? .Null
+        if !item.is_str() { return ("must be a list of strings.", "") }
+        let raw = item.as_str() ?? return ("must be a list of strings.", "")
+        let cleaned = std.text.ascii_lower_str(raw.trim())
+        if strip_at && cleaned.starts_with("@") { cleaned = cleaned[1..].clone() }
+        if cleaned.is_empty() { continue }
+        if seen.contains(cleaned) { continue }
+        seen.push(cleaned.clone())
+        if !first { encoded.push(",") }
+        first = false
+        encoded.push(std.json.encode(cleaned))
+    }
+    encoded.push("]")
+    ("", encoded)
+}
+
+// AccountProperties (models/account.py:22-66): extra=forbid (retired role keys
+// csm/account_executive/account_owner are unknown -> rejected), typed scalars,
+// email_domains/known_emails normalized. Returns (error_detail, json_text).
+priv fn customer_account_properties(value: std.json.Value) -> (str, str) {
+    if value.is_null() { return ("", "{}") }
+    if !value.is_object() { return ("properties must be a JSON object.", "") }
+    let allowed: Vec<str> = ["website_domain", "email_domains", "known_emails",
+        "stripe_customer_id", "hubspot_deal_id", "billing_id", "sfdc_id", "zendesk_id",
+        "slack_channel_id", "usage_dashboard_link", "metabase_link"]
+    let known: u64 = 0
+    for key in allowed {
+        if value.get_view(key) is .Some(_) { known += 1 }
+    }
+    if known != value.len() { return ("Unknown property.", "") }
+    let fields = ""
+    if value.get_view("website_domain") is .Some(_) {
+        let wd = trend_field(value, "website_domain")
+        if !fields.is_empty() { fields.push(",") }
+        if wd.is_null() { fields.push("\"website_domain\":null") }
+        else if wd.is_str() {
+            let raw = wd.as_str() ?? return ("website_domain must be a company hostname.", "")
+            let norm = customer_account_domain(raw)
+            if norm.is_empty() {
+                let trimmed = raw.trim()
+                if trimmed.is_empty() { fields.push("\"website_domain\":null") }
+                else { return ("website_domain must be a company hostname.", "") }
+            } else { fields.push("\"website_domain\":${std.json.encode(norm)}") }
+        } else { return ("website_domain must be a company hostname.", "") }
+    }
+    let scalars: Vec<str> = ["stripe_customer_id", "hubspot_deal_id", "billing_id", "sfdc_id",
+        "zendesk_id", "slack_channel_id", "usage_dashboard_link", "metabase_link"]
+    for key in scalars {
+        if value.get_view(key) is .Some(_) {
+            let v = trend_field(value, key)
+            if !fields.is_empty() { fields.push(",") }
+            if v.is_null() { fields.push("\"$key\":null") }
+            else if v.is_str() {
+                let text = v.as_str() ?? return ("properties values must be strings.", "")
+                fields.push("\"$key\":${std.json.encode(text)}")
+            } else { return ("properties values must be strings.", "") }
+        }
+    }
+    let (list_err, list_json) = customer_account_string_list(trend_field(value, "email_domains"), true)
+    if value.get_view("email_domains") is .Some(_) {
+        if !list_err.is_empty() { return (list_err, "") }
+        if !fields.is_empty() { fields.push(",") }
+        fields.push("\"email_domains\":$list_json")
+    }
+    let (mail_err, mail_json) = customer_account_string_list(trend_field(value, "known_emails"), false)
+    if value.get_view("known_emails") is .Some(_) {
+        if !mail_err.is_empty() { return (mail_err, "") }
+        if !fields.is_empty() { fields.push(",") }
+        fields.push("\"known_emails\":$mail_json")
+    }
+    ("", "{$fields}")
+}
+
+// @route
+priv fn customer_analytics_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="accounts" { return .None }
+    let not_found = r#"{"detail":"Not found."}"#
+    if parts.len()>6 { return pg_response(404, not_found) }
+    let method = req.method.clone()
+    let team = "${server.team_id}"
+    let doc = "jsonb_build_object('id',id::text,'name',name,'external_id',external_id,'properties',coalesce(properties-'csm'-'account_executive'-'account_owner','{}'::jsonb),'tags',tags,'notebooks','[]'::jsonb,'slack_summary_cadence',slack_summary_cadence,'churned_at',CASE WHEN churned_at IS NULL THEN NULL ELSE to_char(churned_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ') END,'ignored_at',CASE WHEN ignored_at IS NULL THEN NULL ELSE to_char(ignored_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ') END,'created_at',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'created_by',created_by,'updated_at',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'))"
+    let pk = if parts.len()==6 { parts[5].clone() } else { "" }
+
+    // detail=False action (views.py by_external_id): GET accounts/by_external_id/?external_id=
+    if pk=="by_external_id" {
+        if method!="GET" { return customer_account_method_not_allowed(method.clone()) }
+        let external_id = pg_filter(req.query, "external_id")
+        if external_id.is_empty() { return customer_account_invalid("This field is required.", "external_id") }
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_customer_account WHERE team_id=$$1 AND external_id=$$2 LIMIT 1", [team.clone(), external_id])?
+        if row.is_empty() { return pg_response(404, not_found) }
+        return pg_response(200, row)
+    }
+
+    if pk.is_empty() {
+        if method=="GET" {
+            let limit_raw = pg_filter(req.query, "limit")
+            let limit = std.text.parse_u64(limit_raw.clone()) ?? 100
+            if limit_raw.is_empty() { limit = 100 }
+            if limit==0 || limit>2147483647 { return pg_response(400, "{}") }
+            if limit>1000 { limit = 1000 }
+            let offset = std.text.parse_u64(pg_filter(req.query, "offset")) ?? 0
+            if offset>2147483647 { return pg_response(400, "{}") }
+            // tags filter: JSON-encoded list of strings (views.py _parse_tags_param)
+            let tags_raw = pg_filter(req.query, "tags")
+            let tags_json = "[]"
+            if !tags_raw.is_empty() {
+                let parsed = std.json.Value.parse(tags_raw.clone()) ?? return customer_account_invalid("Must be a JSON-encoded list of strings.", "tags")
+                if !parsed.is_array() { return customer_account_invalid("Must be a JSON-encoded list of strings.", "tags") }
+                for i in 0..parsed.len() {
+                    if !(parsed.at(i) ?? .Null).is_str() { return customer_account_invalid("Must be a JSON-encoded list of strings.", "tags") }
+                }
+                tags_json = parsed.encode()
+            }
+            let search_raw = pg_filter(req.query, "search")
+            let search = search_raw.trim().clone()
+            let search_lower = std.text.ascii_lower_str(search.clone())
+            let email_domain = ""
+            let domain_frag = ""
+            if search_lower.contains("@") {
+                let at_parts = search_lower.split("@")
+                email_domain = at_parts[at_parts.len()-1].clone()
+            } else if !search_lower.is_empty() {
+                let dom = customer_account_domain(search_lower.clone())
+                domain_frag = if dom.is_empty() { search_lower.clone() } else { dom }
+            }
+            let include_churned = if std.text.ascii_lower_str(pg_filter(req.query, "include_churned"))=="true" { "true" } else { "false" }
+            let include_ignored = if std.text.ascii_lower_str(pg_filter(req.query, "include_ignored"))=="true" { "true" } else { "false" }
+            let inactive_last = std.text.ascii_lower_str(pg_filter(req.query, "inactive_last"))=="true"
+            let ordering = pg_filter(req.query, "ordering")
+            let order_sql = if inactive_last { "(churned_at IS NOT NULL OR ignored_at IS NOT NULL), " } else { "" }
+            order_sql.push(if ordering=="name" { "name ASC, seq ASC" }
+                else if ordering=="-name" { "name DESC, seq ASC" }
+                else if ordering=="created_at" { "created_at ASC, seq ASC" }
+                else if ordering=="-created_at" { "created_at DESC, seq DESC" }
+                else if ordering=="updated_at" { "updated_at ASC, seq ASC" }
+                else if ordering=="-updated_at" { "updated_at DESC, seq DESC" }
+                else { "created_at DESC, seq DESC" })
+            let row = pg_query(server.pg, """
+                WITH filtered AS (
+                    SELECT *, $doc AS doc FROM dashhog.posthog_customer_account
+                    WHERE team_id=$$1
+                      AND ($$7::boolean OR churned_at IS NULL)
+                      AND ($$8::boolean OR ignored_at IS NULL)
+                      AND ($$6::jsonb='[]'::jsonb OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(tags) t WHERE t = ANY(SELECT value FROM jsonb_array_elements_text($$6::jsonb))))
+                      AND ($$2::text='' OR name ILIKE '%'||$$2::text||'%' OR external_id ILIKE '%'||$$2::text||'%'
+                           OR properties->'known_emails' @> jsonb_build_array($$3::text)
+                           OR properties->'email_domains' @> jsonb_build_array($$4::text)
+                           OR ($$5::text<>'' AND coalesce(properties->>'website_domain','') ILIKE '%'||$$5::text||'%')
+                           OR ($$5::text<>'' AND EXISTS(SELECT 1 FROM jsonb_array_elements_text(coalesce(properties->'email_domains','[]'::jsonb)) d WHERE d ILIKE '%'||$$5::text||'%')))
+                ), numbered AS (
+                    SELECT doc, row_number() OVER (ORDER BY $order_sql) AS rn FROM filtered
+                )
+                SELECT jsonb_build_object('count',(SELECT count(*) FROM filtered),'next',null,'previous',null,
+                    'results',coalesce((SELECT jsonb_agg(doc ORDER BY rn) FROM numbered WHERE rn>$$9::bigint AND rn<=$$9::bigint+$$10::bigint),'[]'::jsonb))::text
+            """, [team.clone(), search.clone(), search_lower.clone(), email_domain.clone(), domain_frag.clone(), tags_json.clone(), include_churned.clone(), include_ignored.clone(), "$offset", "$limit"])?
+            return pg_response(200, row)
+        }
+        if method=="POST" {
+            if req.body.contains("\u{0}") { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            let body = std.json.Value.parse(req.body.clone()) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+            if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            if body.get_view("name") is .None { return customer_account_invalid("This field is required.", "name") }
+            let name_value = customer_account_char(trend_field(body, "name")) ?? return customer_account_invalid("A valid string is required.", "name")
+            let name = name_value.trim().clone()
+            if name.is_empty() { return customer_account_invalid("This field may not be blank.", "name") }
+            if customer_account_char_count(name.clone())>400 { return customer_account_invalid("Ensure this field has no more than 400 characters.", "name") }
+            let ext_text = ""
+            let ext_flag = "false"
+            if body.get_view("external_id") is .Some(_) {
+                let ext_value = trend_field(body, "external_id")
+                if !ext_value.is_null() {
+                    let raw_ext = customer_account_char(ext_value) ?? return customer_account_invalid("A valid string is required.", "external_id")
+                    let trimmed_ext = raw_ext.trim().clone()
+                    if customer_account_char_count(trimmed_ext.clone())>400 { return customer_account_invalid("Ensure this field has no more than 400 characters.", "external_id") }
+                    ext_text = trimmed_ext
+                    ext_flag = "true"
+                }
+            }
+            let props_json = "{}"
+            if body.get_view("properties") is .Some(_) {
+                let (perr, pjson) = customer_account_properties(trend_field(body, "properties"))
+                if !perr.is_empty() { return customer_account_invalid(perr, "properties") }
+                props_json = pjson
+            }
+            let tags_json = "[]"
+            if body.get_view("tags") is .Some(_) {
+                let tags_value = trend_field(body, "tags")
+                if !tags_value.is_array() { return customer_account_invalid("Expected a list of strings.", "tags") }
+                for i in 0..tags_value.len() {
+                    if !(tags_value.at(i) ?? .Null).is_str() { return customer_account_invalid("Expected a list of strings.", "tags") }
+                }
+                tags_json = tags_value.encode()
+            }
+            let cadence = ""
+            if body.get_view("slack_summary_cadence") is .Some(_) {
+                let cad_value = trend_field(body, "slack_summary_cadence")
+                if !cad_value.is_null() {
+                    let cad_text = cad_value.as_str() ?? return customer_account_invalid("Invalid choice.", "slack_summary_cadence")
+                    if cad_text!="daily" && cad_text!="weekly" && cad_text!="monthly" { return customer_account_invalid("Invalid choice.", "slack_summary_cadence") }
+                    cadence = cad_text.clone()
+                }
+            }
+            let churned_text = ""
+            if body.get_view("churned_at") is .Some(_) {
+                let churn_value = trend_field(body, "churned_at")
+                if !churn_value.is_null() {
+                    let churn_raw = churn_value.as_str() ?? return customer_account_invalid("Invalid datetime.", "churned_at")
+                    if !customer_account_datetime_ok(churn_raw.clone()) { return customer_account_invalid("Invalid datetime.", "churned_at") }
+                    churned_text = churn_raw.clone()
+                }
+            }
+            let ignored_text = ""
+            if body.get_view("ignored_at") is .Some(_) {
+                let ign_value = trend_field(body, "ignored_at")
+                if !ign_value.is_null() {
+                    let ign_raw = ign_value.as_str() ?? return customer_account_invalid("Invalid datetime.", "ignored_at")
+                    if !customer_account_datetime_ok(ign_raw.clone()) { return customer_account_invalid("Invalid datetime.", "ignored_at") }
+                    ignored_text = ign_raw.clone()
+                }
+            }
+            if ext_flag=="true" {
+                let dup = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_customer_account WHERE team_id=$$1 AND external_id=$$2 LIMIT 1", [team.clone(), ext_text.clone()])?
+                if !dup.is_empty() { return pg_response(409, "{\"detail\":\"An account with this external_id already exists for this team.\"}") }
+            }
+            let creator = std.text.parse_u64(server.user_id.clone()) ?? 0
+            let created_id = pg_query(server.pg, """
+                INSERT INTO dashhog.posthog_customer_account(team_id,name,external_id,properties,tags,slack_summary_cadence,churned_at,ignored_at,created_by)
+                VALUES($$1,$$2::text,CASE WHEN $$4::boolean THEN $$3::text END,$$5::jsonb,$$6::jsonb,NULLIF($$7::text,''),NULLIF($$8::text,'')::timestamptz,NULLIF($$9::text,'')::timestamptz,NULLIF($$10::text,'0')::bigint)
+                RETURNING id::text
+            """, [team.clone(), name.clone(), ext_text.clone(), ext_flag.clone(), props_json.clone(), tags_json.clone(), cadence.clone(), churned_text.clone(), ignored_text.clone(), "$creator"])?
+            if created_id.is_empty() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_customer_account WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(), created_id.clone()])?
+            return pg_response(201, row)
+        }
+        return customer_account_method_not_allowed(method.clone())
+    }
+
+    // Detail routes: pk is a UUID string; malformed ids answer 404 (views.py:1932 comment).
+    let parsed_pk = std.Uuid.parse(pk.clone()) ?? return pg_response(404, not_found)
+    let pk_uuid = parsed_pk.text()
+    if method=="GET" {
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_customer_account WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(), pk_uuid.clone()])?
+        if row.is_empty() { return pg_response(404, not_found) }
+        return pg_response(200, row)
+    }
+    if method=="PATCH" || method=="PUT" {
+        if req.body.contains("\u{0}") { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        let body = std.json.Value.parse(req.body.clone()) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+        if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        let name_provided = body.get_view("name") is .Some(_)
+        if method=="PUT" && !name_provided { return customer_account_invalid("This field is required.", "name") }
+        let name_text = ""
+        let name_flag = "false"
+        if name_provided {
+            let name_value = customer_account_char(trend_field(body, "name")) ?? return customer_account_invalid("A valid string is required.", "name")
+            let trimmed_name = name_value.trim().clone()
+            if trimmed_name.is_empty() { return customer_account_invalid("This field may not be blank.", "name") }
+            if customer_account_char_count(trimmed_name.clone())>400 { return customer_account_invalid("Ensure this field has no more than 400 characters.", "name") }
+            name_text = trimmed_name
+            name_flag = "true"
+        }
+        let ext_text = ""
+        let ext_flag = "false"
+        let ext_null = "false"
+        if body.get_view("external_id") is .Some(_) {
+            ext_flag = "true"
+            let ext_value = trend_field(body, "external_id")
+            if ext_value.is_null() { ext_null = "true" }
+            else {
+                let raw_ext = customer_account_char(ext_value) ?? return customer_account_invalid("A valid string is required.", "external_id")
+                let trimmed_ext = raw_ext.trim().clone()
+                if customer_account_char_count(trimmed_ext.clone())>400 { return customer_account_invalid("Ensure this field has no more than 400 characters.", "external_id") }
+                ext_text = trimmed_ext
+            }
+        }
+        let props_json = "{}"
+        let props_flag = "false"
+        if body.get_view("properties") is .Some(_) {
+            let (perr, pjson) = customer_account_properties(trend_field(body, "properties"))
+            if !perr.is_empty() { return customer_account_invalid(perr, "properties") }
+            props_json = pjson
+            props_flag = "true"
+        }
+        let tags_json = "[]"
+        let tags_flag = "false"
+        if body.get_view("tags") is .Some(_) {
+            let tags_value = trend_field(body, "tags")
+            if !tags_value.is_array() { return customer_account_invalid("Expected a list of strings.", "tags") }
+            for i in 0..tags_value.len() {
+                if !(tags_value.at(i) ?? .Null).is_str() { return customer_account_invalid("Expected a list of strings.", "tags") }
+            }
+            tags_json = tags_value.encode()
+            tags_flag = "true"
+        }
+        let cadence = ""
+        let cadence_flag = "false"
+        if body.get_view("slack_summary_cadence") is .Some(_) {
+            cadence_flag = "true"
+            let cad_value = trend_field(body, "slack_summary_cadence")
+            if !cad_value.is_null() {
+                let cad_text = cad_value.as_str() ?? return customer_account_invalid("Invalid choice.", "slack_summary_cadence")
+                if cad_text!="daily" && cad_text!="weekly" && cad_text!="monthly" { return customer_account_invalid("Invalid choice.", "slack_summary_cadence") }
+                cadence = cad_text.clone()
+            }
+        }
+        let churned_text = ""
+        let churned_flag = "false"
+        if body.get_view("churned_at") is .Some(_) {
+            churned_flag = "true"
+            let churn_value = trend_field(body, "churned_at")
+            if !churn_value.is_null() {
+                let churn_raw = churn_value.as_str() ?? return customer_account_invalid("Invalid datetime.", "churned_at")
+                if !customer_account_datetime_ok(churn_raw.clone()) { return customer_account_invalid("Invalid datetime.", "churned_at") }
+                churned_text = churn_raw.clone()
+            }
+        }
+        let ignored_text = ""
+        let ignored_flag = "false"
+        if body.get_view("ignored_at") is .Some(_) {
+            ignored_flag = "true"
+            let ign_value = trend_field(body, "ignored_at")
+            if !ign_value.is_null() {
+                let ign_raw = ign_value.as_str() ?? return customer_account_invalid("Invalid datetime.", "ignored_at")
+                if !customer_account_datetime_ok(ign_raw.clone()) { return customer_account_invalid("Invalid datetime.", "ignored_at") }
+                ignored_text = ign_raw.clone()
+            }
+        }
+        let existing = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_customer_account WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(), pk_uuid.clone()])?
+        if existing.is_empty() { return pg_response(404, not_found) }
+        if ext_flag=="true" && ext_null!="true" {
+            let dup = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_customer_account WHERE team_id=$$1 AND external_id=$$2 AND id<>$$3::uuid LIMIT 1", [team.clone(), ext_text.clone(), pk_uuid.clone()])?
+            if !dup.is_empty() { return pg_response(409, "{\"detail\":\"An account with this external_id already exists for this team.\"}") }
+        }
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_customer_account SET
+                name=CASE WHEN $$4::boolean THEN $$3::text ELSE name END,
+                external_id=CASE WHEN $$6::boolean THEN CASE WHEN $$7::boolean THEN NULL ELSE $$5::text END ELSE external_id END,
+                properties=CASE WHEN $$9::boolean THEN $$8::jsonb ELSE properties END,
+                tags=CASE WHEN $$11::boolean THEN $$10::jsonb ELSE tags END,
+                slack_summary_cadence=CASE WHEN $$13::boolean THEN NULLIF($$12::text,'') ELSE slack_summary_cadence END,
+                churned_at=CASE WHEN $$15::boolean THEN NULLIF($$14::text,'')::timestamptz ELSE churned_at END,
+                ignored_at=CASE WHEN $$17::boolean THEN NULLIF($$16::text,'')::timestamptz ELSE ignored_at END,
+                updated_at=now()
+            WHERE team_id=$$1 AND id=$$2::uuid
+            RETURNING $doc
+        """, [team.clone(), pk_uuid.clone(), name_text.clone(), name_flag.clone(), ext_text.clone(), ext_flag.clone(), ext_null.clone(), props_json.clone(), props_flag.clone(), tags_json.clone(), tags_flag.clone(), cadence.clone(), cadence_flag.clone(), churned_text.clone(), churned_flag.clone(), ignored_text.clone(), ignored_flag.clone()])?
+        if row.is_empty() { return pg_response(404, not_found) }
+        return pg_response(200, row)
+    }
+    if method=="DELETE" {
+        let row = pg_query(server.pg, "DELETE FROM dashhog.posthog_customer_account WHERE team_id=$$1 AND id=$$2::uuid RETURNING id::text", [team.clone(), pk_uuid.clone()])?
+        if row.is_empty() { return pg_response(404, not_found) }
+        return pg_response(204, "")
+    }
+    customer_account_method_not_allowed(method.clone())
+}
+
+test "customer account domain normalization" {
+    assert customer_account_domain("https://www.acme.example/about")=="acme.example"
+    assert customer_account_domain("Acme.COM")=="acme.com"
+    assert customer_account_domain("@www.acme.com.")=="acme.com"
+    assert customer_account_domain("acme")==""
+    assert customer_account_domain("not a host")==""
+    assert customer_account_domain("")==""
+}
+
+test "customer account properties validation and normalization" {
+    let (err1, _) = customer_account_properties(std.json.Value.parse(r#"{"unknown_field":"x"}"#) ?? .Null)
+    assert !err1.is_empty()
+    let (err2, _) = customer_account_properties(std.json.Value.parse(r#"{"csm":{"id":1}}"#) ?? .Null)
+    assert !err2.is_empty()
+    let (err3, js3) = customer_account_properties(std.json.Value.parse(r#"{"website_domain":"https://www.acme.example/about","email_domains":["@Acme.com","acme.com",""],"known_emails":["Jane@Acme.com","jane@acme.com"],"stripe_customer_id":"cus_123"}"#) ?? .Null)
+    assert err3.is_empty()
+    let parsed = std.json.Value.parse(js3) ?? .Null
+    assert field(parsed, "website_domain")=="acme.example"
+    assert field(parsed, "stripe_customer_id")=="cus_123"
+    let (err4, _) = customer_account_properties(std.json.Value.parse(r#"{"email_domains":"acme.com"}"#) ?? .Null)
+    assert !err4.is_empty()
+    let (err5, js5) = customer_account_properties(std.json.Value.Null)
+    assert err5.is_empty() && js5=="{}"
+}
+
+test "customer account datetime validation" {
+    assert customer_account_datetime_ok("2026-08-01T12:30:00Z")
+    assert customer_account_datetime_ok("2026-08-01")
+    assert !customer_account_datetime_ok("not-a-date")
+}
