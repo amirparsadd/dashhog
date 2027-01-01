@@ -16,7 +16,10 @@ priv struct DailyPlan {
     priv criteria_op: str = ""
     priv criteria_value: i64 = -1
     // Bounded breakdown subset (see trends_breakdown_spec). "" = no breakdown.
+    // breakdown_type is "event" | "person" | "group" when prop is set; group
+    // plans carry the effective event key "$$group_<index>" as the prop.
     priv breakdown_prop: str = ""
+    priv breakdown_type: str = ""
     priv breakdown_limit: u64 = 25
     priv formulas: Vec<str> = []
     priv formula_names: Vec<str> = []
@@ -45,6 +48,7 @@ priv fn daily_plan(query: std.json.Value, today: i64) -> Option<DailyPlan> {
     let criteria_op = ""
     let criteria_value: i64 = -1
     let breakdown_prop = ""
+    let breakdown_type = ""
     let breakdown_limit: u64 = 25
     let formulas: Vec<str> = []
     let formula_names: Vec<str> = []
@@ -73,6 +77,7 @@ priv fn daily_plan(query: std.json.Value, today: i64) -> Option<DailyPlan> {
         formula_names = parsed_formulas.names
         let spec = trends_breakdown_spec(query) ?? return .None
         breakdown_prop = spec.prop
+        breakdown_type = spec.breakdown_type
         breakdown_limit = spec.limit
     }
     let items = std.json.decode<Vec<std.json.Value>>(trend_field(query, "series").encode()) ?? return .None
@@ -93,7 +98,7 @@ priv fn daily_plan(query: std.json.Value, today: i64) -> Option<DailyPlan> {
     for formula in formulas.clone() {
         if formula_eval(formula, Vec.filled<f64>(items.len(), 0.0)) is .None { return .None }
     }
-    .Some(DailyPlan { first, last, width, series: items, filters, weekdays, sticky, cumulative, names, criteria_op, criteria_value, breakdown_prop, breakdown_limit, formulas, formula_names })
+    .Some(DailyPlan { first, last, width, series: items, filters, weekdays, sticky, cumulative, names, criteria_op, criteria_value, breakdown_prop, breakdown_type, breakdown_limit, formulas, formula_names })
 }
 
 priv fn day_slots(plan: DailyPlan) -> u64 {
@@ -103,59 +108,144 @@ priv fn day_slots(plan: DailyPlan) -> u64 {
 priv struct BreakdownSpec {
     priv prop: str
     priv limit: u64
+    priv breakdown_type: str = ""
+    priv group_index: u64 = 0
 }
 
-// Bounded single-property event breakdown (products/product_analytics/backend/
+// Normalize breakdownType/item.type; "" defaults to "event" (upstream
+// BreakdownFilter.breakdown_type defaults to BreakdownType.EVENT,
+// posthog/schema.py:5706). "cohort" normalizes to itself here and is
+// clean-rejected by the caller (see trends_breakdown_spec).
+priv fn trend_breakdown_kind(raw: str) -> Option<str> {
+    if raw.is_empty() || raw == "event" { return .Some("event") }
+    if raw == "person" { return .Some("person") }
+    if raw == "group" { return .Some("group") }
+    if raw == "cohort" { return .Some("cohort") }
+    .None
+}
+
+// First present integer among key spellings: .Some(.Some(n)) present,
+// .Some(.None) absent everywhere, .None present-but-not-an-integer.
+priv fn trend_breakdown_index(node: std.json.Value, keys: Vec<str>) -> Option<Option<u64>> {
+    for key in keys {
+        let v = trend_field(node, key)
+        if !v.is_null() {
+            let n = v.as_u64() ?? return .None
+            return .Some(.Some(n))
+        }
+    }
+    .Some(.None)
+}
+
+priv fn trend_filter_breakdown_kind(filter: std.json.Value) -> Option<str> {
+    let camel = trend_text(filter, "breakdownType")
+    let kind = trend_breakdown_kind(camel) ?? return .None
+    let snake_raw = trend_text(filter, "breakdown_type")
+    if !snake_raw.is_empty() {
+        let snake = trend_breakdown_kind(snake_raw) ?? return .None
+        if snake != kind && !camel.is_empty() { return .None }
+        return .Some(snake)
+    }
+    .Some(kind)
+}
+
+// Bounded single-property breakdown (products/product_analytics/backend/
 // hogql_queries/trends/breakdown.py, Breakdown._get_breakdown_col_expr +
-// get_replace_null_values_transform): the property value is stringified,
-// truncated to BREAKDOWN_VALUE_MAX_LENGTH=400 (posthog/hogql/constants.py:81)
-// and empty/missing values become BREAKDOWN_NULL_STRING_LABEL
+// get_replace_null_values_transform; utils.py get_properties_chain): the
+// property value is stringified, truncated to
+// BREAKDOWN_VALUE_MAX_LENGTH=400 (posthog/hogql/constants.py:81) and
+// empty/missing values become BREAKDOWN_NULL_STRING_LABEL
 // ($$_posthog_breakdown_null_$$, hogql_queries/utils/breakdowns.py:7).
 // Accepted shapes: breakdownFilter.breakdown (string) or a single-element
-// breakdowns[] {property,type:"event"} (upstream treats len-1 breakdowns as
-// the single-breakdown equivalent, trends_query_runner.py has_breakdown_filter).
-// breakdownType/breakdown_type must be "" or "event"; person/group/cohort/
-// element/hogql/histogram/multi-property breakdowns are explicit rejects.
+// breakdowns[] {property,type} (upstream treats len-1 breakdowns as the
+// single-breakdown equivalent, trends_query_runner.py has_breakdown_filter).
+// Types: "event" (properties chain), "person" (person.properties chain via
+// the persons_mirror join in daily_sql), "group" (the event's $$group_<index>
+// key property). element/hogql/histogram/multi-property are explicit rejects.
+// Cohort breakdowns are a clean reject (.None): upstream evaluates them via
+// the __in_cohort LEFT JOIN (breakdown.py:130-148,214-243), but DashHog has
+// no ClickHouse cohort-membership table/join — cohort.blood membership is
+// PG/plpgsql cohort_match (cohort.blood:44) evaluated per person in
+// Postgres over static uuid[] members / dynamic filters, not expressible as
+// a trends GROUP BY over events_with_people without a new mirror.
 // Limit: upstream BREAKDOWN_VALUES_LIMIT=25 (hogql/constants.py:79) via
 // TrendsQueryBuilder._get_breakdown_limit (trends_query_builder.py:635); a
 // request breakdown_limit/breakdownLimit in 1..=25 overrides, else reject.
-// aggregation_breakdown_index/aggregationBreakdownIndex is not a pinned
-// BreakdownFilter field (posthog/schema.py:5695); accept 0/null, reject rest.
+// Group index spellings: breakdown_group_type_index/breakdownGroupTypeIndex
+// (pinned BreakdownFilter, posthog/schema.py:5700; Breakdown.group_type_index
+// for breakdowns[] items) plus the legacy frontend
+// aggregation_breakdown_index/aggregationBreakdownIndex aliases; conflicting
+// present values reject; an absent index defaults to 0. Event/person plans
+// keep the old rule: a present index must be 0. Group indexes are bounded
+// to 0..=4 (DashHog group type mappings, groups.blood CHECK).
+// Divergence (group): upstream reads arbitrary group properties through the
+// group_N lazy join (property.py group_property_chain, utils.py:41-44), e.g.
+// test_breakdown_by_group_props expects "industry" values; DashHog has no
+// ClickHouse groups mirror (posthog_group is PG-only, groups.blood:17), so
+// this subset exposes the group key itself ($$group_<index> on the event,
+// i.e. upstream $group_key semantics) and the requested property name is
+// not consulted beyond validation.
+// Divergence (person): $virt_* person properties are expression fields on
+// the upstream persons table (utils.py:32-34), not entries in the mirrored
+// PG properties JSON, so they clean-reject here.
 priv fn trends_breakdown_spec(query: std.json.Value) -> Option<BreakdownSpec> {
     let filter = trend_field(query, "breakdownFilter")
-    if filter.is_null() { return .Some(BreakdownSpec { prop: "", limit: 25 }) }
+    if filter.is_null() { return .Some(BreakdownSpec { prop: "", limit: 25, breakdown_type: "", group_index: 0 }) }
     let prop = ""
+    let kind = "event"
+    let item_index: Option<u64> = .None
+    let has_item_index = false
     let multi = trend_field(filter, "breakdowns")
     if !trend_empty(multi) {
         let items: Vec<std.json.Value> = std.json.decode(multi.encode()) ?? return .None
         if items.len() != 1 { return .None }
         let item = items[0].clone()
         prop = trend_text(item, "property")
-        let typ = trend_text(item, "type")
-        if typ != "" && typ != "event" { return .None }
+        let item_kind = trend_breakdown_kind(trend_text(item, "type")) ?? return .None
+        // Cohort membership is not a MultipleBreakdownType upstream either.
+        if item_kind == "cohort" { return .None }
         if !trend_text(filter, "breakdown").is_empty() { return .None }
-        let btype = trend_text(filter, "breakdownType")
-        if btype != "" && btype != "event" { return .None }
-        let btype2 = trend_text(filter, "breakdown_type")
-        if btype2 != "" && btype2 != "event" { return .None }
+        let filter_kind = trend_filter_breakdown_kind(filter) ?? return .None
+        if filter_kind == "event" {
+            kind = item_kind.clone()
+        } else if trend_text(item, "type").is_empty() {
+            kind = filter_kind.clone()
+        } else if filter_kind != item_kind { return .None }
+        // Clean reject: no ClickHouse cohort membership join exists (above).
+        if kind == "cohort" { return .None }
+        let found = trend_breakdown_index(item, ["group_type_index", "groupTypeIndex", "aggregation_breakdown_index", "aggregationBreakdownIndex"]) ?? return .None
+        if found is .Some(idx) {
+            item_index = .Some(idx)
+            has_item_index = true
+        }
     } else if !trend_field(filter, "breakdown").is_null() {
         prop = trend_text(filter, "breakdown")
         // Non-string breakdowns (cohort id lists, numbers) are outside the subset.
         if prop.is_empty() { return .None }
-        let btype = trend_text(filter, "breakdownType")
-        if btype != "" && btype != "event" { return .None }
-        let btype2 = trend_text(filter, "breakdown_type")
-        if btype2 != "" && btype2 != "event" { return .None }
+        kind = trend_filter_breakdown_kind(filter) ?? return .None
+        // Clean reject: no ClickHouse cohort membership join exists (above).
+        if kind == "cohort" { return .None }
     }
-    if prop.is_empty() { return .Some(BreakdownSpec { prop: "", limit: 25 }) }
+    if prop.is_empty() { return .Some(BreakdownSpec { prop: "", limit: 25, breakdown_type: "", group_index: 0 }) }
     if prop.len() > 256 { return .None }
     if trend_field(filter, "breakdown_hide_other_aggregation") == (.Bool { value: true }) { return .None }
     if !trend_field(filter, "breakdown_histogram_bin_count").is_null() { return .None }
     if trend_field(filter, "breakdown_normalize_url") == (.Bool { value: true }) { return .None }
     if trend_field(filter, "breakdown_path_cleaning") == (.Bool { value: true }) { return .None }
-    for key in ["aggregation_breakdown_index", "aggregationBreakdownIndex"] {
-        let agg = trend_field(filter, key)
-        if !agg.is_null() && agg.as_u64() != .Some(0) { return .None }
+    let found_filter = trend_breakdown_index(filter, ["breakdown_group_type_index", "breakdownGroupTypeIndex", "aggregation_breakdown_index", "aggregationBreakdownIndex", "group_type_index", "groupTypeIndex"]) ?? return .None
+    let group_index: u64 = 0
+    if has_item_index && found_filter is .Some(fidx) && fidx != (item_index ?? 0) { return .None }
+    if has_item_index {
+        group_index = item_index ?? 0
+    } else if found_filter is .Some(fidx) {
+        group_index = fidx
+    }
+    if kind == "group" {
+        if group_index > 4 { return .None }
+        prop = "$$group_$group_index"
+    } else {
+        if group_index != 0 { return .None }
+        if kind == "person" && prop.starts_with("$$virt_") { return .None }
     }
     let limit: u64 = 25
     let raw_limit = trend_field(filter, "breakdown_limit")
@@ -164,7 +254,7 @@ priv fn trends_breakdown_spec(query: std.json.Value) -> Option<BreakdownSpec> {
         limit = raw_limit.as_u64() ?? return .None
         if limit == 0 || limit > 25 { return .None }
     }
-    .Some(BreakdownSpec { prop, limit })
+    .Some(BreakdownSpec { prop, limit, breakdown_type: kind.clone(), group_index })
 }
 
 // trends/breakdown.py Breakdown.get_replace_null_values_transform, event branch:
@@ -173,6 +263,23 @@ priv fn trend_breakdown_expr(prop: str) -> str {
     let key = sql_text(prop)
     let nil = sql_text(trend_breakdown_null())
     "ifNull(nullIf(left(JSONExtractString(payload,'properties',$key),400),''),$nil)"
+}
+
+// Person branch (utils.py get_properties_chain "person" -> person.properties):
+// same LEFT JOIN shape as hogql.blood's person join over the deduplicated
+// persons_mirror (identity.blood) on resolved_person_id, and hogql.blood's
+// person-property token shape (deleted tombstones and missing/null tokens
+// read NULL), wrapped in the get_replace_null_values_transform above.
+priv fn trend_person_join() -> str {
+    "LEFT JOIN (SELECT team_id,person_uuid,argMax(properties,version) AS person_properties,argMax(is_deleted,version) AS person_is_deleted FROM persons_mirror GROUP BY team_id,person_uuid) AS pm ON pm.team_id=events_with_people.team_id AND concat('p:',pm.person_uuid)=events_with_people.resolved_person_id"
+}
+
+priv fn trend_person_breakdown_expr(prop: str) -> str {
+    let key = sql_text(prop)
+    let nil = sql_text(trend_breakdown_null())
+    let raw = "JSONExtractRaw(pm.person_properties,$key)"
+    let node = "multiIf(pm.person_is_deleted=1,NULL,$raw IN ('','null'),NULL,JSONType($raw)='String',JSONExtractString($raw),$raw)"
+    "ifNull(nullIf(left(toString($node),400),''),$nil)"
 }
 
 // Only fixed operators and typed integers are interpolated as syntax.
@@ -362,7 +469,10 @@ priv fn daily_sql(plan: DailyPlan, team: str, index: u64, action_clause: str, tz
         let group = trend_field(series, "math_group_type_index").as_u64() ?? 0
         actor = "JSONExtractString(payload,'properties','$$group_$group')"
     }
-    let predicate = "team_id = '$team'"
+    let person_bd = plan.breakdown_type == "person" && !plan.breakdown_prop.is_empty()
+    // The pm join also carries team_id, so qualify the predicate's team
+    // column in the person branch only; event/plain SQL stays identical.
+    let predicate = if person_bd { "events_with_people.team_id = '$team'" } else { "team_id = '$team'" }
     predicate.push(sql_properties(plan.filters))
     if trend_text(series, "kind") == "ActionsNode" {
         predicate.push(action_clause)
@@ -386,12 +496,19 @@ priv fn daily_sql(plan: DailyPlan, team: str, index: u64, action_clause: str, tz
     predicate.push(" AND ($day) BETWEEN $earliest AND $last")
     let bucket = "($day) - ($first)"
     let bd_enabled = !plan.breakdown_prop.is_empty()
-    let bd = if bd_enabled { trend_breakdown_expr(plan.breakdown_prop) } else { "" }
+    let bd = if bd_enabled && person_bd { trend_person_breakdown_expr(plan.breakdown_prop) } else if bd_enabled { trend_breakdown_expr(plan.breakdown_prop) } else { "" }
+    // Person breakdowns read pm.* so every branch (including total, which
+    // otherwise reads plain `events`) sources from the people view + join.
+    // Group plans carry prop="$$group_<index>", so they take the event
+    // branch byte-identically (trend_breakdown_expr over that key).
+    let people_join = if person_bd { " ${trend_person_join()}" } else { "" }
+    let people_source = "events_with_people$people_join"
+    let total_source = if person_bd { people_source.clone() } else { "events" }
     if math.is_empty() || math == "total" {
         if !bd_enabled {
             return "SELECT $index, $bucket AS bucket, count() FROM events WHERE $predicate GROUP BY bucket"
         }
-        return trend_breakdown_wrap(plan, "SELECT $index AS idx, $bucket AS bucket, count() AS cnt, $bd AS bv FROM events WHERE $predicate GROUP BY bucket, bv")
+        return trend_breakdown_wrap(plan, "SELECT $index AS idx, $bucket AS bucket, count() AS cnt, $bd AS bv FROM $total_source WHERE $predicate GROUP BY bucket, bv")
     }
     predicate.push(" AND $actor != ''")
     if plan.cumulative && (math == "dau" || math == "unique_group") {
@@ -399,7 +516,7 @@ priv fn daily_sql(plan: DailyPlan, team: str, index: u64, action_clause: str, tz
             let actors = "SELECT min($bucket) AS bucket FROM events_with_people WHERE $predicate GROUP BY $actor"
             return "SELECT $index, bucket, count() FROM ($actors) GROUP BY bucket"
         }
-        let actors = "SELECT min($bucket) AS bucket, $bd AS bv FROM events_with_people WHERE $predicate GROUP BY $actor, bv"
+        let actors = "SELECT min($bucket) AS bucket, $bd AS bv FROM $people_source WHERE $predicate GROUP BY $actor, bv"
         return trend_breakdown_wrap(plan, "SELECT $index AS idx, bucket, count() AS cnt, bv FROM ($actors) GROUP BY bucket, bv")
     }
     if window > 1 {
@@ -407,12 +524,14 @@ priv fn daily_sql(plan: DailyPlan, team: str, index: u64, action_clause: str, tz
         if !bd_enabled {
             return "SELECT $index, $bucket AS bucket, uniqExact($actor) FROM events_with_people ARRAY JOIN range($window) AS delta WHERE $predicate AND bucket BETWEEN 0 AND ${last - first} GROUP BY bucket"
         }
-        return trend_breakdown_wrap(plan, "SELECT $index AS idx, $bucket AS bucket, uniqExact($actor) AS cnt, $bd AS bv FROM events_with_people ARRAY JOIN range($window) AS delta WHERE $predicate AND bucket BETWEEN 0 AND ${last - first} GROUP BY bucket, bv")
+        // ClickHouse clause order is FROM ... [ARRAY JOIN ...] [JOIN ...],
+        // so the pm join trails the ARRAY JOIN here, unlike people_source.
+        return trend_breakdown_wrap(plan, "SELECT $index AS idx, $bucket AS bucket, uniqExact($actor) AS cnt, $bd AS bv FROM events_with_people ARRAY JOIN range($window) AS delta$people_join WHERE $predicate AND bucket BETWEEN 0 AND ${last - first} GROUP BY bucket, bv")
     }
     if !bd_enabled {
         return "SELECT $index, $bucket AS bucket, uniqExact($actor) FROM events_with_people WHERE $predicate GROUP BY bucket"
     }
-    trend_breakdown_wrap(plan, "SELECT $index AS idx, $bucket AS bucket, uniqExact($actor) AS cnt, $bd AS bv FROM events_with_people WHERE $predicate GROUP BY bucket, bv")
+    trend_breakdown_wrap(plan, "SELECT $index AS idx, $bucket AS bucket, uniqExact($actor) AS cnt, $bd AS bv FROM $people_source WHERE $predicate GROUP BY bucket, bv")
 }
 
 // TrendsQueryBuilder breakdown ranking (trends_query_builder.py:137-258):
@@ -463,7 +582,7 @@ priv fn grouped_counts(server: Server, plan: DailyPlan) -> GroupedCounts needs {
             clauses.push("")
         }
     }
-    let resolved = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names, criteria_op: plan.criteria_op.clone(), criteria_value: plan.criteria_value, breakdown_prop: plan.breakdown_prop.clone(), breakdown_limit: plan.breakdown_limit, formulas: plan.formulas.clone(), formula_names: plan.formula_names.clone() }
+    let resolved = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names, criteria_op: plan.criteria_op.clone(), criteria_value: plan.criteria_value, breakdown_prop: plan.breakdown_prop.clone(), breakdown_type: plan.breakdown_type.clone(), breakdown_limit: plan.breakdown_limit, formulas: plan.formulas.clone(), formula_names: plan.formula_names.clone() }
     let parts: Vec<str> = []
     for index in 0..resolved.series.len() { parts.push(daily_sql(resolved, team, index, clauses[index], server.tz)) }
     let statement = std.text.join(parts, " UNION ALL ")
@@ -541,10 +660,12 @@ priv fn daily_response(plan: DailyPlan, counts: Vec<u64>) -> str {
 
 // WIRING (outside this change's two files): analytics/insights.blood
 // run_insight reconstructs DailyPlan from grouped.names and calls
-// daily_response(plan, grouped.counts), which drops breakdown_prop/formulas
-// (struct defaults) and the breakdown values. It should instead preserve
-// breakdown_prop/breakdown_limit/formulas/formula_names on reconstruction
-// and call daily_response_grouped(plan, grouped).
+// daily_response(plan, grouped.counts), which drops breakdown_prop/
+// breakdown_type/formulas (struct defaults) and the breakdown values. It
+// should instead preserve breakdown_prop/breakdown_type/breakdown_limit/
+// formulas/formula_names on reconstruction and call
+// daily_response_grouped(plan, grouped). Without breakdown_type the person
+// branch would degrade to an event-property lookup in daily_sql.
 // TrendsQueryBuilder._inner_select_query breakdown grouping +
 // trend_breakdown_wrap ranking: top limit-1 values by summed count, the
 // rest merged into the Other sentinel, values hex-encoded for transport.
@@ -570,6 +691,83 @@ test "PostHog breakdown SQL groups and ranks by value" {
     assert daily_sql(plain_plan, "team", 0, "", "UTC").contains("row_number()") == false
 }
 
+// test_trends.py:4369 test_breakdown_by_person_property: values are the
+// person properties ("person1"/"person2"/"person3") for both single
+// (breakdownType "person") and len-1 breakdowns[] ({type:"person"}) shapes;
+// test_breakdown_by_group_props (test_trends.py:9224) drives the group
+// branch shape below (see trends_breakdown_spec for the group-key
+// divergence: upstream "industry" values need the groups lazy join).
+test "PostHog person breakdown SQL joins persons_mirror like HogQL" {
+    let pjoin = "LEFT JOIN (SELECT team_id,person_uuid,argMax(properties,version) AS person_properties,argMax(is_deleted,version) AS person_is_deleted FROM persons_mirror GROUP BY team_id,person_uuid) AS pm ON pm.team_id=events_with_people.team_id AND concat('p:',pm.person_uuid)=events_with_people.resolved_person_id"
+    let query = std.json.Value.parse(r#"{"kind":"TrendsQuery","dateRange":{"date_from":"2020-01-01","date_to":"2020-01-03"},"series":[{"kind":"EventsNode","event":"watched movie","math":"dau"}],"breakdownFilter":{"breakdown":"name","breakdownType":"person"}}"#)?
+    let plan = daily_plan(query, 0) ?? fail std.Malformed { at: 0 }
+    assert plan.breakdown_prop == "name"
+    assert plan.breakdown_type == "person"
+    let dau_sql = daily_sql(plan, "team", 0, "", "UTC")
+    assert dau_sql.contains("FROM events_with_people $pjoin WHERE events_with_people.team_id = 'team'")
+    assert dau_sql.contains("JSONExtractRaw(pm.person_properties,${sql_text("name")})")
+    assert dau_sql.contains("multiIf(pm.person_is_deleted=1,NULL,")
+    assert dau_sql.contains("left(toString(multiIf(pm.person_is_deleted=1")
+    assert dau_sql.contains("GROUP BY bucket, bv")
+    // Total-math branch also sources from the people view + join, not events.
+    let total_query = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"watched movie"}],"breakdownFilter":{"breakdown":"name","breakdown_type":"person"}}"#)?
+    let total_plan = daily_plan(total_query, 0) ?? fail std.Malformed { at: 0 }
+    let total_sql = daily_sql(total_plan, "team", 0, "", "UTC")
+    assert total_sql.contains("FROM events_with_people $pjoin WHERE")
+    assert !total_sql.contains("FROM events WHERE")
+    // Rolling-window branch: ClickHouse wants [ARRAY JOIN] before [JOIN].
+    let window_query = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"watched movie","math":"weekly_active"}],"breakdownFilter":{"breakdown":"name","breakdownType":"person"}}"#)?
+    let window_plan = daily_plan(window_query, 0) ?? fail std.Malformed { at: 0 }
+    let window_sql = daily_sql(window_plan, "team", 0, "", "UTC")
+    assert window_sql.contains("FROM events_with_people ARRAY JOIN range(7) AS delta $pjoin WHERE")
+    assert !window_sql.contains("$pjoin ARRAY JOIN")
+
+    let multi = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"watched movie","math":"dau"}],"breakdownFilter":{"breakdowns":[{"property":"$email","type":"person"}]}}"#)?
+    let multi_plan = daily_plan(multi, 0) ?? fail std.Malformed { at: 0 }
+    assert multi_plan.breakdown_type == "person"
+    assert multi_plan.breakdown_prop == "$$email"
+    assert daily_sql(multi_plan, "team", 0, "", "UTC").contains("persons_mirror")
+
+    // Event breakdowns never touch the mirror (byte-identical legacy shape).
+    let event_query = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"watched movie","math":"dau"}],"breakdownFilter":{"breakdown":"name","breakdownType":"event"}}"#)?
+    let event_plan = daily_plan(event_query, 0) ?? fail std.Malformed { at: 0 }
+    assert event_plan.breakdown_type == "event"
+    assert !daily_sql(event_plan, "team", 0, "", "UTC").contains("persons_mirror")
+}
+
+test "PostHog group breakdown reads the $$group key and cohort rejects" {
+    let query = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"sign up"}],"breakdownFilter":{"breakdown":"industry","breakdownType":"group","breakdown_group_type_index":0}}"#)?
+    let plan = daily_plan(query, 0) ?? fail std.Malformed { at: 0 }
+    assert plan.breakdown_type == "group"
+    assert plan.breakdown_prop == "$$group_0"
+    let sql = daily_sql(plan, "team", 0, "", "UTC")
+    assert sql.contains("JSONExtractString(payload,'properties',${sql_text("$$group_0")})")
+    assert !sql.contains("persons_mirror")
+
+    // Legacy aggregation index alias, absent index (defaults 0), and the
+    // breakdowns[] group_type_index spelling all resolve to the same key.
+    let legacy = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"sign up"}],"breakdownFilter":{"breakdown":"$group_key","breakdownType":"group","aggregation_breakdown_index":1}}"#)?
+    let legacy_plan = daily_plan(legacy, 0) ?? fail std.Malformed { at: 0 }
+    assert legacy_plan.breakdown_prop == "$$group_1"
+    let absent = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"sign up"}],"breakdownFilter":{"breakdown":"industry","breakdownType":"group"}}"#)?
+    assert (daily_plan(absent, 0) ?? fail std.Malformed { at: 0 }).breakdown_prop == "$$group_0"
+    let multi = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"sign up"}],"breakdownFilter":{"breakdowns":[{"property":"industry","type":"group","group_type_index":0}]}}"#)?
+    assert (daily_plan(multi, 0) ?? fail std.Malformed { at: 0 }).breakdown_prop == "$$group_0"
+
+    let out_of_range = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"sign up"}],"breakdownFilter":{"breakdown":"industry","breakdownType":"group","breakdown_group_type_index":5}}"#)?
+    assert daily_plan(out_of_range, 0).is_none()
+    let conflict = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"sign up"}],"breakdownFilter":{"breakdowns":[{"property":"industry","type":"group","group_type_index":0}],"breakdown_group_type_index":1}}"#)?
+    assert daily_plan(conflict, 0).is_none()
+
+    // Cohort: no ClickHouse membership join exists in DashHog (see spec).
+    let cohort_list = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"sign up"}],"breakdownFilter":{"breakdown":[123,"all"],"breakdownType":"cohort"}}"#)?
+    assert daily_plan(cohort_list, 0).is_none()
+    let cohort_single = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"sign up"}],"breakdownFilter":{"breakdown":"123","breakdownType":"cohort"}}"#)?
+    assert daily_plan(cohort_single, 0).is_none()
+    let virt = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"watched movie"}],"breakdownFilter":{"breakdown":"$virt_initial_referring_domain","breakdownType":"person"}}"#)?
+    assert daily_plan(virt, 0).is_none()
+}
+
 // test_trends.py:5248 test_breakdown_filtering_limit expects 25 entries at
 // the default limit; decode enforces the per-series slot cap.
 test "PostHog breakdown decode assigns slots and caps values" {
@@ -586,7 +784,7 @@ test "PostHog breakdown decode assigns slots and caps values" {
 
 priv fn daily_response_grouped(plan: DailyPlan, grouped: GroupedCounts) -> str {
     if plan.sticky { return stickiness_response(plan, grouped.counts) }
-    let resolved = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names: grouped.names.clone(), criteria_op: plan.criteria_op.clone(), criteria_value: plan.criteria_value, breakdown_prop: plan.breakdown_prop.clone(), breakdown_limit: plan.breakdown_limit, formulas: plan.formulas.clone(), formula_names: plan.formula_names.clone() }
+    let resolved = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names: grouped.names.clone(), criteria_op: plan.criteria_op.clone(), criteria_value: plan.criteria_value, breakdown_prop: plan.breakdown_prop.clone(), breakdown_type: plan.breakdown_type.clone(), breakdown_limit: plan.breakdown_limit, formulas: plan.formulas.clone(), formula_names: plan.formula_names.clone() }
     if !resolved.formulas.is_empty() {
         return trends_formula_response(resolved, grouped.counts, grouped.breakdown_values, grouped.breakdown_limit)
     }
