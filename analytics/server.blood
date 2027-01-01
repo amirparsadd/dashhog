@@ -212,6 +212,8 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
         if error_tracking is .Some(res) { return reply(fd, res.status, res.body)? }
         let web_analytics = web_analytics_api(server, req) ?? return reply(fd, 503, "{}")?
         if web_analytics is .Some(res) { return reply(fd, res.status, res.body)? }
+        let alerts = alerts_api(server, req) ?? return reply(fd, 503, "{}")?
+        if alerts is .Some(res) { return reply(fd, res.status, res.body)? }
         let log_entries = logs_api(server, req)
         if log_entries is .Some(res) { return reply(fd, res.status, res.body)? }
     }
@@ -282,6 +284,7 @@ priv fn serve() needs { std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Net, st
     let instance = postgres_bootstrap(pg, token)?
     let _ = pg_seed_owner_password(pg)?
     dashboard_migrate(pg)?
+    alerts_migrate(pg)?
     group_migrate(pg)?
     experiment_migrate(pg)?
     survey_migrate(pg)?
