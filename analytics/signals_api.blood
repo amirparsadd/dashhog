@@ -1,0 +1,129 @@
+namespace dashhog
+
+// Upstream: products/signals/backend/routes.py:75 registers SignalViewSet as
+// `signals` on the projects router, i.e. /api/projects/:id/signals/ (and the
+// environments twin). The viewset (products/signals/backend/views.py:625-650)
+// is a plain ViewSet whose only action is POST emit (detail=False,
+// views.py:629-650), gated on settings.DEBUG, taking EmitSignalSerializer
+// (views.py:616-621: source_product/source_type CharField(max_length=100),
+// description CharField, weight FloatField(default=0.5, 0.0..=1.0), extra
+// DictField default {}) and returning 202 {"status":"ok"}.
+// No upstream model backs a bare `signals` row (the inbox CRUD models are
+// SignalReport et al. under signals/reports/, routes.py:76-90), so the
+// collection/detail CRUD below is the scaffold parity-v1 shape adapted from
+// tooling/port/scaffold/vertical_api.blood against posthog_signal, exactly
+// as the other wave-6 verticals do; POST signals/emit/ is the exact
+// upstream action. Divergences noted in the PR: emit is not DEBUG-gated
+// here (DashHog has no settings.DEBUG equivalent), CRUD list/detail on the
+// bare collection is scaffold parity-v1 (upstream DRF would 405 GET), and
+// all sub-resources are deferred (return .None): signals/reports (+checks,
+// +artefacts), signals/source_configs, signals/config, signals/processing,
+// signals/pull_requests, signals/monitor_pr, signals/usage, signals/spend,
+// signals/source_spend, signals/onboarding, signals/inbox_status,
+// signals/trial, signals/inbox_summary, signals/activity_summary(+_members),
+// signals/anomalies, signals/scout/*, signals/slack_channel_scouts,
+// signals/reviewer_exclusions (routes.py:37-161).
+
+// @migrate
+priv fn signals_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_signal (
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            data jsonb NOT NULL DEFAULT '{}',
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(team_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS signal_team ON posthog_signal(team_id,id);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn signals_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="signals" { return .None }
+    // Deferred sub-resources (reports/checks/artefacts, scout, PR, config,
+    // spend, ...) and any deeper path are not owned here: fall through.
+    if parts.len()>6 { return .None }
+    let pk = if parts.len()==6 { parts[5].clone() } else { "" }
+    let method = req.method
+    let team = "${server.team_id}"
+    let doc = "(data-'id'-'team_id') || jsonb_build_object('id',id,'team_id',team_id,'created_at',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'updated_at',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'))"
+    let not_found = r#"{"detail":"Not found."}"#
+    let bad = r#"{"detail":"Invalid request."}"#
+    let method_not_allowed = r#"{"detail":"Method not allowed."}"#
+    // Exact upstream action: POST signals/emit/ (views.py:629-650).
+    if pk=="emit" {
+        if method!="POST" { return pg_response(405,method_not_allowed) }
+        let body = std.json.Value.parse(req.body) ?? return pg_response(400,bad)
+        if !body.is_object() { return pg_response(400,bad) }
+        let source_product = body.get("source_product") ?? return pg_response(400,bad)
+        let source_type = body.get("source_type") ?? return pg_response(400,bad)
+        let description = body.get("description") ?? return pg_response(400,bad)
+        if !source_product.is_str() || !source_type.is_str() || !description.is_str() { return pg_response(400,bad) }
+        if (source_product.as_str() ?? "").is_empty() || (source_product.as_str() ?? "").len()>100 { return pg_response(400,bad) }
+        if (source_type.as_str() ?? "").is_empty() || (source_type.as_str() ?? "").len()>100 { return pg_response(400,bad) }
+        if (description.as_str() ?? "").is_empty() { return pg_response(400,bad) }
+        if body.get_view("weight") is .Some(_) {
+            let w = trend_field(body,"weight")
+            if !w.is_number() { return pg_response(400,bad) }
+            let n = w.as_f64() ?? return pg_response(400,bad)
+            if n<0.0 || n>1.0 { return pg_response(400,bad) }
+        }
+        if body.get_view("extra") is .Some(_) {
+            if !trend_field(body,"extra").is_object() { return pg_response(400,bad) }
+        }
+        let inserted = pg_query(server.pg, "INSERT INTO dashhog.posthog_signal(team_id,data) VALUES($$1,$$2::jsonb) RETURNING id::text", [team.clone(),body.encode()])?
+        if inserted.is_empty() { return pg_response(400,bad) }
+        return pg_response(202, r#"{"status":"ok"}"#)
+    }
+    if !pk.is_empty() && (std.text.parse_u64(pk) ?? 0)==0 { return .None }
+    if method=="GET" && pk.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit==0 || limit>2147483647 || offset>2147483647 { return pg_response(400,"{}") }
+        let row = pg_query(server.pg, """
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_signal WHERE team_id=$$1),'next',null,'previous',null,
+                'results',coalesce(jsonb_agg($doc ORDER BY id),'[]'))
+            FROM (SELECT *,row_number() OVER (ORDER BY id) rn FROM dashhog.posthog_signal WHERE team_id=$$1) s
+            WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+        """, [team.clone(),"$offset","$limit"])?
+        return pg_response(200,row)
+    }
+    if method=="GET" {
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_signal WHERE team_id=$$1 AND id=$$2::bigint", [team.clone(),pk])?
+        if row.is_empty() { return pg_response(404,not_found) }
+        return pg_response(200,row)
+    }
+    if method=="POST" && pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return pg_response(400,bad)
+        if !body.is_object() { return pg_response(400,bad) }
+        let created_id = pg_query(server.pg, "INSERT INTO dashhog.posthog_signal(team_id,data) VALUES($$1,$$2::jsonb) RETURNING id::text", [team.clone(),body.encode()])?
+        if created_id.is_empty() { return pg_response(400,bad) }
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_signal WHERE team_id=$$1 AND id=$$2::bigint", [team.clone(),created_id])?
+        return pg_response(201,row)
+    }
+    if (method=="PATCH" || method=="PUT") && !pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return pg_response(400,bad)
+        if !body.is_object() { return pg_response(400,bad) }
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_signal SET data=data||$$3::jsonb, updated_at=now()
+            WHERE team_id=$$1 AND id=$$2::bigint
+            RETURNING $doc
+        """, [team.clone(),pk,body.encode()])?
+        if row.is_empty() { return pg_response(404,not_found) }
+        return pg_response(200,row)
+    }
+    if method=="DELETE" && !pk.is_empty() {
+        let row = pg_query(server.pg, "DELETE FROM dashhog.posthog_signal WHERE team_id=$$1 AND id=$$2::bigint RETURNING id::text", [team.clone(),pk])?
+        if row.is_empty() { return pg_response(404,not_found) }
+        return pg_response(204,"")
+    }
+    pg_response(405,method_not_allowed)
+}
