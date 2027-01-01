@@ -1,0 +1,530 @@
+namespace dashhog
+
+// Activity log read surface: parity-v1 list (+ detail read, see divergence
+// note) over stored posthog_activitylog rows. Writers are other verticals'
+// side effects (upstream log_activity() calls, e.g. creating an insight or
+// flag writes a row); this vertical only reads whatever rows exist, exactly
+// like the upstream viewsets read rows seeded by other actions in tests.
+//
+// Upstream registration (posthog/api/rest_router.py at verify/posthog.rev):
+//   :105  projects_router = register(r"projects", ...)
+//   :109-114 projects_router.register(r"activity_log",
+//             advanced_activity_logs.ActivityLogViewSet, "project_activity_log",
+//             ["project_id"])
+//   :115-120 projects_router.register(r"advanced_activity_logs",
+//             advanced_activity_logs.AdvancedActivityLogsViewSet,
+//             "project_advanced_activity_logs", ["project_id"])
+//   :376-381 organizations_router.register(r"advanced_activity_logs",
+//             OrganizationAdvancedActivityLogsViewSet, ...)  -- org route deferred
+// Wire paths: /api/projects/{team_id}/activity_log/ and
+// /api/projects/{team_id}/advanced_activity_logs/ (+ an
+// /api/organizations/{org_id}/advanced_activity_logs/ org variant whose
+// admin-only permission and org-wide queryset are deferred in v1).
+//
+// ViewSets (posthog/api/advanced_activity_logs/viewset.py):
+//   ActivityLogViewSet :427 - GenericViewSet + ListModelMixin ONLY (list).
+//     safely_get_queryset :447-485 filters user/scope/scopes/item_id,
+//     order_by -created_at,-id (activity_log_ordering :60-69), excludes
+//     Loop rows (:72-75) and applies visibility restrictions (deferred).
+//   AdvancedActivityLogsViewSet :704 - ListModelMixin ONLY, plus
+//     @action available_filters (GET, detail=False :861-866) and
+//     @action export (POST, detail=False :868-937, ExportedAsset-backed).
+//     Filters are validated by AdvancedActivityLogFiltersSerializer
+//     (:512-649) and applied by AdvancedActivityLogFilterManager
+//     (posthog/api/advanced_activity_logs/filters.py :112ff).
+//   Serializer fields: ActivityLogSerializer :245-273 (id, user, unread,
+//     team_id, organization_id, was_impersonated, is_system, client,
+//     ip_address, credential_type, credential_id, activity, item_id, scope,
+//     detail, created_at); user is UserBasicSerializer
+//     (posthog/api/shared.py :75-113); credential_id is only customer-
+//     visible for session/personal_api_key/project_secret_key and never
+//     for impersonated rows (viewset.py :230-242, models/utils.py :72-74).
+//   Pagination: ActivityLogPagination :336-367 - StableCursorPagination
+//     (page_size default 100, max 1000 via serializer for advanced, cursor
+//     by default, page-number mode when ?page= present, ordering
+//     -created_at default / created_at ascending, follow=true tail mode
+//     via TailFollowingCursorPagination :296-328, no count in cursor mode).
+//
+// Model: posthog/models/activity_logging/activity_log.py :223-322
+// (UUIDTModel uuid id :83 utils, team_id nullable :288, organization_id
+// :289, user FK :290, was_impersonated/is_system :291-293, client :298,
+// ip_address :300, credential_type/id :304-305, activity :311, item_id
+// :318, scope :320, detail JSON :321, created_at :322; check constraint
+// team-or-organization :226-230). The table below mirrors those columns
+// (db_table posthog_activitylog) so future writers port 1:1.
+//
+// SHARED TABLE OWNERSHIP: a notifications vertical may also want this
+// table (upstream my_notifications reads NotificationViewed bookmarks,
+// not activity rows). As of this branch no posthog_activitylog table
+// exists in analytics/, so this vertical creates it with IF NOT EXISTS
+// using the upstream column names above. If another vertical creates it
+// first, both migrations must keep these exact names/types: this read
+// surface casts/reads id(uuid), team_id, organization_id, user_id,
+// was_impersonated, is_system, client, ip_address(inet), credential_type,
+// credential_id, activity, item_id, scope, detail(jsonb), created_at.
+//
+// Intentional v1 divergences/gaps:
+// - Detail read: upstream registers list-only, so GET .../{id}/ has no
+//   route upstream (404). V1 additionally serves that read (200 row /
+//   404 {"detail":"Not found."}) because the vertical scope asks for a
+//   list/detail read surface over stored rows; no upstream client breaks.
+// - Cursor tokens are DashHog offset tokens ("a<offset>"/"d<offset>"),
+//   not DRF StableCursorPagination base64 tokens; ordering-mismatched or
+//   malformed cursors still 404 and next-link walks cover every row.
+//   previous-link semantics are offset-based (upstream reverses order).
+// - PremiumFeaturePermission AUDIT_LOGS gate (cloud) is not applied;
+//   central DashHog auth (inherited) is the gate, as on other verticals.
+// - Org-level rows (team_id NULL + organization_id) are NOT merged in:
+//   upstream only includes them when team.receive_org_level_activity_logs
+//   is set, a flag with no DashHog column yet. Rows are team-scoped only.
+// - Visibility restrictions (apply_activity_visibility_restrictions,
+//   Canvas/Dashboard v2 row hiding, property-value masking of detail,
+//   safe_detail masked fields) are deferred: stored detail is returned
+//   verbatim. Loop-scope rows ARE excluded (trivial upstream rule).
+// - unread: upstream compares NotificationViewed.last_viewed_activity_date
+//   (absent bookmark => true, viewset.py :280-293). DashHog has no
+//   bookmark table yet, so unread is true for every serialized row.
+// - Advanced filters deferred: detail_filters (validated as a JSON
+//   object, not applied), schema=ocsf/include_values/is_csv_export
+//   serializers (default serializer used), hogql_filter (reserved
+//   upstream too), clients/ip_addresses are applied, team_ids remains
+//   ignored on the project route exactly as upstream documents.
+// - available_filters: static_filters computed from team rows;
+//   detail_fields discovery (field_discovery.py) returns {} in v1.
+// - export action returns 405 in v1 (upstream creates an ExportedAsset
+//   and returns 202; DashHog has no exported-asset table yet).
+// - Lookback retention restriction (get_activity_log_lookback_restriction)
+//   is not applied in v1.
+
+priv fn activitylog_invalid(attr: str, detail: str) -> Option<PgResponse> {
+    let attribute = if attr.is_empty() { "null" } else { std.json.encode(attr) }
+    pg_response(400, "{\"type\":\"validation_error\",\"code\":\"invalid\",\"detail\":${std.json.encode(detail)},\"attr\":$attribute}")
+}
+
+// Normalize a list query param that upstream accepts as repeated keys,
+// a comma-separated value, or a JSON array (JSONTolerantListField) into
+// one comma-joined string. Returns .None on malformed JSON arrays.
+priv fn activitylog_list_param(query: str, name: str) -> Option<str> {
+    let out = ""
+    for pair in query.split("&") {
+        if pair.starts_with("$name=") {
+            let raw = ""
+            std.enc.push_percent_decode(mut raw, pair[name.len()+1..].clone().replace("+"," ")) ?? return .None
+            if raw.starts_with("[") {
+                let parsed = std.json.Value.parse(raw) ?? return .None
+                if !parsed.is_array() { return .None }
+                for i in 0..parsed.len() {
+                    let el = parsed.at(i) ?? .Null
+                    let s = el.as_str() ?? el.encode()
+                    if !s.is_empty() {
+                        if !out.is_empty() { out.push(",") }
+                        out.push(s)
+                    }
+                }
+            } else if !raw.is_empty() {
+                if !out.is_empty() { out.push(",") }
+                out.push(raw)
+            }
+        }
+    }
+    .Some(out)
+}
+
+// Every comma entry must parse as a UUID (filter targets user uuids).
+priv fn activitylog_uuid_list_valid(csv: str) -> bool {
+    if csv.is_empty() { return true }
+    for entry in csv.split(",") {
+        if (try std.Uuid.parse(entry)) is .Err(_) { return false }
+    }
+    true
+}
+
+priv fn activitylog_days_in_month(year: u64, month: u64) -> u64 {
+    if month==2 {
+        if year%400==0 || (year%4==0 && year%100!=0) { return 29 }
+        return 28
+    }
+    if month==4 || month==6 || month==9 || month==11 { return 30 }
+    31
+}
+
+// Accept only ISO-like dates/timestamps DRF DateTimeField would accept, so a
+// bound ::timestamptz cast can never fail into a 503: YYYY-MM-DD with an
+// optional [T ]HH:MM[:SS[.fraction]][Z|+-HH:MM] tail, calendar-valid.
+priv fn activitylog_two_digits(s: str, i: u64) -> Option<u64> {
+    let n = std.text.parse_u64(s[i..i+2].clone()) ?? return .None
+    .Some(n)
+}
+
+priv fn activitylog_datetime_valid(s: str) -> bool {
+    if s.len()<10 { return false }
+    // positions 0-3 year, 4 '-', 5-6 month, 7 '-', 8-9 day
+    if s[4..5]!="-" || s[7..8]!="-" { return false }
+    let year = std.text.parse_u64(s[0..4].clone()) ?? return false
+    let month = activitylog_two_digits(s,5) ?? return false
+    let day = activitylog_two_digits(s,8) ?? return false
+    if month<1 || month>12 || day<1 || day>activitylog_days_in_month(year,month) { return false }
+    if s.len()==10 { return true }
+    let sep = s[10..11].clone()
+    if sep!="T" && sep!="t" && sep!=" " { return false }
+    if s.len()<16 || s[13..14]!=":" { return false }
+    let hour = activitylog_two_digits(s,11) ?? return false
+    let minute = activitylog_two_digits(s,14) ?? return false
+    if hour>23 || minute>59 { return false }
+    let i: u64 = 16
+    if i<s.len() && s[i..i+1]==":" {
+        if i+3>s.len() { return false }
+        let second = activitylog_two_digits(s,i+1) ?? return false
+        if second>60 { return false }
+        i+=3
+        if i<s.len() && s[i..i+1]=="." {
+            i+=1
+            let start = i
+            while i<s.len() {
+                let c = s[i..i+1].clone()
+                if c<"0" || c>"9" { break }
+                i+=1
+            }
+            if i==start { return false }
+        }
+    }
+    if i==s.len() { return true }
+    let tail = s[i..i+1].clone()
+    if tail=="Z" || tail=="z" { return i+1==s.len() }
+    if tail=="+" || tail=="-" {
+        // offset: HH:MM, HHMM, or HH
+        let rest = s.len()-i-1
+        if rest==2 { return (activitylog_two_digits(s,i+1) ?? 99)<=23 }
+        if rest==5 {
+            if s[i+3..i+4]!=":" { return false }
+            let oh = activitylog_two_digits(s,i+1) ?? return false
+            let om = activitylog_two_digits(s,i+4) ?? return false
+            return oh<=23 && om<=59
+        }
+        if rest==4 {
+            let oh = activitylog_two_digits(s,i+1) ?? return false
+            let om = activitylog_two_digits(s,i+3) ?? return false
+            return oh<=23 && om<=59
+        }
+    }
+    false
+}
+
+// IPv4/IPv6-or-wildcard validation mirroring _validate_ip_or_wildcard
+// (viewset.py :492-509): allowed charset, and exact IPv4 octets <= 255.
+priv fn activitylog_ip_valid(csv: str) -> bool {
+    if csv.is_empty() { return true }
+    for entry in csv.split(",") {
+        if entry.is_empty() { return false }
+        for c in entry.chars() {
+            let ok = (c>='0' && c<='9') || (c>='a' && c<='f') || (c>='A' && c<='F') || c==':' || c=='.' || c=='*'
+            if !ok { return false }
+        }
+        if !entry.contains("*") && entry.contains(".") && !entry.contains(":") {
+            let parts = entry.split(".")
+            if parts.len()!=4 { return false }
+            for part in parts {
+                if part.is_empty() || part.len()>3 { return false }
+                let n = std.text.parse_u64(part) ?? return false
+                if n>255 || part!="${n}" { return false }
+            }
+        }
+    }
+    true
+}
+
+// Cursor token: "a<offset>" ascending / "d<offset>" descending. A token
+// minted under the other ordering, or malformed, is .None (upstream 404s).
+priv fn activitylog_cursor_offset(token: str, asc: bool) -> Option<u64> {
+    if token.is_empty() { return .Some(0) }
+    let want = if asc { "a" } else { "d" }
+    if !token.starts_with(want) { return .None }
+    if token.len()<2 { return .None }
+    let n = std.text.parse_u64(token[1..token.len()].clone()) ?? return .None
+    .Some(n)
+}
+
+test "activity list params accept repeated, comma and JSON forms" {
+    assert (activitylog_list_param("scopes=Insight&scopes=FeatureFlag","scopes") ?? "")=="Insight,FeatureFlag"
+    assert (activitylog_list_param("scopes=Insight,Dashboard","scopes") ?? "")=="Insight,Dashboard"
+    assert (activitylog_list_param("scopes=%5B%22Insight%22%2C%22Dashboard%22%5D","scopes") ?? "")=="Insight,Dashboard"
+    assert (activitylog_list_param("users=%5B%22680699%22%5D","users") ?? "")=="680699"
+    assert activitylog_list_param("scopes=%5Bbad","scopes") is .None
+    assert (activitylog_list_param("page=2","scopes") ?? "x")==""
+}
+
+test "activity datetimes are calendar validated before any cast" {
+    assert activitylog_datetime_valid("2026-01-15T10:30:00Z")
+    assert !activitylog_datetime_valid("2026-02-29")
+    assert activitylog_datetime_valid("2024-02-29")
+    assert activitylog_datetime_valid("2026-01-15 10:30:00+03:30")
+    assert activitylog_datetime_valid("2024-02-29T23:59:59.123Z")
+    assert !activitylog_datetime_valid("2026-02-30")
+    assert !activitylog_datetime_valid("2025-02-29")
+    assert !activitylog_datetime_valid("2026-13-01")
+    assert !activitylog_datetime_valid("bad")
+    assert !activitylog_datetime_valid("2026-01-15T25:00:00Z")
+    assert !activitylog_datetime_valid("2026-01-15T10:30:00junk")
+}
+
+test "activity ip, uuid list and cursor helpers" {
+    assert activitylog_ip_valid("203.0.113.*")
+    assert activitylog_ip_valid("10.0.0.1,2001:db8::1")
+    assert !activitylog_ip_valid("999.0.0.1")
+    assert !activitylog_ip_valid("not-an-ip!")
+    assert activitylog_uuid_list_valid("68069966-0000-0000-0000-000000000000")
+    assert !activitylog_uuid_list_valid("not-a-uuid")
+    assert activitylog_cursor_offset("",true)==.Some(0)
+    assert activitylog_cursor_offset("a012",true)==.Some(12)
+    assert activitylog_cursor_offset("d5",false)==.Some(5)
+    assert activitylog_cursor_offset("d5",true) is .None
+    assert activitylog_cursor_offset("x5",false) is .None
+    assert activitylog_cursor_offset("d",false) is .None
+}
+
+// @migrate
+priv fn activity_log_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_activitylog (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            team_id bigint REFERENCES posthog_team ON DELETE CASCADE,
+            organization_id uuid,
+            user_id bigint REFERENCES posthog_user(id) ON DELETE SET NULL,
+            was_impersonated boolean,
+            is_system boolean,
+            client varchar(128),
+            ip_address inet,
+            credential_type varchar(32),
+            credential_id varchar(256),
+            impersonated_by_id bigint,
+            activity varchar(79) NOT NULL,
+            item_id varchar(72),
+            scope varchar(79) NOT NULL,
+            detail jsonb,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            CONSTRAINT activitylog_team_or_org CHECK (team_id IS NOT NULL OR organization_id IS NOT NULL)
+        );
+        CREATE INDEX IF NOT EXISTS activitylog_team_created ON posthog_activitylog(team_id,created_at DESC,id DESC);
+        CREATE INDEX IF NOT EXISTS activitylog_team_scope_item ON posthog_activitylog(team_id,scope,item_id);
+        CREATE INDEX IF NOT EXISTS activitylog_detail_gin ON posthog_activitylog USING gin(detail jsonb_path_ops);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn activity_log_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" { return .None }
+    let advanced = parts[4]=="advanced_activity_logs"
+    if !advanced && parts[4]!="activity_log" { return .None }
+    let resource = parts[4].clone()
+    let family = parts[2].clone()
+    let not_found = r#"{"detail":"Not found."}"#
+    let method = req.method.clone()
+    let read = method=="GET" || method=="HEAD"
+    let head = method=="HEAD"
+    let team = "${server.team_id}"
+
+    // Advanced-only detail=False actions share the {id} path segment.
+    if parts.len()==6 && advanced && parts[5]=="available_filters" {
+        if !read { return pg_response(405, "{\"detail\":\"Method \\\"${std.text.ascii_lower_str(method)}\\\" not allowed.\"}") }
+        let row = pg_query(server.pg, """
+            SELECT jsonb_build_object('static_filters',jsonb_build_object(
+                'users',coalesce((SELECT jsonb_agg(jsonb_build_object('value',uu,'label',label) ORDER BY label,uu)
+                    FROM (SELECT DISTINCT u.uuid::text uu,
+                        CASE WHEN btrim(coalesce(u.first_name,'')||' '||coalesce(u.last_name,''))<>''
+                             THEN btrim(coalesce(u.first_name,'')||' '||coalesce(u.last_name,'')) ELSE u.email END label
+                        FROM dashhog.posthog_activitylog a JOIN dashhog.posthog_user u ON u.id=a.user_id
+                        WHERE a.team_id=$$1 AND a.scope<>'Loop' AND u.uuid IS NOT NULL) s),'[]'),
+                'scopes',coalesce((SELECT jsonb_agg(jsonb_build_object('value',scope) ORDER BY scope)
+                    FROM (SELECT DISTINCT scope FROM dashhog.posthog_activitylog
+                          WHERE team_id=$$1 AND scope<>'Loop' AND coalesce(scope,'')<>'') s),'[]'),
+                'activities',coalesce((SELECT jsonb_agg(jsonb_build_object('value',activity) ORDER BY activity)
+                    FROM (SELECT DISTINCT activity FROM dashhog.posthog_activitylog
+                          WHERE team_id=$$1 AND scope<>'Loop' AND coalesce(activity,'')<>'') s),'[]'),
+                'clients',coalesce((SELECT jsonb_agg(jsonb_build_object('value',client) ORDER BY client)
+                    FROM (SELECT DISTINCT client FROM dashhog.posthog_activitylog
+                          WHERE team_id=$$1 AND scope<>'Loop' AND coalesce(client,'')<>'') s),'[]')),
+                'detail_fields','{}'::jsonb)::text
+        """, [team.clone()])?
+        if row.is_empty() { return pg_response(404, not_found) }
+        return pg_response(200, if head { "" } else { row })
+    }
+    if parts.len()==6 && advanced && parts[5]=="export" {
+        // Upstream POST export is ExportedAsset-backed (202); deferred in v1.
+        return pg_response(405, "{\"detail\":\"Method \\\"${std.text.ascii_lower_str(method)}\\\" not allowed.\"}")
+    }
+    if parts.len()>6 { return pg_response(404, not_found) }
+    let pk = if parts.len()==6 { parts[5].clone() } else { "" }
+
+    let created_ts = "to_char(a.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
+    let doc = "jsonb_build_object('id',a.id::text,'user',CASE WHEN u.id IS NULL THEN null ELSE jsonb_build_object('id',u.id,'uuid',u.uuid,'distinct_id',u.distinct_id,'type','human','first_name',u.first_name,'last_name',u.last_name,'email',u.email,'is_email_verified',u.is_email_verified,'hedgehog_config',null,'role_at_organization',null) END,'unread',true,'team_id',a.team_id,'organization_id',a.organization_id,'was_impersonated',a.was_impersonated,'is_system',a.is_system,'client',a.client,'ip_address',CASE WHEN a.ip_address IS NULL THEN null ELSE host(a.ip_address) END,'credential_type',a.credential_type,'credential_id',CASE WHEN a.credential_type IN ('session','personal_api_key','project_secret_key') AND NOT coalesce(a.was_impersonated,false) AND a.impersonated_by_id IS NULL THEN a.credential_id ELSE null END,'activity',a.activity,'item_id',a.item_id,'scope',a.scope,'detail',a.detail,'created_at',$created_ts)"
+
+    if !pk.is_empty() {
+        if (try std.Uuid.parse(pk)) is .Err(_) { return pg_response(404, not_found) }
+        if !read { return pg_response(405, "{\"detail\":\"Method \\\"${std.text.ascii_lower_str(method)}\\\" not allowed.\"}") }
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_activitylog a LEFT JOIN dashhog.posthog_user u ON u.id=a.user_id WHERE a.team_id=$$1 AND a.id=$$2::uuid AND a.scope<>'Loop'", [team.clone(),pk])?
+        if row.is_empty() { return pg_response(404, not_found) }
+        return pg_response(200, if head { "" } else { row })
+    }
+    if !read { return pg_response(405, "{\"detail\":\"Method \\\"${std.text.ascii_lower_str(method)}\\\" not allowed.\"}") }
+
+    let query = req.query.clone()
+    // --- ordering ---
+    let ordering_q = pg_filter(query,"ordering")
+    let asc = ordering_q=="created_at"
+    if advanced && !ordering_q.is_empty() && ordering_q!="-created_at" && ordering_q!="created_at" {
+        return activitylog_invalid("ordering","\"$ordering_q\" is not a valid choice.")
+    }
+    let order_sql = if asc { "a.created_at ASC,a.id ASC" } else { "a.created_at DESC,a.id DESC" }
+    // --- page_size (advanced serializer: 1..1000 else 400; plain paginator caps) ---
+    let size_raw = pg_filter(query,"page_size")
+    let limit_raw = pg_filter(query,"limit")
+    let size: u64 = 100
+    if !size_raw.is_empty() || !limit_raw.is_empty() {
+        let raw = if !size_raw.is_empty() { size_raw.clone() } else { limit_raw.clone() }
+        let attr = if !size_raw.is_empty() { "page_size" } else { "limit" }
+        let parsed = std.text.parse_u64(raw) ?? return activitylog_invalid(attr,"A valid integer is required.")
+        if parsed==0 {
+            return activitylog_invalid(attr,"Ensure this value is greater than or equal to 1.")
+        }
+        if advanced && parsed>1000 {
+            return activitylog_invalid("page_size","Ensure this value is less than or equal to 1000.")
+        }
+        size = if parsed>1000 { 1000 } else { parsed }
+    }
+    // --- filters (plain activity_log names plus advanced names on both) ---
+    let scope_q = pg_filter(query,"scope")
+    let scopes_q = activitylog_list_param(query,"scopes") ?? return activitylog_invalid("scopes","Invalid list value.")
+    let item_q = pg_filter(query,"item_id")
+    let items_q = activitylog_list_param(query,"item_ids") ?? return activitylog_invalid("item_ids","Invalid list value.")
+    let user_q = pg_filter(query,"user")
+    if !user_q.is_empty() && (try std.Uuid.parse(user_q)) is .Err(_) {
+        return activitylog_invalid("user","Must be a valid UUID.")
+    }
+    let users_q = activitylog_list_param(query,"users") ?? return activitylog_invalid("users","Invalid list value.")
+    if !activitylog_uuid_list_valid(users_q) {
+        return activitylog_invalid("users","Must be a valid UUID.")
+    }
+    let activities_q = activitylog_list_param(query,"activities") ?? return activitylog_invalid("activities","Invalid list value.")
+    let clients_q = activitylog_list_param(query,"clients") ?? return activitylog_invalid("clients","Invalid list value.")
+    let ips_q = activitylog_list_param(query,"ip_addresses") ?? return activitylog_invalid("ip_addresses","Invalid list value.")
+    if !activitylog_ip_valid(ips_q) {
+        return activitylog_invalid("ip_addresses","Invalid IP address format. Use a valid IPv4/IPv6 address or a wildcard like `203.0.113.*`.")
+    }
+    let start_q = pg_filter(query,"start_date")
+    if !start_q.is_empty() && !activitylog_datetime_valid(start_q) {
+        return activitylog_invalid("start_date","Datetime has wrong format.")
+    }
+    let end_q = pg_filter(query,"end_date")
+    if !end_q.is_empty() && !activitylog_datetime_valid(end_q) {
+        return activitylog_invalid("end_date","Datetime has wrong format.")
+    }
+    let search_q = pg_filter(query,"search_text")
+    let impersonated_q = pg_filter(query,"was_impersonated")
+    if !impersonated_q.is_empty() {
+        let low = std.text.ascii_lower_str(impersonated_q)
+        if low=="true" || low=="1" || low=="t" || low=="yes" { impersonated_q="true" }
+        else if low=="false" || low=="0" || low=="f" || low=="no" { impersonated_q="false" }
+        else { return activitylog_invalid("was_impersonated","Must be a valid boolean.") }
+    }
+    let is_system_q = pg_filter(query,"is_system")
+    if !is_system_q.is_empty() {
+        let low = std.text.ascii_lower_str(is_system_q)
+        if low=="true" || low=="1" || low=="t" || low=="yes" { is_system_q="true" }
+        else if low=="false" || low=="0" || low=="f" || low=="no" { is_system_q="false" }
+        else { return activitylog_invalid("is_system","Must be a valid boolean.") }
+    }
+    // detail_filters: validate it parses to an object, but do not apply
+    // it in v1 (see header gaps).
+    let detail_filters_q = pg_filter(query,"detail_filters")
+    if !detail_filters_q.is_empty() {
+        let parsed = std.json.Value.parse(detail_filters_q) ?? return activitylog_invalid("detail_filters","Invalid JSON.")
+        if !parsed.is_object() { return activitylog_invalid("detail_filters","Expected an object.") }
+    }
+    if !pg_filter(query,"schema").is_empty() && pg_filter(query,"schema")!="ocsf" {
+        return activitylog_invalid("schema","\"${pg_filter(query,"schema")}\" is not a valid choice.")
+    }
+
+    let where_sql = "a.team_id=$$1 AND a.scope<>'Loop' AND ($$2='' OR a.scope=$$2) AND ($$3='' OR a.scope=ANY(string_to_array($$3,','))) AND ($$4='' OR a.item_id=$$4) AND ($$5='' OR a.item_id=ANY(string_to_array($$5,','))) AND ($$6='' OR u.uuid::text=$$6) AND ($$7='' OR u.uuid::text=ANY(string_to_array($$7,','))) AND ($$8='' OR a.activity=ANY(string_to_array($$8,','))) AND ($$9='' OR a.client=ANY(string_to_array($$9,','))) AND ($$10='' OR a.created_at>=NULLIF($$10,'')::timestamptz) AND ($$11='' OR a.created_at<=NULLIF($$11,'')::timestamptz) AND ($$12='' OR a.detail::text ILIKE '%'||$$12||'%') AND ($$13='' OR coalesce(a.was_impersonated,false)=($$13='true')) AND ($$14='' OR coalesce(a.is_system,false)=($$14='true')) AND ($$15='' OR (a.ip_address IS NOT NULL AND host(a.ip_address) LIKE ANY (SELECT replace(x,'*','%') FROM unnest(string_to_array($$15,',')) x)))"
+    let filter_args: Vec<str> = [team.clone(),scope_q,scopes_q,item_q,items_q,user_q,users_q,activities_q,clients_q,start_q,end_q,search_q,impersonated_q.clone(),is_system_q.clone(),ips_q]
+
+    // --- pagination mode: numbered page when ?page=, else cursor/offset ---
+    let page_raw = pg_filter(query,"page")
+    let page_mode = !page_raw.is_empty()
+    let page_num: u64 = 1
+    let offset: u64 = 0
+    if page_mode {
+        let parsed = std.text.parse_u64(page_raw) ?? return activitylog_invalid("page","A valid integer is required.")
+        if parsed==0 { return activitylog_invalid("page","Ensure this value is greater than or equal to 1.") }
+        page_num = parsed
+        offset = (parsed-1)*size
+    } else {
+        let cursor_q = pg_filter(query,"cursor")
+        if !cursor_q.is_empty() {
+            offset = activitylog_cursor_offset(cursor_q,asc) ?? return pg_response(404, not_found)
+        } else {
+            let offset_raw = pg_filter(query,"offset")
+            if !offset_raw.is_empty() {
+                offset = std.text.parse_u64(offset_raw) ?? return activitylog_invalid("offset","A valid integer is required.")
+            }
+        }
+    }
+    if offset>9223372036854775807 { return activitylog_invalid("page","Invalid page.") }
+
+    let count_text = pg_query(server.pg, "SELECT count(*)::text FROM dashhog.posthog_activitylog a LEFT JOIN dashhog.posthog_user u ON u.id=a.user_id WHERE $where_sql", filter_args.clone())?
+    let total = std.text.parse_u64(count_text) ?? 0
+    if page_mode && offset>0 && offset>=total {
+        let invalid_page = if total==0 && offset>size { true } else { offset>=total }
+        if invalid_page { return pg_response(404, not_found) }
+    }
+    let page_args = filter_args.clone()
+    page_args.push("${offset}")
+    page_args.push("${size}")
+    let page_row = pg_query(server.pg, """
+        SELECT coalesce(jsonb_agg($doc ORDER BY $order_sql),'[]')::text
+        FROM (SELECT a.id FROM dashhog.posthog_activitylog a
+              LEFT JOIN dashhog.posthog_user u ON u.id=a.user_id
+              WHERE $where_sql ORDER BY $order_sql LIMIT $$17 OFFSET $$16) page
+        JOIN dashhog.posthog_activitylog a ON a.id=page.id
+        LEFT JOIN dashhog.posthog_user u ON u.id=a.user_id
+    """, page_args)?
+    let results = page_row
+    let parsed_row = std.json.Value.parse(results) ?? fail std.Malformed { at: 0 }
+    let returned = if parsed_row.is_array() { parsed_row.len() } else { 0 }
+    let results_json = parsed_row.encode()
+
+    // Preserve current filters in next/previous links (drop pagination keys).
+    let kept = ""
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let key = pair.split("=")[0].clone()
+        if key=="page" || key=="cursor" || key=="offset" || key=="page_size" || key=="limit" { continue }
+        if !kept.is_empty() { kept.push("&") }
+        kept.push(pair)
+    }
+    let joiner = if kept.is_empty() { "" } else { "&" }
+    let next_link = "null"
+    let prev_link = "null"
+    if page_mode {
+        if offset+returned<total { next_link="\"/api/$family/$team/$resource/?${kept}${joiner}page=${page_num+1}&page_size=$size\"" }
+        if page_num>1 { prev_link="\"/api/$family/$team/$resource/?${kept}${joiner}page=${page_num-1}&page_size=$size\"" }
+        let body = "{\"count\":$total,\"next\":$next_link,\"previous\":$prev_link,\"results\":$results_json}"
+        return pg_response(200, if head { "" } else { body })
+    }
+    let cursor_prefix = if asc { "a" } else { "d" }
+    let follow = std.text.ascii_lower_str(pg_filter(query,"follow"))=="true"
+    if offset+returned<total || (follow && asc) {
+        next_link="\"/api/$family/$team/$resource/?${kept}${joiner}cursor=${cursor_prefix}${offset+returned}&page_size=$size\""
+    }
+    if offset>0 {
+        let prev_offset = if offset>size { offset-size } else { 0 }
+        prev_link="\"/api/$family/$team/$resource/?${kept}${joiner}cursor=${cursor_prefix}$prev_offset&page_size=$size\""
+    }
+    let body = "{\"next\":$next_link,\"previous\":$prev_link,\"results\":$results_json}"
+    pg_response(200, if head { "" } else { body })
+}
