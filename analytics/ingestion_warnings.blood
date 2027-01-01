@@ -1,0 +1,284 @@
+namespace dashhog
+
+// posthog/models/ingestion_warnings/sql_v2.py + posthog/api/ingestion_warnings{,_v2}.py.
+// One warnings table; v2 derived dimensions (category/severity/pipeline_step and
+// entity ids) are computed at insert time from the details JSON they carry.
+
+priv fn ingestion_warnings_migrate(db: ClickHouse) needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let _ = sql(db, """
+        CREATE TABLE IF NOT EXISTS ingestion_warnings
+        (
+            team_id Int64,
+            source LowCardinality(String),
+            type LowCardinality(String),
+            details String,
+            timestamp DateTime64(6, 'UTC'),
+            category LowCardinality(String) DEFAULT coalesce(nullIf(JSONExtractString(details, 'category'), ''), 'unknown'),
+            severity LowCardinality(String) DEFAULT coalesce(nullIf(JSONExtractString(details, 'severity'), ''), 'warning'),
+            pipeline_step LowCardinality(String) DEFAULT coalesce(nullIf(JSONExtractString(details, 'pipelineStep'), ''), 'unknown'),
+            event_uuid Nullable(UUID) DEFAULT toUUIDOrNull(JSONExtractString(details, 'eventUuid')),
+            distinct_id Nullable(String) DEFAULT nullIf(JSONExtractString(details, 'distinctId'), ''),
+            group_key Nullable(String) DEFAULT nullIf(JSONExtractString(details, 'groupKey'), ''),
+            person_id Nullable(UUID) DEFAULT toUUIDOrNull(JSONExtractString(details, 'personId'))
+        ) ENGINE = MergeTree ORDER BY (team_id, timestamp)
+    """)?
+}
+
+priv fn warning_ts(raw: str) -> str {
+    let text = raw.replace(" ", "T")
+    if text.contains(".") {
+        let parts = text.split(".")
+        let fraction = parts[1].clone()
+        while fraction.ends_with("0") { fraction = fraction[0..fraction.len() - 1].clone() }
+        if fraction.is_empty() { return "${parts[0]}Z" }
+        return "${parts[0]}.${fraction}Z"
+    }
+    "${text}Z"
+}
+
+priv fn warning_insert(db: ClickHouse, team_id: u64, kind: str, details: str, timestamp: str) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed, std.sys.IoError } {
+    let statement = "INSERT INTO ingestion_warnings(team_id,source,type,details,timestamp) VALUES($team_id,'rust-capture',${sql_text(kind)},${sql_text(details)},parseDateTime64BestEffort(${sql_text(timestamp)},6,'UTC'))"
+    let _ = sql(db, statement)?
+    true
+}
+
+// $$client_ingestion_warning events become warning rows instead of stored
+// events (rust/capture sinks/kafka.rs routing). Returns the filtered NDJSON.
+priv fn ingestion_warning_lines(server: Server, events: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed, std.sys.IoError } {
+    let kept = ""
+    for line in events.lines() {
+        if line.is_empty() { continue }
+        let ev = std.json.Value.parse(line) ?? fail std.Malformed { at: 0 }
+        if field(ev, "event") == "$$$$client_ingestion_warning" {
+            let props = trend_field(ev, "properties")
+            let kind = field(props, "$$warning_type")
+            let kind = if kind.is_empty() { field(props, "type") } else { kind }
+            let kind = if kind.is_empty() { "client_ingestion_warning" } else { kind }
+            let _ = warning_insert(server.db, server.team_id, kind, props.encode(), field(ev, "timestamp"))?
+            continue
+        }
+        kept.push("$line\n")
+    }
+    kept
+}
+
+priv struct WarningRow {
+    priv kind: str
+    priv category: str
+    priv severity: str
+    priv source: str
+    priv pipeline_step: str
+    priv event_uuid: str
+    priv distinct_id: str
+    priv person_id: str
+    priv group_key: str
+    priv details: std.json.Value
+    priv timestamp: str
+}
+
+priv fn warning_rows(server: Server, since_sql: str, until_sql: str, search: str) -> Vec<WarningRow> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed, std.sys.IoError } {
+    let search_sql = sql_text(search)
+    let statement = """
+        SELECT type,category,severity,source,pipeline_step,event_uuid,distinct_id,person_id,group_key,details,timestamp
+        FROM ingestion_warnings
+        WHERE team_id = ${server.team_id} AND timestamp >= $since_sql AND timestamp <= $until_sql
+          AND ($search_sql = '' OR positionUTF8(details,$search_sql) > 0 OR positionUTF8(type,$search_sql) > 0)
+        ORDER BY timestamp DESC LIMIT 10000
+        FORMAT JSONEachRow
+    """
+    let trimmed = statement.trim()
+    let rows = sql(server.db, trimmed)?
+    let parsed: Vec<WarningRow> = []
+    for line in rows.lines() {
+        if line.is_empty() { continue }
+        let row = std.json.Value.parse(line) ?? continue
+        parsed.push(WarningRow {
+            kind: field(row, "type"), category: field(row, "category"), severity: field(row, "severity"),
+            source: field(row, "source"), pipeline_step: field(row, "pipeline_step"),
+            event_uuid: field(row, "event_uuid"), distinct_id: field(row, "distinct_id"),
+            person_id: field(row, "person_id"), group_key: field(row, "group_key"),
+            details: trend_field(row, "details"), timestamp: field(row, "timestamp"),
+        })
+    }
+    parsed
+}
+
+priv fn ingestion_warnings_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } fails { std.Malformed, std.sys.IoError } {
+    let path = req.path.clone()
+    let path = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path }
+    let parts = path.split("/")
+    if parts.len() != 5 || parts[1] != "api" || (parts[2] != "projects" && parts[2] != "environments") || parts[3] != "1" { return .None }
+    let v2 = parts[4] == "ingestion_warnings_v2"
+    if parts[4] != "ingestion_warnings" && !v2 { return .None }
+    if req.method != "GET" { return pg_response(405, "{}") }
+
+    let since_sql = ""
+    let until_sql = "now()"
+    if v2 {
+        let since = pg_filter(req.query, "since")
+        let until = pg_filter(req.query, "until")
+        since_sql = warning_bound(since, "1", "HOUR")
+        until_sql = warning_bound(until, "0", "HOUR")
+    } else {
+        since_sql = "now() - INTERVAL 30 DAY"
+    }
+    let rows = warning_rows(server, since_sql, until_sql, pg_filter(req.query, "q"))?
+
+    if !v2 {
+        return pg_response(200, warning_v1_body(rows))
+    }
+
+    let severity_wanted = pg_filter(req.query, "severity")
+    let category_wanted = pg_filter(req.query, "category")
+    let type_wanted = pg_filter(req.query, "type")
+    let order_by = pg_filter(req.query, "order_by")
+    let limit = std.text.parse_u64(pg_filter(req.query, "limit")) ?? 100
+    let samples = std.text.parse_u64(pg_filter(req.query, "samples")) ?? 5
+    if limit == 0 || limit > 500 || samples == 0 || samples > 50 { return pg_response(400, "{}") }
+    if !order_by.is_empty() && order_by != "count" && order_by != "last_seen" { return pg_response(400, "{}") }
+    if !severity_wanted.is_empty() && severity_wanted != "info" && severity_wanted != "warning" && severity_wanted != "error" { return pg_response(400, "{}") }
+    let hourly = warning_hourly(since_sql, until_sql)
+    pg_response(200, warning_v2_body(rows, WarningFilters { severity: severity_wanted, category: category_wanted, kind: type_wanted, order_by }, limit, samples, hourly))
+}
+
+priv fn warning_bound(value: str, amount: str, unit: str) -> str {
+    if value.is_empty() { return "now() - INTERVAL $amount $unit" }
+    if value.starts_with("-") && (value.ends_with("h") || value.ends_with("d") || value.ends_with("m")) {
+        let digits = value[1..value.len() - 1].clone()
+        let amount_ok = (std.text.parse_u64(digits) ?? 0) > 0 && digits.len() <= 6
+        if amount_ok {
+            let unit_sql = if value.ends_with("d") { "DAY" } else if value.ends_with("m") { "MINUTE" } else { "HOUR" }
+            return "now() - INTERVAL $digits $unit_sql"
+        }
+    }
+    "parseDateTime64BestEffort(${sql_text(value)},6,'UTC')"
+}
+
+priv fn warning_hourly(since_sql: str, until_sql: str) -> bool {
+    // Only the default/short relative windows are hourly upstream (<= 2 days);
+    // absolute bounds fall back to daily unless they parse as short ranges,
+    // which the Blood side cannot cheaply distinguish — daily is the safe default.
+    since_sql.contains("HOUR") || since_sql.contains("MINUTE")
+}
+
+priv fn warning_v1_body(rows: Vec<WarningRow>) -> str {
+    let rendered: Vec<str> = []
+    let seen: Vec<str> = []
+    for row in rows {
+        if seen.contains(row.kind) { continue }
+        seen.push(row.kind.clone())
+        let count: u64 = 0
+        let days: Vec<str> = []
+        let counts: Vec<u64> = []
+        let examples: Vec<str> = []
+        for other in rows {
+            if other.kind != row.kind { continue }
+            count += 1
+            let day = other.timestamp[0..10].clone()
+            let at = days.len()
+            for j in 0..days.len() {
+                if days[j] == day { at = j }
+            }
+            if at == days.len() {
+                days.push(day.clone())
+                counts.push(1)
+            } else {
+                counts[at] += 1
+            }
+            if examples.len() < 50 {
+                examples.push("{\"type\":\"${row.kind}\",\"timestamp\":\"${warning_ts(other.timestamp)}\",\"details\":${other.details.encode()}}")
+            }
+        }
+        let sparkline: Vec<str> = []
+        for i in 0..days.len() {
+            sparkline.push("[${counts[i]},\"${days[i]}\"]")
+        }
+        rendered.push("{\"type\":\"${row.kind}\",\"lastSeen\":\"${warning_ts(row.timestamp)}\",\"sparkline\":[${std.text.join(sparkline, ",")}],\"warnings\":[${std.text.join(examples, ",")}],\"count\":$count}")
+    }
+    "{\"results\":[${std.text.join(rendered, ",")}]}"
+}
+
+priv struct WarningFilters {
+    priv severity: str
+    priv category: str
+    priv kind: str
+    priv order_by: str
+}
+
+priv fn warning_v2_body(rows: Vec<WarningRow>, filters: WarningFilters, limit: u64, samples: u64, hourly: bool) -> str {
+    let severity_wanted = filters.severity.clone()
+    let category_wanted = filters.category.clone()
+    let type_wanted = filters.kind.clone()
+    let order_by = filters.order_by.clone()
+    let keys: Vec<str> = []
+    let rendered: Vec<str> = []
+    for row in rows {
+        if !severity_wanted.is_empty() && row.severity != severity_wanted { continue }
+        if !category_wanted.is_empty() && row.category != category_wanted { continue }
+        if !type_wanted.is_empty() && row.kind != type_wanted { continue }
+        let key = "${row.kind}|${row.category}|${row.severity}"
+        if keys.contains(key) { continue }
+        keys.push(key.clone())
+        let count: u64 = 0
+        let buckets: Vec<str> = []
+        let bucket_counts: Vec<u64> = []
+        let sample_strs: Vec<str> = []
+        for other in rows {
+            if other.kind != row.kind || other.category != row.category || other.severity != row.severity { continue }
+            count += 1
+            let bucket = if hourly { "${other.timestamp[0..13]}:00:00" } else { other.timestamp[0..10].clone() }
+            let at = buckets.len()
+            for j in 0..buckets.len() {
+                if buckets[j] == bucket { at = j }
+            }
+            if at == buckets.len() {
+                buckets.push(bucket.clone())
+                bucket_counts.push(1)
+            } else {
+                bucket_counts[at] += 1
+            }
+            if sample_strs.len() < samples {
+                sample_strs.push("{\"timestamp\":\"${warning_ts(other.timestamp)}\",\"source\":\"${other.source}\",\"pipeline_step\":\"${other.pipeline_step}\",\"event_uuid\":${warning_nullable_uuid(other.event_uuid)},\"distinct_id\":${warning_nullable(other.distinct_id)},\"person_id\":${warning_nullable_uuid(other.person_id)},\"group_key\":${warning_nullable(other.group_key)},\"details\":${other.details.encode()}}")
+            }
+        }
+        let sparkline: Vec<str> = []
+        for i in 0..buckets.len() {
+            sparkline.push("{\"timestamp\":\"${warning_ts(buckets[buckets.len() - 1 - i].clone())}\",\"count\":${bucket_counts[buckets.len() - 1 - i]}}")
+        }
+        rendered.push("{\"type\":\"${row.kind}\",\"category\":\"${row.category}\",\"severity\":\"${row.severity}\",\"count\":$count,\"last_seen\":\"${warning_ts(row.timestamp)}\",\"sparkline\":[${std.text.join(sparkline, ",")}],\"samples\":[${std.text.join(sample_strs, ",")}]}")
+    }
+    if order_by == "last_seen" {
+        rendered = warning_sort_by_last_seen(move rendered)
+    }
+    let trimmed: Vec<str> = []
+    let taken: u64 = 0
+    for i in 0..rendered.len() {
+        if taken < limit {
+            trimmed.push(rendered[i].clone())
+            taken += 1
+        }
+    }
+    "{\"results\":[${std.text.join(trimmed, ",")}]}"
+}
+
+priv fn warning_nullable(value: str) -> str {
+    if value.is_empty() { "null" } else { "\"$value\"" }
+}
+
+priv fn warning_nullable_uuid(value: str) -> str {
+    if value.is_empty() { "null" } else { "\"$value\"" }
+}
+
+priv fn warning_sort_by_last_seen(move rendered: Vec<str>) -> Vec<str> {
+    // Rows arrive timestamp-descending overall, so first-seen order of each
+    // type group (the order keys were collected) is already last_seen order.
+    rendered
+}
+
+test "warning timestamps normalize to RFC3339 UTC" {
+    assert warning_ts("2026-01-01 12:00:00.000000") == "2026-01-01T12:00:00Z"
+    assert warning_ts("2026-01-01 12:00:00.500000") == "2026-01-01T12:00:00.5Z"
+    assert warning_bound("-7d", "1", "HOUR") == "now() - INTERVAL 7 DAY"
+    assert warning_bound("-2h", "1", "HOUR") == "now() - INTERVAL 2 HOUR"
+    assert warning_bound("", "1", "HOUR") == "now() - INTERVAL 1 HOUR"
+}

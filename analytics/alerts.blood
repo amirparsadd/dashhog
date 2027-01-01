@@ -1,0 +1,440 @@
+namespace dashhog
+
+// Alerts vertical, bounded slice. Upstream inventory:
+// - products/alerts/backend/routes.py:6-12 registers AlertViewSet at
+//   projects/alerts (team scoped). products/alerts/backend/facade/api.py is
+//   the internal facade other products use; the HTTP surface is
+//   presentation/views/alert.py AlertSerializer (line 753).
+// - products/alerts/backend/models/alert.py:104-133 Threshold (JSON
+//   configuration; lower>upper invalid, at least one bound required) and
+//   136-182 AlertConfiguration (team+insight FKs, name max 255,
+//   calculation_interval choices lines 155-169 default daily, enabled,
+//   last_checked_at).
+// - posthog/schema_enums.py:165-172 AlertCalculationInterval values
+//   (real_time, every_15_minutes, hourly, daily, weekly, monthly).
+// - posthog/schema.py:2207-2211 bounds: fires below lower / above upper.
+// - products/alerts/backend/evaluation/comparator.py:71-78 breach is
+//   strict (< lower, > upper; equality does not fire) and line 166:
+//   breach if ANY series breaches.
+// - presentation/views/alert.py:2563-2584 destroy calls the model's
+//   perform_destroy: DELETE hard-deletes the alert row (no soft-delete
+//   flag on AlertConfiguration), so this file hard-deletes too.
+// - products/alerts_platform/backend/facade/scheduling.py:138 real-time
+//   cadence is 2 minutes.
+//
+// Bounded divergences from upstream: one alert row folds upstream
+// AlertConfiguration+Threshold into threshold_kind/threshold_value with a
+// single bound (above=upper, below=lower, strict, mirroring comparator
+// lines 71-78); target_type also allows dashboard (upstream alerts sit on
+// insights only); channels is a validated jsonb list of delivery channel
+// names stored for later delivery wiring. Detector configs, percentage /
+// relative conditions, test-delivery, destinations, snooze, checks
+// history and the scheduled evaluator (Celery/Temporal upstream) are out
+// of scope: alert_evaluate/alert_evaluate_value/alert_evaluate_values are
+// the pure decision, dashhog.alert_due / alert_frequency_minutes are the
+// due-row predicates, and neither is
+// wired to a scheduler here. Email/Slack/webhook delivery is NOT
+// implemented; channels are only persisted.
+//
+// Wiring needed (reported, not made in this file per scope):
+//   server.blood scoped_route:  let alerts = alerts_api(server, req) ?? return reply(fd, 503, "{}")?
+//                               if alerts is .Some(res) { return reply(fd, res.status, res.body)? }
+//   server.blood serve():       alerts_migrate(pg)?
+//   (or postgres_migrations.blood: ${alerts_migrations()})
+
+priv fn alert_valid_frequency(freq: str) -> bool {
+    // posthog/schema_enums.py:165-172.
+    freq=="real_time" || freq=="every_15_minutes" || freq=="hourly" || freq=="daily" || freq=="weekly" || freq=="monthly"
+}
+
+priv fn alert_frequency_minutes(freq: str) -> i64 {
+    // Minutes between checks. Real-time is the platform cadence
+    // (scheduling.py:138, REAL_TIME_CADENCE_MINUTES=2); monthly is a
+    // 30-day approximation for this pure helper (the SQL alert_due uses
+    // a calendar month instead).
+    if freq=="real_time" { return 2 }
+    if freq=="every_15_minutes" { return 15 }
+    if freq=="hourly" { return 60 }
+    if freq=="daily" { return 1440 }
+    if freq=="weekly" { return 10080 }
+    if freq=="monthly" { return 43200 }
+    -1
+}
+
+priv fn alert_valid_threshold_kind(kind: str) -> bool {
+    kind=="above" || kind=="below"
+}
+
+priv fn alert_valid_target_type(typ: str) -> bool {
+    typ=="insight" || typ=="dashboard"
+}
+
+priv fn alert_finite_threshold(value: f64) -> bool {
+    // NaN fails value==value; infinities and extremes fail the bounds.
+    value==value && value<1e308 && value>-1e308
+}
+
+priv fn alert_valid_name(name: str) -> bool {
+    // Serializer name is max_length=255 (presentation/views/alert.py:753ff)
+    // and blank names are useless; count chars, not bytes.
+    if name.contains("\u{0}") { return false }
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return false }
+    let chars: u64 = 0
+    for _ in trimmed.chars() { chars+=1 }
+    chars<=255
+}
+
+priv fn alert_valid_channels(channels: std.json.Value) -> bool {
+    // Bounded delivery-channel vocabulary persisted on the row. Delivery
+    // itself (email/Slack/webhook) is out of scope for this slice.
+    if !channels.is_array() || channels.len()>10 { return false }
+    for i in 0..channels.len() {
+        let item = channels.at(i) ?? return false
+        if !item.is_str() { return false }
+        let name = item.as_str() ?? ""
+        if name!="email" && name!="slack" && name!="webhook" { return false }
+    }
+    true
+}
+
+priv fn alert_validate_fields(name: str, kind: str, threshold: f64, target_type: str, frequency: str, channels: std.json.Value) -> bool {
+    alert_valid_name(name) && alert_valid_threshold_kind(kind) && alert_finite_threshold(threshold)
+        && alert_valid_target_type(target_type) && alert_valid_frequency(frequency) && alert_valid_channels(channels)
+}
+
+// Pure threshold decision (comparator.py:71-78): "above" fires only when
+// value is strictly greater than the threshold, "below" only when
+// strictly smaller. Equality never fires; unknown kinds never fire.
+priv fn alert_evaluate(threshold_kind: str, threshold_value: f64, latest_value: f64) -> bool {
+    // Canonical pure evaluator: threshold_kind "above" = upstream upper
+    // bound, "below" = lower bound (comparator.py:71-78 strict breach).
+    alert_evaluate_value(threshold_kind,threshold_value,latest_value)
+}
+
+priv fn alert_evaluate_value(kind: str, threshold: f64, value: f64) -> bool {
+    if value!=value || threshold!=threshold { return false }
+    if kind=="above" { return value>threshold }
+    if kind=="below" { return value<threshold }
+    false
+}
+
+// Any-series-breach (comparator.py:166). Non-numeric / missing values are
+// skipped, mirroring upstream skipping anchors with no value.
+priv fn alert_evaluate_values(kind: str, threshold: f64, values: std.json.Value) -> bool {
+    if !alert_finite_threshold(threshold) || !values.is_array() { return false }
+    for i in 0..values.len() {
+        let item = values.at(i) ?? .Null
+        let value = item.as_f64() ?? continue
+        if alert_evaluate_value(kind,threshold,value) { return true }
+    }
+    false
+}
+
+test "alert frequencies mirror upstream AlertCalculationInterval and cadence minutes" {
+    assert alert_valid_frequency("real_time") && alert_valid_frequency("every_15_minutes")
+    assert alert_valid_frequency("hourly") && alert_valid_frequency("daily")
+    assert alert_valid_frequency("weekly") && alert_valid_frequency("monthly")
+    assert !alert_valid_frequency("fortnightly") && !alert_valid_frequency("") && !alert_valid_frequency("DAILY")
+    assert alert_frequency_minutes("real_time") == 2
+    assert alert_frequency_minutes("every_15_minutes") == 15
+    assert alert_frequency_minutes("hourly") == 60
+    assert alert_frequency_minutes("daily") == 1440
+    assert alert_frequency_minutes("weekly") == 10080
+    assert alert_frequency_minutes("monthly") == 43200
+    assert alert_frequency_minutes("yearly") == -1
+}
+
+test "alert evaluation breaches strictly beyond the threshold like upstream comparator" {
+    // comparator.py:71-78: < lower and > upper fire; equality does not.
+    assert alert_evaluate_value("above",100.0,101.0)
+    assert !alert_evaluate_value("above",100.0,100.0)
+    assert !alert_evaluate_value("above",100.0,99.0)
+    assert alert_evaluate_value("below",100.0,99.0)
+    assert !alert_evaluate_value("below",100.0,100.0)
+    assert !alert_evaluate_value("below",100.0,101.0)
+    assert alert_evaluate_value("above",-5.0,-4.0)
+    assert alert_evaluate_value("below",0.0,-0.5)
+    assert !alert_evaluate_value("between",100.0,101.0)
+    assert !alert_evaluate_value("",100.0,101.0)
+    // Spec-named pure evaluator mirrors the same strict semantics.
+    assert alert_evaluate("above",100.0,101.0) && !alert_evaluate("above",100.0,100.0)
+    assert alert_evaluate("below",100.0,99.0) && !alert_evaluate("below",100.0,100.0)
+}
+
+test "alert evaluation fires if any series breaches and skips missing values" {
+    // comparator.py:166 (ANY series) and its skip of value-less anchors.
+    let breaching = std.json.Value.parse("[1,null,\"x\",200]") ?? .Null
+    assert alert_evaluate_values("above",100.0,breaching)
+    let calm = std.json.Value.parse("[1,2,100]") ?? .Null
+    assert !alert_evaluate_values("above",100.0,calm)
+    assert alert_evaluate_values("below",2.0,calm)
+    assert !alert_evaluate_values("above",100.0,std.json.Value.parse("[]") ?? .Null)
+    assert !alert_evaluate_values("above",100.0,std.json.Value.Null)
+    assert !alert_evaluate_values("above",100.0,std.json.Value.parse("42") ?? .Null)
+}
+
+test "alert field validation rejects bad names kinds frequencies and channels" {
+    let good_channels = std.json.Value.parse(r#"["email","slack"]"#) ?? .Null
+    assert alert_validate_fields("Revenue drops","below",100.0,"insight","daily",good_channels)
+    assert alert_validate_fields("  Revenue drops  ","above",0.0,"dashboard","real_time",std.json.Value.parse("[]") ?? .Null)
+    assert !alert_validate_fields("","below",100.0,"insight","daily",good_channels)
+    assert !alert_validate_fields("   ","below",100.0,"insight","daily",good_channels)
+    assert !alert_validate_fields("Revenue","sideways",100.0,"insight","daily",good_channels)
+    assert !alert_validate_fields("Revenue","below",100.0,"insight","fortnightly",good_channels)
+    assert !alert_validate_fields("Revenue","below",100.0,"notebook","daily",good_channels)
+    assert !alert_validate_fields("Revenue","below",100.0,"insight","daily",std.json.Value.parse(r#"["sms"]"#) ?? .Null)
+    assert !alert_validate_fields("Revenue","below",100.0,"insight","daily",std.json.Value.parse(r#""email""#) ?? .Null)
+    assert !alert_validate_fields("Revenue","below",100.0,"insight","daily",std.json.Value.parse("[1]") ?? .Null)
+    assert alert_finite_threshold(-1e307) && alert_finite_threshold(0.0)
+}
+
+test "alert target ids must be positive integers" {
+    let good = std.json.Value.parse("42") ?? .Null
+    let frac = std.json.Value.parse("1.5") ?? .Null
+    let neg = std.json.Value.parse("-3") ?? .Null
+    let word = std.json.Value.parse(r#""7""#) ?? .Null
+    assert alert_positive_id(good) == 42
+    assert alert_positive_id(word) == 7
+    assert alert_positive_id(frac) == 0
+    assert alert_positive_id(neg) == 0
+    assert alert_positive_id(std.json.Value.Null) == 0
+}
+
+priv fn alert_positive_id(value: std.json.Value) -> u64 {
+    if value.is_number() {
+        let n = value.as_f64() ?? return 0
+        if n!=n || n<=0.0 { return 0 }
+        let whole = n.to_i64()
+        if whole<=0 || whole.to_f64()!=n { return 0 }
+        return whole.to_u64()
+    }
+    if value.is_str() { return std.text.parse_u64((value.as_str() ?? "").trim()) ?? 0 }
+    0
+}
+
+priv fn alerts_migrations() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS dashhog.alert (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        team_id bigint NOT NULL REFERENCES dashhog.posthog_team ON DELETE CASCADE,
+        name varchar(255) NOT NULL,
+        target_type text NOT NULL CHECK (target_type IN ('insight','dashboard')),
+        target_id bigint NOT NULL CHECK (target_id>0),
+        threshold_kind text NOT NULL CHECK (threshold_kind IN ('above','below')),
+        threshold_value double precision NOT NULL,
+        frequency text NOT NULL DEFAULT 'daily'
+            CHECK (frequency IN ('real_time','every_15_minutes','hourly','daily','weekly','monthly')),
+        channels jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(channels)='array'),
+        enabled boolean NOT NULL DEFAULT true,
+        last_evaluated_at timestamptz,
+        created_by bigint REFERENCES dashhog.posthog_user ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS alert_team_target ON dashhog.alert(team_id,target_type,target_id,id DESC);
+    CREATE INDEX IF NOT EXISTS alert_team_due ON dashhog.alert(team_id,enabled,last_evaluated_at);
+    CREATE OR REPLACE FUNCTION dashhog.alert_record(a dashhog.alert) RETURNS jsonb LANGUAGE sql STABLE AS $$record$$
+        SELECT jsonb_build_object('id',a.id,'name',a.name,'target_type',a.target_type,'target_id',a.target_id,
+            'threshold_kind',a.threshold_kind,'threshold_value',a.threshold_value,'frequency',a.frequency,
+            'calculation_interval',a.frequency,'channels',a.channels,'enabled',a.enabled,
+            'last_evaluated_at',a.last_evaluated_at,'created_by',a.created_by,
+            'created_at',a.created_at,'updated_at',a.updated_at)
+    $$record$$;
+    CREATE OR REPLACE FUNCTION dashhog.alert_due(a dashhog.alert, as_of timestamptz) RETURNS boolean
+        LANGUAGE sql STABLE AS $$due$$
+        SELECT a.enabled AND (a.last_evaluated_at IS NULL OR a.last_evaluated_at + CASE a.frequency
+            WHEN 'real_time' THEN interval '2 minutes'
+            WHEN 'every_15_minutes' THEN interval '15 minutes'
+            WHEN 'hourly' THEN interval '1 hour'
+            WHEN 'weekly' THEN interval '7 days'
+            WHEN 'monthly' THEN interval '1 month'
+            ELSE interval '1 day' END <= as_of)
+    $$due$$;
+    """
+}
+
+priv fn alerts_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        ${alerts_migrations()}
+        COMMIT;
+    """, [])?
+}
+
+priv fn alert_fetch_record(pg: Postgres, team: str, id: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    pg_query(pg,"SELECT dashhog.alert_record(a) FROM dashhog.alert a WHERE a.team_id=$$1 AND a.id=$$2",[team.clone(),id.clone()])?
+}
+
+priv fn alert_target_exists(server: Server, team: str, typ: str, target: str) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    // Deleted insights are rejected upstream (presentation/views/alert.py
+    // _reject_deleted_insight); dashboards carry the same deleted flag here.
+    let hit = if typ=="dashboard" {
+        pg_query(server.pg,"SELECT 1 FROM dashhog.posthog_dashboard WHERE team_id=$$1 AND id=$$2 AND NOT deleted",[team.clone(),target.clone()])?
+    } else {
+        pg_query(server.pg,"SELECT 1 FROM dashhog.posthog_insight WHERE team_id=$$1 AND id=$$2 AND NOT deleted",[team.clone(),target.clone()])?
+    }
+    !hit.is_empty()
+}
+
+// GET    /api/projects/1/alerts/            paginated list (search, target_type, target_id, enabled)
+// POST   /api/projects/1/alerts/            create (201)
+// GET    /api/projects/1/alerts/{id}/       retrieve
+// PATCH|PUT /api/projects/1/alerts/{id}/    partial update of the merged row
+// DELETE /api/projects/1/alerts/{id}/       hard delete (upstream destroy), 204
+priv fn alerts_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="alerts" { return .None }
+    let bad = pg_response(400,r#"{"detail":"Invalid alert request."}"#)
+    let missing = pg_response(404,r#"{"detail":"Alert not found."}"#)
+    let method_not_allowed = pg_response(405,r#"{"detail":"Method not allowed."}"#)
+    let team = "${server.team_id}"
+    let id = if parts.len()>5 { parts[5].clone() } else { "" }
+    if parts.len()>6 { return missing }
+    if !id.is_empty() && (std.text.parse_u64(id) ?? return missing)>9223372036854775807 { return missing }
+    if req.body.contains("\u{0}") { return bad }
+    if req.method=="GET" {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit>1000 || offset>9223372036854774807 { return bad }
+        if limit==0 { limit=100 }
+        if !id.is_empty() {
+            let row = alert_fetch_record(server.pg,team,id)?
+            if row.is_empty() { return missing }
+            return pg_response(200,row)
+        }
+        let search = pg_filter(req.query,"search")
+        let target_type = pg_filter(req.query,"target_type")
+        if !target_type.is_empty() && !alert_valid_target_type(target_type) { return bad }
+        let target_id_raw = pg_filter(req.query,"target_id")
+        let target_id = if target_id_raw.is_empty() { target_id_raw } else { "${std.text.parse_u64(target_id_raw) ?? return bad}" }
+        if !target_id.is_empty() && target_id=="0" { return bad }
+        let enabled_raw = pg_filter(req.query,"enabled")
+        let enabled = if enabled_raw.is_empty() { enabled_raw }
+            else if enabled_raw=="true" || enabled_raw=="1" { "t" }
+            else if enabled_raw=="false" || enabled_raw=="0" { "f" }
+            else { return bad }
+        let url = "/api/${parts[2]}/$team/alerts/?"
+        for pair in req.query.split("&") {
+            if !pair.is_empty() && pair!="offset" && !pair.starts_with("offset=") { url.push("$pair&") }
+        }
+        url.push("offset=")
+        let rows = pg_query(server.pg,"""
+            WITH candidates AS (SELECT * FROM dashhog.alert a WHERE a.team_id=$$1
+                AND strpos(lower(a.name),lower($$2))>0
+                AND ($$5='' OR a.target_type=$$5)
+                AND ($$6='' OR a.target_id=nullif($$6,'')::bigint)
+                AND ($$7='' OR a.enabled=($$7='t')))
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM candidates),'next',
+                CASE WHEN (SELECT count(*) FROM candidates)>$$3::bigint+$$4::bigint THEN $$8::text||($$3::bigint+$$4::bigint) END,
+                'previous',CASE WHEN $$4>=$$3 THEN $$8::text||($$4::bigint-$$3::bigint) END,
+                'results',coalesce(jsonb_agg(dashhog.alert_record(c) ORDER BY c.created_at DESC,c.id DESC),'[]'))
+            FROM (SELECT * FROM candidates ORDER BY created_at DESC,id DESC LIMIT $$3 OFFSET $$4) c
+        """,[team.clone(),search.clone(),"$limit","$offset",target_type,target_id,enabled,url])?
+        return pg_response(200,rows)
+    }
+    let create = id.is_empty()
+    if create && req.method!="POST" { return method_not_allowed }
+    if !create && req.method!="PATCH" && req.method!="PUT" && req.method!="DELETE" { return method_not_allowed }
+    if req.method=="DELETE" {
+        // Hard delete: upstream AlertViewSet.destroy -> perform_destroy ->
+        // model delete (presentation/views/alert.py:2563-2584). No row remains.
+        let gone = pg_query(server.pg,"DELETE FROM dashhog.alert WHERE team_id=$$1 AND id=$$2 RETURNING id",[team.clone(),id.clone()])?
+        if gone.is_empty() { return missing }
+        return pg_response(204,"")
+    }
+    let body = std.json.Value.parse(req.body) ?? return bad
+    if !body.is_object() { return bad }
+    if req.body.contains("\\u0000") { return bad }
+    if create {
+        let name = field(body,"name")
+        let kind = field(body,"threshold_kind")
+        let threshold_value = trend_field(body,"threshold_value")
+        let threshold = threshold_value.as_f64() ?? return bad
+        let target_type = field(body,"target_type")
+        let target_id = alert_positive_id(trend_field(body,"target_id"))
+        let frequency_raw = field(body,"frequency")
+        let frequency = if !frequency_raw.is_empty() { frequency_raw } else { field(body,"calculation_interval") }
+        let frequency = if frequency.is_empty() { "daily" } else { frequency }
+        let channels = trend_field(body,"channels")
+        let channels = if body.get_view("channels") is .None { std.json.Value.parse("[]") ?? .Null } else { channels }
+        let enabled = trend_field(body,"enabled").as_bool() ?? true
+        if body.get_view("enabled") is .Some(_) && trend_field(body,"enabled").as_bool() is .None { return bad }
+        if target_id==0 || !alert_validate_fields(name,kind,threshold,target_type,frequency,channels) { return bad }
+        if !alert_target_exists(server,team,target_type,"$target_id")? { return bad }
+        let creator = std.text.parse_u64(server.user_id) ?? 0
+        let new_id = pg_query(server.pg,"""
+            INSERT INTO dashhog.alert(team_id,name,target_type,target_id,threshold_kind,threshold_value,frequency,channels,enabled,created_by)
+            SELECT $$1,$$2,$$3,$$4,$$5,$$6::double precision,$$7,$$8::jsonb,$$9::boolean,
+                (SELECT id FROM dashhog.posthog_user WHERE id=$$10::bigint) RETURNING id
+        """,[team.clone(),name.trim().clone(),target_type.clone(),"$target_id",kind.clone(),threshold_value.encode(),frequency.clone(),channels.encode(),"$enabled","$creator"])?
+        let row = alert_fetch_record(server.pg,team,new_id)?
+        if row.is_empty() { return missing }
+        return pg_response(201,row)
+    }
+    let existing_raw = alert_fetch_record(server.pg,team,id)?
+    if existing_raw.is_empty() { return missing }
+    let existing = std.json.Value.parse(existing_raw) ?? return bad
+    let mut_name = field(existing,"name")
+    if body.get_view("name") is .Some(_) {
+        let value = field(body,"name")
+        if !alert_valid_name(value) { return bad }
+        mut_name=value.trim().clone()
+    }
+    let mut_target_type = field(existing,"target_type")
+    if body.get_view("target_type") is .Some(_) {
+        let value = field(body,"target_type")
+        if !alert_valid_target_type(value) { return bad }
+        mut_target_type=value
+    }
+    let mut_target_id = trend_field(existing,"target_id").as_u64() ?? 0
+    if body.get_view("target_id") is .Some(_) {
+        let value = alert_positive_id(trend_field(body,"target_id"))
+        if value==0 { return bad }
+        mut_target_id=value
+    }
+    let mut_kind = field(existing,"threshold_kind")
+    if body.get_view("threshold_kind") is .Some(_) {
+        let value = field(body,"threshold_kind")
+        if !alert_valid_threshold_kind(value) { return bad }
+        mut_kind=value
+    }
+    let mut_threshold = trend_field(existing,"threshold_value")
+    if body.get_view("threshold_value") is .Some(_) {
+        let value = trend_field(body,"threshold_value")
+        let parsed = value.as_f64() ?? return bad
+        if !alert_finite_threshold(parsed) { return bad }
+        mut_threshold=value
+    }
+    let mut_frequency = field(existing,"frequency")
+    if body.get_view("frequency") is .Some(_) || body.get_view("calculation_interval") is .Some(_) {
+        let value = if body.get_view("frequency") is .Some(_) { field(body,"frequency") } else { field(body,"calculation_interval") }
+        if !alert_valid_frequency(value) { return bad }
+        mut_frequency=value
+    }
+    let mut_channels = trend_field(existing,"channels")
+    if body.get_view("channels") is .Some(_) {
+        let value = trend_field(body,"channels")
+        if !alert_valid_channels(value) { return bad }
+        mut_channels=value
+    }
+    let mut_enabled = trend_field(existing,"enabled").as_bool() ?? true
+    if body.get_view("enabled") is .Some(_) {
+        mut_enabled=trend_field(body,"enabled").as_bool() ?? return bad
+    }
+    if !alert_validate_fields(mut_name.clone(),mut_kind.clone(),mut_threshold.as_f64() ?? return bad,mut_target_type,mut_frequency,mut_channels) { return bad }
+    if !alert_target_exists(server,team,mut_target_type,"$mut_target_id")? { return bad }
+    let changed = pg_query(server.pg,"""
+        UPDATE dashhog.alert SET name=$$3,target_type=$$4,target_id=$$5::bigint,threshold_kind=$$6,
+            threshold_value=$$7::double precision,frequency=$$8,channels=$$9::jsonb,enabled=$$10::boolean,
+            updated_at=now()
+        WHERE team_id=$$1 AND id=$$2 RETURNING id
+    """,[team.clone(),id.clone(),mut_name.clone(),mut_target_type.clone(),"$mut_target_id",mut_kind.clone(),mut_threshold.encode(),mut_frequency.clone(),mut_channels.encode(),"$mut_enabled"])?
+    if changed.is_empty() { return missing }
+    let row = alert_fetch_record(server.pg,team,id)?
+    if row.is_empty() { return missing }
+    pg_response(200,row)
+}

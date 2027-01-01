@@ -109,6 +109,10 @@ priv fn capture(body: str, token: str, engage: bool, mut events: str) -> u64 nee
         let (resolved_id, resolved_props) = cookieless_apply(token, timestamp, event, CookielessFallbacks { ip: "", user_agent: "", host: "" }, distinct_id, properties)
         distinct_id = resolved_id
         properties = resolved_props
+        // Session replay (session_replay.blood): malformed $snapshot chunks
+        // never enter the event stream; valid ones are persisted as ordered
+        // recording chunks by replay_ingest from the staged NDJSON.
+        if event == "$$snapshot" && !replay_snapshot_valid(properties) { continue }
         staged.push(std.json.encode(Captured { event, distinct_id, timestamp, properties, uuid }))
         staged.push("\n")
     }

@@ -4,6 +4,25 @@ namespace dashhog
 // posthog/hogql_queries/serialized_actors.py get_serialized_people.
 priv fn person_api_schema() -> str {
     """
+    -- Mirror of posthog AsyncDeletion for persons (deletion_type=1 Person,
+    -- key=person uuid, team_id a plain int not an FK so rows survive team
+    -- deletion; UNIQUE(type,key) matches the group_type_index IS NULL unique).
+    -- person_edit inserts a row per person when delete_events is set and marks
+    -- it verified immediately: Blood already ran the ClickHouse deletion
+    -- synchronously before calling person_edit, so deletion_status reads
+    -- 'completed' rather than upstream's still-pending async row.
+    CREATE TABLE IF NOT EXISTS dashhog.person_deletion_queue (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        deletion_type smallint NOT NULL DEFAULT 1,
+        team_id bigint NOT NULL,
+        key varchar(400) NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        delete_verified_at timestamptz,
+        UNIQUE (deletion_type,key)
+    );
+    CREATE INDEX IF NOT EXISTS person_deletion_queue_team_created
+        ON dashhog.person_deletion_queue(team_id,created_at DESC,id DESC);
+
     CREATE OR REPLACE FUNCTION dashhog.person_ids(p posthog_person, cap integer) RETURNS text[]
     LANGUAGE sql STABLE SET search_path = dashhog AS $$ids$$
         SELECT ARRAY(SELECT distinct_id FROM posthog_persondistinctid
@@ -57,13 +76,15 @@ priv fn person_api_schema() -> str {
     -- and persons_queued_for_deletion stays 0. Event deletion itself happens in
     -- Blood (ClickHouse is unreachable from SQL); the queued booleans report
     -- that it was requested and matched persons, per test_person.py
-    -- test_bulk_delete_ids/distinct_id/with_keep_person/with_recordings.
-    -- recordings_deleted is a DashHog-only extra: session recordings are not
-    -- ported, so a requested recording deletion deletes nothing (count 0)
-    -- instead of silently dropping the flag.
+    -- test_bulk_delete_ids/distinct_id, :944 test_bulk_delete_with_keep_person,
+    -- :975 test_bulk_delete_with_recordings.
+    -- recordings_deleted is a DashHog-only extra: Blood deletes the session
+    -- recordings synchronously before calling here and threads the PG
+    -- RETURNING count in via data->>'recordings_deleted'.
     DECLARE
         tid bigint; p posthog_person; ids text[]; selected text[]; keep text; did text; new_id bigint;
         affected integer; found_count integer; del_events boolean; del_recordings boolean; keep_person boolean;
+        rec_deleted bigint;
         bad jsonb := '{"detail":"Invalid person request.","status":400}';
     BEGIN
         SELECT id INTO STRICT tid FROM posthog_team WHERE uuid=scope;
@@ -71,11 +92,21 @@ priv fn person_api_schema() -> str {
         del_events := coalesce((data->>'delete_events')::boolean,false);
         del_recordings := coalesce((data->>'delete_recordings')::boolean,false);
         keep_person := coalesce((data->>'keep_person')::boolean,false);
+        rec_deleted := coalesce((data->>'recordings_deleted')::bigint,0);
         IF action='bulk_delete' THEN
             SELECT count(*) INTO found_count FROM posthog_person target WHERE target.team_id=tid AND
                 (target.uuid IN (SELECT value::uuid FROM jsonb_array_elements_text(data->'ids'))
                  OR target.id IN (SELECT person_id FROM posthog_persondistinctid WHERE team_id=tid
                     AND distinct_id IN (SELECT jsonb_array_elements_text(data->'distinct_ids'))));
+            IF del_events THEN
+                INSERT INTO person_deletion_queue(deletion_type,team_id,key,delete_verified_at)
+                SELECT 1,tid,target.uuid::text,now() FROM posthog_person target WHERE target.team_id=tid AND
+                    (target.uuid IN (SELECT value::uuid FROM jsonb_array_elements_text(data->'ids'))
+                     OR target.id IN (SELECT person_id FROM posthog_persondistinctid WHERE team_id=tid
+                        AND distinct_id IN (SELECT jsonb_array_elements_text(data->'distinct_ids'))))
+                ON CONFLICT (deletion_type,key) DO UPDATE
+                    SET team_id=EXCLUDED.team_id,delete_verified_at=now();
+            END IF;
             IF keep_person THEN
                 affected := 0;
             ELSE
@@ -90,7 +121,7 @@ priv fn person_api_schema() -> str {
                 'events_queued_for_deletion',del_events AND found_count>0,
                 'recordings_queued_for_deletion',del_recordings AND found_count>0,
                 'deletion_errors','[]'::jsonb)
-                || CASE WHEN del_recordings THEN jsonb_build_object('recordings_deleted',0) ELSE '{}'::jsonb END;
+                || CASE WHEN del_recordings THEN jsonb_build_object('recordings_deleted',rec_deleted) ELSE '{}'::jsonb END;
         END IF;
         IF ref ~ '^[0-9]+$$' THEN
             SELECT * INTO p FROM posthog_person WHERE team_id=tid AND id=ref::bigint;
@@ -101,6 +132,12 @@ priv fn person_api_schema() -> str {
         IF action='delete' THEN
             -- keep_person (destroy ?keep_person, test_destroy_with_keep_person_param):
             -- event/recording deletion is handled by the caller, profile stays.
+            IF del_events THEN
+                INSERT INTO person_deletion_queue(deletion_type,team_id,key,delete_verified_at)
+                VALUES(1,tid,p.uuid::text,now())
+                ON CONFLICT (deletion_type,key) DO UPDATE
+                    SET team_id=EXCLUDED.team_id,delete_verified_at=now();
+            END IF;
             IF NOT keep_person THEN
                 DELETE FROM posthog_person WHERE team_id=tid AND id=p.id;
             END IF;

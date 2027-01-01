@@ -64,6 +64,14 @@ test "person delete flags accept query presence or body booleans" {
     let body = std.json.Value.parse(r#"{"keep_person":true,"delete_recordings":false}"#) ?? .Null
     assert person_delete_flag("",body,"keep_person") == .Some(true)
     assert person_delete_flag("",body,"delete_recordings") == .Some(false)
+    // keep_person + delete_recordings (upstream test_person.py:975
+    // test_bulk_delete_with_recordings, :944 test_bulk_delete_with_keep_person,
+    // :1205 test_destroy_with_keep_person_param): both flags survive;
+    // person_edit keeps the profile while the Blood-side recording DELETE
+    // below still runs.
+    let combo = std.json.Value.parse(r#"{"keep_person":true,"delete_recordings":true}"#) ?? .Null
+    assert person_delete_flag("",combo,"keep_person") == .Some(true)
+    assert person_delete_flag("",combo,"delete_recordings") == .Some(true)
     let invalid = std.json.Value.parse(r#"{"delete_events":"yes"}"#) ?? .Null
     assert person_delete_flag("",invalid,"delete_events") is .None
 }
@@ -128,6 +136,22 @@ priv fn person_delete_events(server: Server, distinct_ids: Vec<str>) -> Option<(
     .Some(())
 }
 
+// DELETE session recordings for the snapshotted distinct_ids. Chunks cascade
+// via session_recording_chunk.recording_id FK (session_replay.blood). Runs in
+// Blood before person_edit because the profile deletion there cascades away
+// the distinct_id rows the snapshot was taken from; RETURNING count feeds
+// the bulk response's recordings_deleted (threaded through the payload).
+priv fn person_delete_recordings(server: Server, distinct_ids: Vec<str>) -> u64 needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    if distinct_ids.is_empty() { return 0 }
+    let raw = pg_query(server.pg,"""
+        WITH gone AS (DELETE FROM dashhog.session_recording
+            WHERE team_id=$$1::bigint AND distinct_id = ANY(SELECT jsonb_array_elements_text($$2::jsonb))
+            RETURNING 1)
+        SELECT count(*)::text FROM gone
+        """,["${server.team_id}",std.json.encode(distinct_ids)])?
+    std.text.parse_u64(raw) ?? fail std.Malformed { at: 0 }
+}
+
 // The identity.blood view cannot distinguish a tombstone override
 // (person_id='' flushed after profile deletion) from no override at all, so
 // deleted persons resurrect as d:<distinct_id>. Upstream tombstones write a
@@ -154,6 +178,7 @@ priv fn person_write(server: Server, req: Request, id: str, action: str, data: s
     let delete_events = false
     let delete_recordings = false
     let keep_person = false
+    let recordings_deleted: u64 = 0
     if op == "delete" || op == "bulk_delete" || op == "delete_events" || op == "delete_recordings" {
         delete_events = person_delete_flag(req.query,data,"delete_events") ?? return bad
         delete_recordings = person_delete_flag(req.query,data,"delete_recordings") ?? return bad
@@ -165,9 +190,8 @@ priv fn person_write(server: Server, req: Request, id: str, action: str, data: s
             keep_person = true
             op = "delete"
         } else if op == "delete_recordings" {
-            // Deprecated upstream action: queue recording deletion only. No
-            // recording storage is ported, so nothing is deleted and the
-            // profile is kept; bulk_delete reports recordings_deleted=0.
+            // Deprecated upstream action: recording deletion only, profile
+            // kept (same shape as keep_person+delete_recordings below).
             delete_events = false
             delete_recordings = true
             keep_person = true
@@ -178,18 +202,28 @@ priv fn person_write(server: Server, req: Request, id: str, action: str, data: s
             if uuids == (data.get_view("distinct_ids") is .Some(_)) { return bad }
             if !person_strings(trend_field(data,if uuids { "ids" } else { "distinct_ids" }),uuids) { return bad }
         }
-        if delete_events {
-            // Events first: a ClickHouse failure leaves the profile intact and
-            // the request retryable, unlike deleting the profile first.
+        if delete_events || delete_recordings {
+            // Snapshot first (profile deletion cascades distinct_ids away).
+            // Events before recordings: a ClickHouse failure leaves the
+            // profile (and recordings) intact and the request retryable.
+            // keep_person only spares the profile in person_edit; both
+            // deletions still run here, mirroring queue_person_*_deletion
+            // upstream (test_destroy_with_keep_person_param,
+            // test_bulk_delete_with_keep_person).
             let snapshot = person_distinct_snapshot(server,id,data,op == "bulk_delete")?
-            let _ = person_delete_events(server,snapshot)?
+            if delete_events {
+                let _ = person_delete_events(server,snapshot)?
+            }
+            if delete_recordings {
+                recordings_deleted = person_delete_recordings(server,snapshot)?
+            }
         }
         payload = "{"
         if op == "bulk_delete" {
             let key = if data.get_view("ids") is .Some(_) { "ids" } else { "distinct_ids" }
             payload.push("\"$key\":${trend_field(data,key).encode()},")
         }
-        payload.push("\"delete_events\":${if delete_events { "true" } else { "false" }},\"delete_recordings\":${if delete_recordings { "true" } else { "false" }},\"keep_person\":${if keep_person { "true" } else { "false" }}}")
+        payload.push("\"delete_events\":${if delete_events { "true" } else { "false" }},\"delete_recordings\":${if delete_recordings { "true" } else { "false" }},\"keep_person\":${if keep_person { "true" } else { "false" }},\"recordings_deleted\":$recordings_deleted}")
     } else if op == "split" {
         if data.get_view("distinct_ids_to_split") is .Some(items) {
             if !person_strings(items,false) || data.get_view("main_distinct_id") is .Some(_) { return bad }
@@ -232,6 +266,29 @@ priv fn person_write(server: Server, req: Request, id: str, action: str, data: s
     }
     if op == "split" || op == "delete_property" { return pg_response(201,result) }
     pg_response(202,if op == "bulk_delete" { result } else { "" })
+}
+
+// DeletionStatusQueryParamsSerializer (person.py:426-432): status is a choice
+// of pending|completed|all (absent = all), person_uuid must be a UUID. Ports
+// test_person.py:1177 test_deletion_status_rejects_invalid_status and :1182
+// test_deletion_status_rejects_invalid_person_uuid (both expect 400); the
+// pending/completed split itself is the SQL predicate delete_verified_at
+// IS [NOT] NULL in person_api below (AsyncDeletionStatusSerializer.get_status,
+// person.py:412-423).
+priv fn person_deletion_status_valid(status: str, person_uuid: str) -> bool {
+    if !(status.is_empty() || status == "pending" || status == "completed" || status == "all") { return false }
+    if person_uuid.is_empty() { return true }
+    (try std.Uuid.parse(person_uuid)) is .Ok(_)
+}
+
+test "person deletion_status params accept valid filters and reject invalid ones" {
+    assert person_deletion_status_valid("", "")
+    assert person_deletion_status_valid("pending", "")
+    assert person_deletion_status_valid("completed", "")
+    assert person_deletion_status_valid("all", "018f8a2c-1234-7000-8000-000000000001")
+    assert person_deletion_status_valid("pending", "018f8a2c-1234-7000-8000-000000000001")
+    assert !person_deletion_status_valid("invalid", "")
+    assert !person_deletion_status_valid("pending", "not-a-uuid")
 }
 
 // The caller authenticates and normalizes project paths. Rebuild pagination
@@ -294,6 +351,51 @@ priv fn person_api(server: Server, req: Request) -> Option<PgResponse> needs { s
                 GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 100
             ) v
             """,[team.clone(),pg_filter(req.query,"key"),pg_filter(req.query,"value")])?
+        return pg_response(200,result)
+    }
+    if detail && key == "deletion_status" {
+        // PersonViewSet.deletion_status (person.py:1322, detail=False,
+        // person:read): lists AsyncDeletion rows for this team, newest first,
+        // DRF paginated (DeletionStatusPagination person.py:435-437,
+        // default_limit=100, max 1000). Rows are
+        // written by person_edit when delete_events ran (see person_schema).
+        if req.method != "GET" { return denied }
+        let status_filter = pg_filter(req.query,"status")
+        let person_uuid = pg_filter(req.query,"person_uuid")
+        if !person_deletion_status_valid(status_filter,person_uuid) { return bad }
+        let limit: u64 = 100
+        let offset: u64 = 0
+        if person_has(req.query,"limit") { limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? return bad }
+        if person_has(req.query,"offset") { offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? return bad }
+        if offset > 9223372036854774807 { return bad }
+        if limit == 0 { limit = 100 }
+        if limit > 1000 { limit = 1000 }
+        let filter = if status_filter.is_empty() { "all" } else { status_filter.clone() }
+        let uuid_filter = if person_uuid.is_empty() { "" } else { (std.Uuid.parse(person_uuid) ?? return bad).text() }
+        let base = if legacy { "/api/person/deletion_status" } else { "/api/${parts[2]}/${server.team_id}/deletion_status" }
+        let url = "$base/?"
+        for pair in req.query.split("&") {
+            if !pair.is_empty() && pair != "offset" && !pair.starts_with("offset=") { url.push("$pair&") }
+        }
+        url.push("offset=")
+        let result = pg_query(server.pg,"""
+            WITH filtered AS (
+                SELECT q.* FROM dashhog.person_deletion_queue q
+                WHERE q.team_id=(SELECT t.id FROM dashhog.posthog_team t WHERE t.uuid=$$1)
+                    AND q.deletion_type=1
+                    AND ($$3='' OR q.key=$$3)
+                    AND ($$2='all' OR ($$2='pending' AND q.delete_verified_at IS NULL)
+                        OR ($$2='completed' AND q.delete_verified_at IS NOT NULL))
+            ), page AS (
+                SELECT * FROM filtered ORDER BY created_at DESC,id DESC LIMIT $$4 OFFSET $$5
+            )
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM filtered),
+                'next',CASE WHEN (SELECT count(*) FROM filtered)>$$5::bigint+$$4::bigint THEN $$6::text||($$5::bigint+$$4::bigint) END,
+                'previous',CASE WHEN $$5::bigint>=$$4::bigint THEN $$6||($$5::bigint-$$4::bigint) END,
+                'results',coalesce((SELECT jsonb_agg(jsonb_build_object('person_uuid',q.key,'created_at',q.created_at,
+                    'status',CASE WHEN q.delete_verified_at IS NULL THEN 'pending' ELSE 'completed' END,
+                    'delete_verified_at',q.delete_verified_at) ORDER BY q.created_at DESC,q.id DESC) FROM page q),'[]'::jsonb))::text
+            """,[team.clone(),filter,uuid_filter,"$limit","$offset",url])?
         return pg_response(200,result)
     }
     let collection = detail && (key == "batch_by_distinct_ids" || key == "batch_by_uuids" || key == "bulk_delete")

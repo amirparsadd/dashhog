@@ -202,8 +202,20 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
         if property_definition is .Some(res) { return reply(fd, res.status, res.body)? }
         let tags = tag_definition_api(server, req) ?? return reply(fd, 503, "{}")?
         if tags is .Some(res) { return reply(fd, res.status, res.body)? }
+        let warnings = ingestion_warnings_api(server, req) ?? return reply(fd, 503, "{}")?
+        if warnings is .Some(res) { return reply(fd, res.status, res.body)? }
         let dashboard = dashboard_api(server, req) ?? return reply(fd, 503, "{}")?
         if dashboard is .Some(res) { return reply(fd, res.status, res.body)? }
+        let session_replay = session_replay_api(server, req) ?? return reply(fd, 503, "{}")?
+        if session_replay is .Some(res) { return reply(fd, res.status, res.body)? }
+        let error_tracking = error_tracking_api(server, req) ?? return reply(fd, 503, "{}")?
+        if error_tracking is .Some(res) { return reply(fd, res.status, res.body)? }
+        let web_analytics = web_analytics_api(server, req) ?? return reply(fd, 503, "{}")?
+        if web_analytics is .Some(res) { return reply(fd, res.status, res.body)? }
+        let alerts = alerts_api(server, req) ?? return reply(fd, 503, "{}")?
+        if alerts is .Some(res) { return reply(fd, res.status, res.body)? }
+        let log_entries = logs_api(server, req)
+        if log_entries is .Some(res) { return reply(fd, res.status, res.body)? }
     }
     if req.method == "GET" {
         if path == "/_health" { return reply(fd, 200, "{\"status\":\"ok\"}")? }
@@ -272,6 +284,7 @@ priv fn serve() needs { std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Net, st
     let instance = postgres_bootstrap(pg, token)?
     let _ = pg_seed_owner_password(pg)?
     dashboard_migrate(pg)?
+    alerts_migrate(pg)?
     group_migrate(pg)?
     experiment_migrate(pg)?
     survey_migrate(pg)?
@@ -281,6 +294,7 @@ priv fn serve() needs { std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Net, st
     let db = clickhouse_config()?
     let _ = sql(db, "CREATE TABLE IF NOT EXISTS events (team_id UUID, payload String) ENGINE = MergeTree ORDER BY team_id")?
     identity_migrate(db)?
+    ingestion_warnings_migrate(db)?
     let redis = redis_config()
     let kafka = kafka_config()?
     let server = Server { port: port.clone(), db, pg, redis, kafka, admin, token, web, instance }

@@ -1,0 +1,767 @@
+namespace dashhog
+
+// products/logs/backend at verify/posthog.rev (91bf421c...).
+//
+// Upstream inventory (pinned):
+// - Ingestion is NOT events: OTLP log records enter via the nodejs logs pipeline
+//   (nodejs/src/logs/log-record-avro.ts:78 LogRecord {uuid, trace_id, span_id,
+//   timestamp, observed_timestamp, body, severity_text, severity_number,
+//   service_name, resource_attributes, instrumentation_scope, event_name,
+//   attributes}) over Kafka into the dedicated ClickHouse `logs` table
+//   (products/logs/backend/schema.sql:3). Severity numbers follow OTel bands;
+//   internal_logs_producer.py:29 SEVERITY_NUMBERS={debug:5,info:9,warn:13,error:17}.
+// - Read API is LogsViewSet (presentation/views/api.py:1519, routes.py:11
+//   `logs` under projects): there is NO GET list and NO retrieve. The frontend
+//   (logsViewerDataLogic.ts fetchLogs) POSTs {query,trigger} to
+//   /api/projects/:id/logs/query/ (api.py:1667) with dateRange, severityLevels
+//   (trace|debug|info|warn|error|fatal), serviceNames, orderBy, searchTerm,
+//   filterGroup, limit (api.py:372-373 default 1000, max 2000), after
+//   (base64 {timestamp,uuid} cursor). Response serializer (_LogsQueryResponse-
+//   Serializer api.py:828): {query, results, hasMore, nextCursor,
+//   maxExportableLogs=10000, columns}; entries (_LogEntrySerializer api.py:784):
+//   {uuid,timestamp,observed_timestamp,body,severity_text,severity_number,level,
+//   trace_id,span_id,attributes,resource_attributes,event_name,
+//   instrumentation_scope,resource_fingerprint,live_logs_checkpoint}.
+//   Runner (logs_query_runner.py): searchTerm is an ICONTAINS on body (:461,
+//   ilike_pattern :66 escapes %/_), severityLevels -> `severity_text IN (...)`
+//   (:472), trace_id filters accept hex and are normalised to the stored form
+//   (:72-91), default date_from="-1h" (api.py:1631). Aux actions: count (:1910,
+//   returns {count}), has_logs GET (:2356, returns {hasLogs}), sparkline,
+//   facet_values (FACET_FIELDS={severity_text,service_name},
+//   log_facet_values_query_runner.py), attributes/values, patterns, services,
+//   group-by, context, alerts/sampling/retention/metric_rules/views (separate
+//   viewsets in routes.py) and the Loki proxy (loki_api.py, snuffle).
+//
+// DashHog adaptation (this file): no `logs` table and no OTLP capture hook, so
+// log lines are read from the existing `events` ClickHouse table. Assumed
+// captured-event shape (via the existing /batch/ + /capture pipeline):
+//   event = "$$log" (or "log"), or any event carrying a $log/$log_body property
+//   properties = {
+//     $log_body | body | message | $message | log_body | $log.body | $log.message,
+//     $log_severity | severity_text | severity_level | level | severity |
+//       $severity | log_level | $log.level | $log.severity      (preferred order)
+//     severity_number | $log_severity_number | $log.severity_number (OTel bands)
+//     trace_id | $trace_id | traceId,  span_id | $span_id | spanId,
+//     service_name | $service_name | service | service.name |
+//       resource_attributes["service.name"],
+//     resource_attributes?, instrumentation_scope?, event_name?, observed_timestamp?,
+//     ...remaining properties become `attributes` (reserved keys stripped)
+//   }
+// Divergence: upstream OTLP records never appear as events, so `$log` events
+// captured through /batch/ are a DashHog-only ingestion alias; a capture hook
+// translating OTLP -> $log events is wiring work for the orchestrator, not done
+// here. Loki/LogQL proxy, natural-language query, sparkline, facets, patterns,
+// alerts, sampling/retention rules, person/session scopes and customColumns
+// are explicitly out of scope (unsupported inputs return 400 instead of being
+// silently ignored).
+
+priv struct LogsPlan {
+    priv statement: str
+    priv limit: u64
+    priv order_by: str
+    priv exclude_attributes: bool
+}
+
+priv struct LogsFilters {
+    priv severity: Vec<str>
+    priv services: Vec<str>
+    priv search: str
+    priv trace_id: str
+    priv span_id: str
+    priv uuid: str
+    priv date_from: str
+    priv date_to: str
+    priv order_by: str
+    priv limit: u64
+    priv offset: u64
+    priv after: str
+    priv extra: str
+    priv exclude_attributes: bool
+}
+
+// --- severity mapping (mirrored in SQL by log_severity_sql) ---
+// internal_logs_producer.py:29 anchors debug=5, info=9, warn=13, error=17;
+// OTel bands widen to trace=1, fatal=21.
+priv fn log_severity_number_of(text: str) -> u64 {
+    if text == "trace" { return 1 }
+    if text == "debug" { return 5 }
+    if text == "warn" { return 13 }
+    if text == "error" { return 17 }
+    if text == "fatal" { return 21 }
+    9
+}
+
+priv fn log_severity_from_number(n: i64) -> str {
+    if n >= 21 { "fatal" } else if n >= 17 { "error" } else if n >= 13 { "warn" }
+    else if n >= 9 { "info" } else if n >= 5 { "debug" } else if n >= 1 { "trace" } else { "" }
+}
+
+priv fn log_severity_normalize(raw: str) -> str {
+    let value = std.text.ascii_lower_str(raw.trim())
+    if value == "warning" || value == "warn" || value == "w" { return "warn" }
+    if value == "err" || value == "error" || value == "e" { return "error" }
+    if value == "critical" || value == "crit" || value == "fatal" || value == "f" { return "fatal" }
+    if value == "information" || value == "informational" || value == "info" || value == "i" { return "info" }
+    if value == "debug" || value == "d" { return "debug" }
+    if value == "trace" || value == "t" { return "trace" }
+    if value == "trace" || value == "debug" || value == "info" || value == "warn" || value == "error" || value == "fatal" { return value }
+    value
+}
+
+priv fn log_prop_text(props: std.json.Value, key: str) -> str {
+    let value = trend_field(props, key)
+    if value.is_str() { return value.as_str() ?? "" }
+    if value.is_number() { return value.encode() }
+    ""
+}
+
+priv fn log_nested_text(props: std.json.Value, key: str, sub: str) -> str {
+    let inner = trend_field(props, key)
+    if inner.is_object() { return log_prop_text(inner, sub) }
+    ""
+}
+
+priv fn log_first_prop(props: std.json.Value, keys: Vec<str>) -> str {
+    for key in keys {
+        let value = log_prop_text(props, key)
+        if !value.is_empty() { return value }
+    }
+    for key in keys {
+        let value = log_nested_text(props, "$$log", key)
+        if !value.is_empty() { return value }
+    }
+    ""
+}
+
+priv fn log_severity_number_prop(props: std.json.Value) -> i64 {
+    for key in ["severity_number", "$$log_severity_number", "severityNumber"] {
+        let value = trend_field(props, key)
+        if value.as_i64() is .Some(n) && n != 0 { return n }
+        if value.as_u64() is .Some(n) && n != 0 { return n.to_i64() }
+        let text = log_prop_text(props, key)
+        if !text.is_empty() {
+            let n = std.num.parse_i64(text) ?? 0
+            if n != 0 { return n }
+        }
+    }
+    let nested = log_prop_text(trend_field(props, "$$log"), "severity_number")
+    if !nested.is_empty() {
+        let n = std.num.parse_i64(nested) ?? 0
+        if n != 0 { return n }
+    }
+    0
+}
+
+// Precedence mirrors log_severity_sql(); default "info" for severity-less lines.
+priv fn log_severity_of(props: std.json.Value) -> str {
+    let raw = log_first_prop(props, ["$$log_severity", "severity_text", "severity_level", "level", "severity", "$$severity", "log_level", "$$log_level", "level_text"])
+    if !raw.is_empty() {
+        let mapped = log_severity_normalize(raw)
+        let known = mapped == "trace" || mapped == "debug" || mapped == "info" || mapped == "warn" || mapped == "error" || mapped == "fatal"
+        if known { return mapped }
+        let n = std.num.parse_i64(raw.trim()) ?? 0
+        if n >= 1 {
+            let by_number = log_severity_from_number(n)
+            if !by_number.is_empty() { return by_number }
+        }
+        if !mapped.is_empty() { return mapped }
+    }
+    let by_number = log_severity_from_number(log_severity_number_prop(props))
+    if !by_number.is_empty() { return by_number }
+    "info"
+}
+
+priv fn log_severity_number(props: std.json.Value, text_used: str) -> u64 {
+    let explicit = log_severity_number_prop(props)
+    if explicit > 0 { return explicit.to_u64() }
+    log_severity_number_of(text_used)
+}
+
+priv fn log_body_of(props: std.json.Value) -> str {
+    for key in ["$$log_body", "body", "message", "$$message", "log_body"] {
+        let value = trend_field(props, key)
+        if value.is_str() {
+            let text = value.as_str() ?? ""
+            if !text.is_empty() { return text }
+        }
+    }
+    let body = log_body_of_nested(props)
+    if !body.is_empty() { return body }
+    for key in ["$$log_body", "body", "message", "$$message", "log_body"] {
+        let value = trend_field(props, key)
+        if !value.is_null() && !value.is_object() { return value.encode() }
+    }
+    ""
+}
+
+priv fn log_body_of_nested(props: std.json.Value) -> str {
+    for sub in ["body", "message"] {
+        let text = log_nested_text(props, "$$log", sub)
+        if !text.is_empty() { return text }
+    }
+    ""
+}
+
+priv fn log_service_of(props: std.json.Value) -> str {
+    let direct = log_first_prop(props, ["service_name", "$$service_name", "service", "service.name", "$$log_service_name"])
+    if !direct.is_empty() { return direct }
+    let resource = trend_field(props, "resource_attributes")
+    if resource.is_object() { return log_prop_text(resource, "service.name") }
+    ""
+}
+
+priv fn log_trace_of(props: std.json.Value, keys: Vec<str>) -> str {
+    log_first_prop(props, keys)
+}
+
+// --- ClickHouse expressions over the events payload (same mapping as above) ---
+priv fn log_prop_sql(key: str) -> str {
+    "JSONExtractString(payload,'properties',${sql_text(key)})"
+}
+
+priv fn log_body_sql() -> str {
+    "coalesce(nullIf(${log_prop_sql("$$log_body")},''),nullIf(${log_prop_sql("body")},''),nullIf(${log_prop_sql("message")},''),nullIf(${log_prop_sql("$$message")},''),nullIf(${log_prop_sql("log_body")},''),nullIf(JSONExtractString(payload,'properties',${sql_text("$$log")},${sql_text("body")}),''),nullIf(JSONExtractString(payload,'properties',${sql_text("$$log")},${sql_text("message")}),''),'')"
+}
+
+priv fn log_severity_sql() -> str {
+    let keys: Vec<str> = ["$$log_severity", "severity_text", "severity_level", "level", "severity", "$$severity", "log_level", "$$log_level", "level_text"]
+    let raw_exprs: Vec<str> = []
+    for key in keys { raw_exprs.push("nullIf(${log_prop_sql(key)},'')") }
+    raw_exprs.push("nullIf(JSONExtractString(payload,'properties',${sql_text("$$log")},${sql_text("severity")}),'')")
+    raw_exprs.push("nullIf(JSONExtractString(payload,'properties',${sql_text("$$log")},${sql_text("level")}),'')")
+    let sev = "lower(trim(BOTH ' ' FROM coalesce(${std.text.join(raw_exprs, ",")},'')))"
+    let num = "greatest(toInt64OrZero(coalesce(nullIf(${log_prop_sql("severity_number")},''),nullIf(${log_prop_sql("$$log_severity_number")},''),nullIf(${log_prop_sql("severityNumber")},''),'0')),toInt64OrZero($sev))"
+    let mapped = "multiIf($sev IN ('warning','warn'), 'warn', $sev IN ('err','error'), 'error', $sev IN ('critical','crit','fatal'), 'fatal', $sev IN ('information','informational','info'), 'info', $sev = 'debug', 'debug', $sev = 'trace', 'trace', '')"
+    let by_number = "multiIf($num>=21,'fatal',$num>=17,'error',$num>=13,'warn',$num>=9,'info',$num>=5,'debug',$num>=1,'trace','')"
+    "if($mapped!='',$mapped,if($by_number!='',$by_number,if($sev!='',$sev,'info')))"
+}
+
+priv fn log_trace_sql() -> str {
+    "coalesce(nullIf(${log_prop_sql("trace_id")},''),nullIf(${log_prop_sql("$$trace_id")},''),nullIf(${log_prop_sql("traceId")},''),nullIf(JSONExtractString(payload,'properties',${sql_text("$$log")},${sql_text("trace_id")}),''),'')"
+}
+
+priv fn log_span_sql() -> str {
+    "coalesce(nullIf(${log_prop_sql("span_id")},''),nullIf(${log_prop_sql("$$span_id")},''),nullIf(${log_prop_sql("spanId")},''),'')"
+}
+
+priv fn log_service_sql() -> str {
+    "coalesce(nullIf(${log_prop_sql("service_name")},''),nullIf(${log_prop_sql("$$service_name")},''),nullIf(${log_prop_sql("service")},''),nullIf(${log_prop_sql("service.name")},''),nullIf(JSONExtractString(payload,'properties','resource_attributes','service.name'),''),'')"
+}
+
+priv fn log_event_sql() -> str {
+    "(JSONExtractString(payload,'event') IN ('$$log','log') OR JSONExtractRaw(payload,'properties',${sql_text("$$log_body")}) NOT IN ('','null') OR JSONExtractRaw(payload,'properties',${sql_text("$$log")}) NOT IN ('','null'))"
+}
+
+// --- date bounds: relative -30s/-15m/-1h/-7d/-1w and absolute, like
+// posthog/utils.py relative_date_parse via events_query.event_boundary, plus
+// the logs default date_from="-1h" (api.py:1631). date_to date-only is end-of-day. ---
+priv fn logs_ts_ns(value: str) -> Option<i64> {
+    let date = value.clone()
+    if date.len() == 10 { date.push("T00:00:00Z") }
+    if date.len() == 19 { date.push("Z") }
+    let parsed = std.time.parse_rfc3339(date) ?? return .None
+    .Some(parsed.ns)
+}
+
+priv fn logs_boundary_ns(raw: str, now: i64, is_from: bool) -> Option<i64> {
+    if raw.is_empty() {
+        return .Some(if is_from { std.i64.saturating_sub(now, 3600_000_000_000) } else { std.i64.saturating_add(now, 5_000_000_000) })
+    }
+    if raw == "all" {
+        if is_from { return .Some(std.i64.MIN) }
+        return .Some(std.i64.saturating_add(now, 5_000_000_000))
+    }
+    if raw.starts_with("-") && raw.len() > 2 {
+        let unit = raw[raw.len() - 1..]
+        let factor: i64 = if unit == "s" { 1_000_000_000 } else if unit == "m" { 60_000_000_000 } else if unit == "h" { 3_600_000_000_000 } else if unit == "d" { 86_400_000_000_000 } else if unit == "w" { 604_800_000_000_000 } else { return .None }
+        let n = std.num.parse_i64(raw[1..raw.len() - 1]) ?? return .None
+        if n < 0 || n > 100000 { return .None }
+        if n > 9000000000000000000 / factor {
+            return .Some(if is_from { std.i64.MIN } else { now })
+        }
+        return .Some(std.i64.saturating_sub(now, n * factor))
+    }
+    let ns = logs_ts_ns(raw) ?? return .None
+    if !is_from && raw.len() == 10 { return .Some(ns + 86_399_999_999_999) }
+    .Some(ns)
+}
+
+priv fn logs_cursor_encode(timestamp: str, uuid: str) -> str {
+    let payload = "{\"timestamp\":${std.json.encode(timestamp)},\"uuid\":${std.json.encode(uuid)}}"
+    std.enc.base64_str(payload, .Standard)
+}
+
+priv fn logs_cursor_decode(raw: str) -> Option<(i64, str)> {
+    let normalized = raw.replace("-", "+").replace("_", "/")
+    if (try std.enc.base64_decode_vec(normalized, .Standard)) is .Ok(bytes) {
+        let item = std.json.Value.parse(std.text.from_utf8_slice(bytes.view_of()) ?? "") ?? return .None
+        let stamp = trend_text(item, "timestamp")
+        let uuid = trend_text(item, "uuid")
+        if stamp.is_empty() || uuid.is_empty() { return .None }
+        let ns = logs_ts_ns(stamp) ?? return .None
+        return .Some((ns, uuid))
+    }
+    .None
+}
+
+priv fn logs_sql_list(values: Vec<str>) -> str {
+    let literals: Vec<str> = []
+    for value in values { literals.push(sql_text(value)) }
+    std.text.join(literals, ",")
+}
+
+priv fn logs_filter_leaf_sql(filter: std.json.Value) -> Option<str> {
+    let key = trend_text(filter, "key")
+    if key.is_empty() { return .None }
+    let kind = trend_text(filter, "type")
+    let op = trend_text(filter, "operator")
+    let value = trend_field(filter, "value")
+    let source = if kind == "log_attribute" {
+        log_prop_sql(key)
+    } else if kind == "log_resource_attribute" {
+        "JSONExtractString(payload,'properties','resource_attributes',${sql_text(key)})"
+    } else if key == "severity_level" || key == "severity_text" || key == "level" {
+        log_severity_sql()
+    } else if key == "service_name" || key == "service" {
+        log_service_sql()
+    } else if key == "trace_id" {
+        log_trace_sql()
+    } else if key == "span_id" {
+        log_span_sql()
+    } else if key == "message" || key == "body" {
+        log_body_sql()
+    } else if kind == "log" || kind.is_empty() {
+        log_prop_sql(key)
+    } else { return .None }
+    if op == "is_set" { return .Some("$source NOT IN ('','null')") }
+    if op == "is_not_set" { return .Some("$source IN ('','null')") }
+    let values: Vec<std.json.Value> = []
+    if value.is_array() {
+        for i in 0..value.len() { values.push(value.at(i) ?? .Null) }
+    } else if !value.is_null() { values.push(value) }
+    if op == "exact" || op == "is_not" {
+        if values.is_empty() { return .None }
+        let literals: Vec<str> = []
+        for item in values { literals.push(sql_text(filter_scalar_text(item))) }
+        let neg = if op == "is_not" { " NOT" } else { "" }
+        return .Some("$source$neg IN (${std.text.join(literals, ",")})")
+    }
+    if values.len() != 1 { return .None }
+    let needle = sql_text(filter_scalar_text(values[0]))
+    if op == "icontains" { return .Some("positionCaseInsensitiveUTF8($source,$needle) > 0") }
+    if op == "not_icontains" { return .Some("positionCaseInsensitiveUTF8($source,$needle) = 0") }
+    if op == "gt" { return .Some("toFloat64OrZero($source) > toFloat64OrZero($needle)") }
+    if op == "lt" { return .Some("toFloat64OrZero($source) < toFloat64OrZero($needle)") }
+    .None
+}
+
+priv fn logs_filter_group_sql(node: std.json.Value, depth: u64) -> Option<str> {
+    if depth > 6 { return .None }
+    if node.is_null() { return .Some("") }
+    if node.is_array() {
+        let parts: Vec<str> = []
+        for i in 0..node.len() {
+            let leaf = node.at(i) ?? return .None
+            let sql = logs_filter_group_sql(leaf, depth + 1) ?? return .None
+            if !sql.is_empty() { parts.push(sql) }
+        }
+        if parts.is_empty() { return .Some("") }
+        return .Some(std.text.join(parts, " AND "))
+    }
+    if !node.is_object() { return .None }
+    let has_values = node.get_view("values") is .Some(_)
+    if !has_values {
+        let leaf = logs_filter_leaf_sql(node) ?? return .None
+        return .Some(leaf)
+    }
+    let values = trend_field(node, "values")
+    if !values.is_array() { return .None }
+    let joiner = if trend_text(node, "type") == "OR" { " OR " } else { " AND " }
+    let parts: Vec<str> = []
+    for i in 0..values.len() {
+        let child = values.at(i) ?? return .None
+        let sql = logs_filter_group_sql(child, depth + 1) ?? return .None
+        if !sql.is_empty() { parts.push(sql) }
+    }
+    if parts.is_empty() { return .Some("") }
+    .Some(std.text.join(parts, joiner))
+}
+
+priv fn logs_plan(filters: LogsFilters, team: str, now: i64, count_only: bool) -> Option<LogsPlan> {
+    let from_ns = logs_boundary_ns(filters.date_from, now, true) ?? return .None
+    let to_ns = logs_boundary_ns(filters.date_to, now, false) ?? return .None
+    if from_ns > to_ns && to_ns != std.i64.MIN { return .None }
+    let predicate = "team_id = ${sql_text(team)} AND ${log_event_sql()} AND stamp >= $from_ns AND stamp <= $to_ns"
+    if !filters.severity.is_empty() {
+        predicate.push(" AND log_severity IN (${logs_sql_list(filters.severity)})")
+    }
+    if !filters.services.is_empty() {
+        let literals = logs_sql_list(filters.services)
+        predicate.push(" AND log_service IN ($literals)")
+    }
+    if !filters.search.is_empty() {
+        predicate.push(" AND positionCaseInsensitiveUTF8(log_body,${sql_text(filters.search)}) > 0")
+    }
+    if !filters.trace_id.is_empty() {
+        predicate.push(" AND lower(log_trace_id) = lower(${sql_text(filters.trace_id)})")
+    }
+    if !filters.span_id.is_empty() {
+        predicate.push(" AND lower(log_span_id) = lower(${sql_text(filters.span_id)})")
+    }
+    if !filters.uuid.is_empty() {
+        predicate.push(" AND event_uuid = ${sql_text(filters.uuid)}")
+    }
+    if !filters.extra.is_empty() {
+        predicate.push(" AND (${filters.extra})")
+    }
+    if !filters.after.is_empty() {
+        let .Some(cursor) = logs_cursor_decode(filters.after) else { return .None }
+        let op = if filters.order_by == "earliest" { ">" } else { "<" }
+        predicate.push(" AND (stamp $op ${cursor.0} OR (stamp = ${cursor.0} AND event_uuid $op ${sql_text(cursor.1)}))")
+    }
+    let stamp = "toUnixTimestamp64Nano(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),9,'UTC'))"
+    let withs = "WITH $stamp AS stamp, JSONExtractString(payload,'uuid') AS event_uuid, ${log_severity_sql()} AS log_severity, ${log_body_sql()} AS log_body, ${log_trace_sql()} AS log_trace_id, ${log_span_sql()} AS log_span_id, ${log_service_sql()} AS log_service"
+    if count_only {
+        return .Some(LogsPlan { statement: "$withs SELECT count() FROM events WHERE $predicate FORMAT TabSeparatedRaw", limit: filters.limit, order_by: filters.order_by.clone(), exclude_attributes: filters.exclude_attributes })
+    }
+    let direction = if filters.order_by == "earliest" { "ASC" } else { "DESC" }
+    let fetch = filters.limit + 1
+    let offset_clause = if filters.after.is_empty() { filters.offset } else { 0 }
+    .Some(LogsPlan { statement: "$withs SELECT payload FROM events WHERE $predicate ORDER BY stamp $direction, event_uuid $direction LIMIT $fetch OFFSET $offset_clause FORMAT TabSeparatedRaw", limit: filters.limit, order_by: filters.order_by.clone(), exclude_attributes: filters.exclude_attributes })
+}
+
+// --- entry rendering: _LogEntrySerializer (api.py:784) / runner _calculate ---
+priv fn log_reserved_key(key: str) -> bool {
+    let reserved: Vec<str> = ["$$log_body", "body", "message", "$$message", "log_body", "$$log", "$$log_severity", "severity_text", "severity_level", "level", "severity", "$$severity", "log_level", "$$log_level", "level_text", "severity_number", "$$log_severity_number", "severityNumber", "trace_id", "$$trace_id", "traceId", "span_id", "$$span_id", "spanId", "service_name", "$$service_name", "service", "service.name", "$$log_service_name", "resource_attributes", "observed_timestamp", "$$log_observed_timestamp", "instrumentation_scope", "event_name", "$$log_event_name"]
+    if reserved.contains(key) { return true }
+    key.starts_with("$$")
+}
+
+priv fn log_attributes_sql(props: std.json.Value) -> str {
+    let out = "{"
+    if props is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if log_reserved_key(keys[i]) { continue }
+            let value = values[i]
+            let text = if value.is_str() { value.as_str() ?? "" } else { value.encode() }
+            if out.len() > 1 { out.push(",") }
+            out.push("${std.json.encode(keys[i])}:${std.json.encode(text)}")
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn log_resource_attributes(props: std.json.Value) -> str {
+    let resource = trend_field(props, "resource_attributes")
+    if resource.is_object() {
+        let out = "{"
+        if resource is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let value = values[i]
+                let text = if value.is_str() { value.as_str() ?? "" } else { value.encode() }
+                if out.len() > 1 { out.push(",") }
+                out.push("${std.json.encode(keys[i])}:${std.json.encode(text)}")
+            }
+        }
+        out.push("}")
+        return out
+    }
+    let service = log_service_of(props)
+    if service.is_empty() { return "{}" }
+    "{\"service.name\":${std.json.encode(service)}}"
+}
+
+priv fn log_entry(row: std.json.Value, exclude_attributes: bool) -> str {
+    let props = trend_field(row, "properties")
+    let props = if props.is_object() { props } else { std.json.decode<std.json.Value>("{}") ?? .Null }
+    let severity = log_severity_of(props)
+    let number = log_severity_number(props, severity)
+    let trace = log_trace_of(props, ["trace_id", "$$trace_id", "traceId"])
+    let span = log_trace_of(props, ["span_id", "$$span_id", "spanId"])
+    let observed = log_first_prop(props, ["observed_timestamp", "$$log_observed_timestamp"])
+    let timestamp = trend_text(row, "timestamp")
+    let resource_attrs = if exclude_attributes { "{}" } else { log_resource_attributes(props) }
+    let fingerprint = std.enc.hex_32(std.crypto.sha256(resource_attrs))
+    let attributes = if exclude_attributes { "{}" } else { log_attributes_sql(props) }
+    "{\"uuid\":${std.json.encode(trend_text(row, "uuid"))},\"timestamp\":${std.json.encode(timestamp)},\"observed_timestamp\":${std.json.encode(if observed.is_empty() { timestamp } else { observed })},\"body\":${std.json.encode(log_body_of(props))},\"severity_text\":${std.json.encode(severity)},\"severity_number\":$number,\"level\":${std.json.encode(severity)},\"trace_id\":${std.json.encode(if trace.is_empty() { "00000000000000000000000000000000" } else { trace })},\"span_id\":${std.json.encode(if span.is_empty() { "0000000000000000" } else { span })},\"attributes\":$attributes,\"resource_attributes\":$resource_attrs,\"event_name\":${std.json.encode(log_first_prop(props, ["event_name", "$$log_event_name"]))},\"instrumentation_scope\":${std.json.encode(log_first_prop(props, ["instrumentation_scope", "$$log_instrumentation_scope"]))},\"resource_fingerprint\":${std.json.encode(fingerprint)},\"live_logs_checkpoint\":null}"
+}
+
+priv fn logs_page(plan: LogsPlan, raw: str) -> str {
+    let limit = plan.limit
+    let entries: Vec<str> = []
+    let more = false
+    let cursor: Option<str> = .None
+    for line in raw.lines() {
+        if line.is_empty() { continue }
+        if entries.len() == limit { more = true; break }
+        let row = std.json.Value.parse(line) ?? continue
+        entries.push(log_entry(row, plan.exclude_attributes))
+        if entries.len() == limit {
+            let stamp = trend_text(row, "timestamp")
+            let uuid = trend_text(row, "uuid")
+            if !stamp.is_empty() && !uuid.is_empty() { cursor = .Some(logs_cursor_encode(stamp, uuid)) }
+        }
+    }
+    if !more { cursor = .None }
+    "{\"results\":[${std.text.join(entries, ",")}],\"hasMore\":$more,\"nextCursor\":${std.json.encode(cursor)},\"maxExportableLogs\":10000,\"columns\":null}"
+}
+
+priv fn logs_query_echo(filters: LogsFilters) -> str {
+    "{\"dateRange\":{\"date_from\":${std.json.encode(filters.date_from)},\"date_to\":${std.json.encode(filters.date_to)}},\"severityLevels\":${std.json.encode(filters.severity)},\"serviceNames\":${std.json.encode(filters.services)},\"searchTerm\":${std.json.encode(filters.search)},\"trace_id\":${std.json.encode(filters.trace_id)},\"orderBy\":${std.json.encode(filters.order_by)},\"limit\":${filters.limit}}"
+}
+
+priv fn logs_body_filters(query: std.json.Value) -> Option<LogsFilters> {
+    let range = trend_field(query, "dateRange")
+    let severity_raw = trend_field(query, "severityLevels")
+    let severity: Vec<str> = []
+    if severity_raw.is_array() {
+        for i in 0..severity_raw.len() {
+            let item = severity_raw.at(i) ?? .Null
+            if item.is_str() {
+                let normalized = log_severity_normalize(item.as_str() ?? "")
+                if !normalized.is_empty() { severity.push(normalized) }
+            }
+        }
+    }
+    let services_raw = trend_field(query, "serviceNames")
+    let services: Vec<str> = []
+    if services_raw.is_array() {
+        for i in 0..services_raw.len() {
+            let item = services_raw.at(i) ?? .Null
+            if item.is_str() { services.push(item.as_str() ?? "") }
+        }
+    }
+    if services.is_empty() {
+        let single = trend_text(query, "serviceName")
+        if !single.is_empty() { services.push(single) }
+    }
+    let order = trend_text(query, "orderBy")
+    let order_by = if order == "earliest" { "earliest" } else { "latest" }
+    let limit = trend_field(query, "limit").as_u64() ?? 1000
+    let limit = if limit == 0 { 1000 } else if limit > 2000 { 2000 } else { limit }
+    let extra = logs_filter_group_sql(trend_field(query, "filterGroup"), 0) ?? return .None
+    .Some(LogsFilters {
+        severity,
+        services,
+        search: trend_text(query, "searchTerm"),
+        trace_id: { let v = trend_text(query, "trace_id"); if v.is_empty() { trend_text(query, "traceId") } else { v } },
+        span_id: { let v = trend_text(query, "span_id"); if v.is_empty() { trend_text(query, "spanId") } else { v } },
+        uuid: "",
+        date_from: if range.is_object() { trend_text(range, "date_from") } else { "" },
+        date_to: if range.is_object() { trend_text(range, "date_to") } else { "" },
+        order_by,
+        limit,
+        offset: 0,
+        after: trend_text(query, "after"),
+        extra,
+        exclude_attributes: trend_field(query, "excludeAttributes").as_bool() == .Some(true),
+    })
+}
+
+priv fn logs_param_values(query: str, names: Vec<str>) -> Vec<str> {
+    let values: Vec<str> = []
+    for pair in query.split("&") {
+        for name in names {
+            if pair.starts_with("$name=") {
+                let decoded = ""
+                if (try std.enc.push_percent_decode(mut decoded, pair[name.len() + 1..].clone().replace("+", " "))) is .Ok(_) {
+                    for piece in decoded.split(",") {
+                        let piece = piece.trim()
+                        if !piece.is_empty() { values.push(piece) }
+                    }
+                }
+            }
+        }
+    }
+    values
+}
+
+priv fn logs_query_filters(req: Request) -> Option<LogsFilters> {
+    let severity_values = logs_param_values(req.query, ["severityLevels", "severity_levels", "severity"])
+    let severity: Vec<str> = []
+    for value in severity_values { severity.push(log_severity_normalize(value)) }
+    let services = logs_param_values(req.query, ["serviceNames", "service_names", "serviceName", "service"])
+    let order = pg_filter(req.query, "orderBy")
+    let ordering = pg_filter(req.query, "ordering")
+    let order_by = if order == "earliest" || ordering == "timestamp" { "earliest" } else { "latest" }
+    let limit = std.text.parse_u64(pg_filter(req.query, "limit")) ?? 100
+    let limit = if limit == 0 { 100 } else if limit > 2000 { 2000 } else { limit }
+    let offset = std.text.parse_u64(pg_filter(req.query, "offset")) ?? 0
+    let search = pg_filter(req.query, "searchTerm")
+    let search = if search.is_empty() { pg_filter(req.query, "search") } else { search }
+    let search = if search.is_empty() { pg_filter(req.query, "q") } else { search }
+    let trace = pg_filter(req.query, "trace_id")
+    let trace = if trace.is_empty() { pg_filter(req.query, "traceId") } else { trace }
+    .Some(LogsFilters {
+        severity,
+        services,
+        search,
+        trace_id: trace,
+        span_id: { let v = pg_filter(req.query, "span_id"); if v.is_empty() { pg_filter(req.query, "spanId") } else { v } },
+        uuid: "",
+        date_from: pg_filter(req.query, "date_from"),
+        date_to: pg_filter(req.query, "date_to"),
+        order_by,
+        limit,
+        offset,
+        after: pg_filter(req.query, "after"),
+        extra: "",
+        exclude_attributes: pg_filter(req.query, "excludeAttributes") == "true",
+    })
+}
+
+priv fn logs_run(server: Server, filters: LogsFilters, count_only: bool) -> Option<LogsPlan> needs { std.sys.Clock } {
+    let plan = logs_plan(filters, server.instance.team, std.sys.Clock.wall().ns, count_only) ?? return .None
+    .Some(plan)
+}
+
+priv fn logs_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len() - 1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len() < 5 || parts[1] != "api" || (parts[2] != "projects" && parts[2] != "environments") || parts[3] != "1" || parts[4] != "logs" { return .None }
+    let bad = pg_response(400, "{\"error\":\"Invalid logs query\"}")
+    let missing = pg_response(404, "{}")
+    let method = pg_response(405, "{}")
+    let tail = if parts.len() > 5 { parts[5].clone() } else { "" }
+
+    if tail == "query" || tail == "count" {
+        if parts.len() > 6 { return missing }
+        if req.method != "POST" { return method }
+        let body = std.json.Value.parse(req.body) ?? return bad
+        let query = trend_field(body, "query")
+        let query = if query.is_object() { query } else { body }
+        if !query.is_object() { return bad }
+        if !trend_field(query, "customColumns").is_null() && trend_field(query, "customColumns").len() > 0 {
+            return pg_response(400, "{\"error\":\"customColumns are not supported by the events-backed logs reader\"}")
+        }
+        if !trend_text(query, "personId").is_empty() || !trend_text(query, "sessionId").is_empty() {
+            return pg_response(400, "{\"error\":\"personId/sessionId log scopes are not supported by the events-backed logs reader\"}")
+        }
+        let .Some(filters) = logs_body_filters(query) else { return bad }
+        if tail == "count" {
+            let .Some(plan) = logs_run(server, filters, true) else { return bad }
+            let raw = sql(server.db, plan.statement) ?? return pg_response(503, "{}")
+            let count = std.text.parse_u64(raw.trim()) ?? 0
+            return pg_response(200, "{\"count\":$count}")
+        }
+        let echo = logs_query_echo(filters)
+        let .Some(plan) = logs_run(server, filters, false) else { return bad }
+        let raw = sql(server.db, plan.statement) ?? return pg_response(503, "{}")
+        let page = logs_page(plan, raw)
+        let rest = page[1..page.len() - 1]
+        let page = "{\"query\":$echo,$rest}"
+        return pg_response(200, page)
+    }
+
+    if tail == "has_logs" {
+        if req.method != "GET" && req.method != "POST" { return method }
+        let filters = logs_query_filters(req) ?? return bad
+        filters.date_from = "-100000w"
+        filters.limit = 1
+        let .Some(plan) = logs_run(server, filters, false) else { return bad }
+        let raw = sql(server.db, plan.statement) ?? return pg_response(503, "{}")
+        let has = !raw.trim().is_empty()
+        return pg_response(200, "{\"hasLogs\":$has}")
+    }
+
+    if tail.is_empty() {
+        if req.method != "GET" { return method }
+        let .Some(filters) = logs_query_filters(req) else { return bad }
+        let echo = logs_query_echo(filters)
+        let .Some(plan) = logs_run(server, filters, false) else { return bad }
+        let raw = sql(server.db, plan.statement) ?? return pg_response(503, "{}")
+        let page = logs_page(plan, raw)
+        let rest = page[1..page.len() - 1]
+        let page = "{\"query\":$echo,$rest}"
+        return pg_response(200, page)
+    }
+
+    // Detail by uuid: DashHog-only convenience (upstream LogsViewSet has no
+    // retrieve action); every other action name 404s instead of matching here.
+    if parts.len() > 6 { return missing }
+    if (try std.Uuid.parse(tail)) is .Err(_) { return missing }
+    if req.method != "GET" { return method }
+    let filters = logs_query_filters(req) ?? return bad
+    filters.uuid = tail
+    filters.date_from = "-100000w"
+    filters.limit = 1
+    filters.offset = 0
+    filters.after = ""
+    let .Some(plan) = logs_run(server, filters, false) else { return bad }
+    let raw = sql(server.db, plan.statement) ?? return pg_response(503, "{}")
+    for line in raw.lines() {
+        if line.is_empty() { continue }
+        let row = std.json.Value.parse(line) ?? return bad
+        return pg_response(200, log_entry(row, plan.exclude_attributes))
+    }
+    missing
+}
+
+test "PostHog logs severity mapping follows OTel bands and synonyms" {
+    let props = std.json.Value.parse(r#"{"$log_severity":"WARNING","level":"error"}"#)?
+    assert log_severity_of(props) == "warn"
+    let numeric = std.json.Value.parse(r#"{"severity_number":17}"#)?
+    assert log_severity_of(numeric) == "error"
+    assert log_severity_number(numeric, "error") == 17
+    let crit = std.json.Value.parse(r#"{"severity":"critical"}"#)?
+    assert log_severity_of(crit) == "fatal"
+    assert log_severity_number_of(log_severity_of(crit)) == 21
+    let plain = std.json.Value.parse(r#"{"body":"hello"}"#)?
+    assert log_severity_of(plain) == "info"
+    let nested = std.json.Value.parse(r#"{"$log":{"severity":"debug","message":"n"}}"#)?
+    assert log_severity_of(nested) == "debug"
+    assert log_body_of(nested) == "n"
+}
+
+test "PostHog logs plan generates severity, search and trace filters" {
+    let query = std.json.Value.parse(r#"{"dateRange":{"date_from":"-1h"},"severityLevels":["error","WARNING"],"searchTerm":"timeout","trace_id":"ABC123","limit":10}"#)?
+    let filters = logs_body_filters(query) ?? fail std.Malformed { at: 0 }
+    assert filters.severity.len() == 2 && filters.severity[0] == "error" && filters.severity[1] == "warn"
+    let plan = logs_plan(filters, "team", 1_700_000_000_000_000_000, false) ?? fail std.Malformed { at: 0 }
+    assert plan.statement.contains("JSONExtractString(payload,'event') IN ('$$log','log')")
+    assert plan.statement.contains("log_severity IN (")
+    assert plan.statement.contains("timestamp")
+    assert plan.statement.contains("positionCaseInsensitiveUTF8(log_body")
+    assert plan.statement.contains("lower(log_trace_id) = lower(")
+    assert plan.statement.contains("ORDER BY stamp DESC, event_uuid DESC LIMIT 11 OFFSET 0")
+    assert plan.statement.contains("multiIf")
+}
+
+test "PostHog logs date bounds parse relative and end-of-day absolute values" {
+    let now = 1_700_000_000_000_000_000
+    assert logs_boundary_ns("-1h", now, true) == .Some(now - 3_600_000_000_000)
+    assert logs_boundary_ns("-30m", now, true) == .Some(now - 1_800_000_000_000)
+    assert logs_boundary_ns("", now, true) == .Some(now - 3_600_000_000_000)
+    assert logs_boundary_ns("2020-01-12", 0, true) == .Some(1578787200000000000)
+    assert logs_boundary_ns("2020-01-12", 0, false) == .Some(1578787200000000000 + 86_399_999_999_999)
+    assert logs_boundary_ns("not-a-date", now, true) is .None
+    assert logs_boundary_ns("-5x", now, true) is .None
+    assert logs_boundary_ns("-100000w", now, true) == .Some(std.i64.MIN)
+}
+
+test "PostHog logs filterGroup leaf and cursor round-trip" {
+    let leaf = std.json.Value.parse(r#"{"key":"severity_level","type":"log","operator":"exact","value":["error"]}"#)?
+    let sql = logs_filter_leaf_sql(leaf) ?? fail std.Malformed { at: 0 }
+    assert sql.contains("multiIf")
+    assert sql.contains("IN (")
+    let cursor = logs_cursor_encode("2020-01-11T12:00:00Z", "00000000-0000-0000-0000-000000000002")
+    let decoded = logs_cursor_decode(cursor) ?? fail std.Malformed { at: 0 }
+    assert decoded.1 == "00000000-0000-0000-0000-000000000002"
+    assert decoded.0 == 1578744000000000000
+}
+
+test "PostHog logs entry rendering matches the upstream serializer shape" {
+    let row = std.json.Value.parse(r#"{"uuid":"00000000-0000-0000-0000-000000000001","event":"$log","timestamp":"2020-01-11T12:00:00Z","properties":{"$log_body":"boom failed","severity":"ERROR","trace_id":"abc","service_name":"api","k8s.container.name":"nginx","$$lib":"x"}}"#)?
+    let entry = std.json.Value.parse(log_entry(row, false))?
+    assert trend_text(entry, "body") == "boom failed"
+    assert trend_text(entry, "severity_text") == "error"
+    assert trend_field(entry, "severity_number").as_u64() == .Some(17)
+    assert trend_text(entry, "level") == "error"
+    assert trend_text(entry, "trace_id") == "abc"
+    assert trend_text(entry, "span_id") == "0000000000000000"
+    assert trend_text(trend_field(entry, "attributes"), "k8s.container.name") == "nginx"
+    assert trend_field(entry, "attributes").get_view("$$lib") is .None
+    assert trend_text(trend_field(entry, "resource_attributes"), "service.name") == "api"
+    assert trend_field(entry, "live_logs_checkpoint").is_null()
+}

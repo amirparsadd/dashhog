@@ -127,10 +127,14 @@ priv fn pg_migrations() -> str {
     ${pg_project_functions()}
     ${person_migrations()}
     ${cohort_migrations()}
+    ${web_analytics_migrations()}
+    ${error_tracking_migrations()}
     ${cookieless_migrations()}
     ${property_definition_migrations()}
     ${event_definition_migrations()}
     ${action_migrations()}
+    ${session_replay_migrations()}
+    ${team_config_migrations()}
     COMMIT;
     """
 }

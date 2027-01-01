@@ -673,8 +673,23 @@ test "PostHog single event breakdown plan boundaries" {
     let multi_plan = daily_plan(multi, 0) ?? fail std.Malformed { at: 0 }
     assert multi_plan.breakdown_prop == "$$browser"
 
+    // Person/group breakdowns are accepted (see grouped_queries.blood spec),
+    // as is the bounded single-cohort-id subset; $virt_* person properties
+    // and cohort id lists clean-reject.
     let person = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"breakdownFilter":{"breakdown":"name","breakdownType":"person"}}"#)?
-    assert daily_plan(person, 0).is_none()
+    let person_plan = daily_plan(person, 0) ?? fail std.Malformed { at: 0 }
+    assert person_plan.breakdown_type == "person"
+    assert person_plan.breakdown_prop == "name"
+    let group = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"breakdownFilter":{"breakdown":"industry","breakdownType":"group","breakdown_group_type_index":0}}"#)?
+    let group_plan = daily_plan(group, 0) ?? fail std.Malformed { at: 0 }
+    assert group_plan.breakdown_type == "group"
+    assert group_plan.breakdown_prop == "$$group_0"
+    let cohort = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"breakdownFilter":{"breakdown":[123,"all"],"breakdownType":"cohort"}}"#)?
+    assert daily_plan(cohort, 0).is_none()
+    let cohort_single = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"breakdownFilter":{"breakdown":"123","breakdownType":"cohort"}}"#)?
+    let cohort_single_plan = daily_plan(cohort_single, 0) ?? fail std.Malformed { at: 0 }
+    assert cohort_single_plan.breakdown_type == "cohort"
+    assert cohort_single_plan.breakdown_prop == "123"
     let two = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"breakdownFilter":{"breakdowns":[{"property":"x","type":"event"},{"property":"y","type":"event"}]}}"#)?
     assert daily_plan(two, 0).is_none()
     let big_limit = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"breakdownFilter":{"breakdown":"$browser","breakdown_limit":30}}"#)?
@@ -686,6 +701,77 @@ test "PostHog single event breakdown plan boundaries" {
     assert daily_plan(sticky, 0).is_none()
     let agg_index = std.json.Value.parse(r#"{"kind":"TrendsQuery","series":[{"kind":"EventsNode","event":"a"}],"breakdownFilter":{"breakdown":"$browser","aggregation_breakdown_index":1}}"#)?
     assert daily_plan(agg_index, 0).is_none()
+}
+
+// test_trends.py:4369 test_breakdown_by_person_property: single-series
+// labels are the raw person-property values with per-value counts
+// (person1=1, person2=3, person3=3 there). test_breakdown_by_group_props
+// (test_trends.py:9224) expects finance=2/technology=1 via the groups lazy
+// join; here group values are the $$group_<index> keys (org:5/org:6 from
+// that test's journey) because DashHog has no ClickHouse groups mirror —
+// the labeling/count plumbing asserted below is otherwise identical.
+test "PostHog person and group breakdown labels carry the raw values" {
+    let person_query = std.json.Value.parse(r#"{"kind":"TrendsQuery","dateRange":{"date_from":"2020-01-01","date_to":"2020-01-03"},"series":[{"kind":"EventsNode","event":"watched movie"}],"breakdownFilter":{"breakdown":"name","breakdownType":"person"}}"#)?
+    let plan = daily_plan(person_query, 0) ?? fail std.Malformed { at: 0 }
+    let values = Vec.filled<str>(25, "")
+    values[0] = "person2"
+    values[1] = "person1"
+    let counts = Vec.filled<u64>(25 * 3, 0)
+    counts[1] = 3
+    counts[3] = 1
+    let response = std.json.Value.parse(trends_breakdown_response(plan, counts, values, 25))?
+    let results = trend_field(response, "results")
+    assert results.len() == 2
+    assert trend_field(results.at(0)?, "label").encode() == r#""person2""#
+    assert trend_field(results.at(0)?, "breakdown_value").encode() == r#""person2""#
+    assert trend_field(results.at(0)?, "count").encode() == "3"
+    assert trend_field(results.at(1)?, "label").encode() == r#""person1""#
+    assert trend_field(results.at(1)?, "count").encode() == "1"
+
+    let group_query = std.json.Value.parse(r#"{"kind":"TrendsQuery","dateRange":{"date_from":"2020-01-01","date_to":"2020-01-03"},"series":[{"kind":"EventsNode","event":"sign up"}],"breakdownFilter":{"breakdown":"industry","breakdownType":"group","breakdown_group_type_index":0}}"#)?
+    let group_plan = daily_plan(group_query, 0) ?? fail std.Malformed { at: 0 }
+    let gvalues = Vec.filled<str>(25, "")
+    gvalues[0] = "org:5"
+    gvalues[1] = "org:6"
+    let gcounts = Vec.filled<u64>(25 * 3, 0)
+    gcounts[1] = 2
+    gcounts[3] = 1
+    let gresponse = std.json.Value.parse(trends_breakdown_response(group_plan, gcounts, gvalues, 25))?
+    let gresults = trend_field(gresponse, "results")
+    assert gresults.len() == 2
+    assert trend_field(gresults.at(0)?, "breakdown_value").encode() == r#""org:5""#
+    assert trend_field(gresults.at(0)?, "count").encode() == "2"
+    assert trend_field(gresults.at(1)?, "breakdown_value").encode() == r#""org:6""#
+    assert trend_field(gresults.at(1)?, "count").encode() == "1"
+}
+
+// test_trends.py:7577 test_breakdown_single_cohort: of three $pageview
+// events only p1 is in cohort1, so the cohort series counts 1. Adapted to
+// the bounded subset: the member bucket's breakdown_value/label is the
+// cohort name and everyone else lands in the null sentinel (upstream
+// test_breakdown_by_cohort, test_trends.py:4053, emits one series per
+// cohort pk plus "all users", break_val at :4123-4126 — the list form is
+// a clean reject here); entries order by total desc, as upstream.
+test "PostHog cohort breakdown labels name members and null the rest" {
+    let query = std.json.Value.parse(r#"{"kind":"TrendsQuery","dateRange":{"date_from":"2020-01-01","date_to":"2020-01-03"},"series":[{"kind":"EventsNode","event":"$pageview"}],"breakdownFilter":{"breakdown":"999932324","breakdownType":"cohort"}}"#)?
+    let plan = daily_plan(query, 0) ?? fail std.Malformed { at: 0 }
+    assert plan.breakdown_type == "cohort"
+    let values = Vec.filled<str>(25, "")
+    values[0] = trend_breakdown_null()
+    values[1] = "cohort1"
+    let counts = Vec.filled<u64>(25 * 3, 0)
+    counts[0] = 2
+    counts[4] = 1
+    let response = std.json.Value.parse(trends_breakdown_response(plan, counts, values, 25))?
+    let results = trend_field(response, "results")
+    assert results.len() == 2
+    // Ordering is total desc (null bucket totals 2 > cohort bucket 1).
+    assert trend_field(results.at(0)?, "breakdown_value").encode() == r#""$$_posthog_breakdown_null_$$""#
+    assert trend_field(results.at(0)?, "count").encode() == "2"
+    assert trend_field(results.at(1)?, "label").encode() == r#""cohort1""#
+    assert trend_field(results.at(1)?, "breakdown_value").encode() == r#""cohort1""#
+    assert trend_field(results.at(1)?, "count").encode() == "1"
+    assert trend_field(results.at(1)?, "data").encode() == "[0,1,0]"
 }
 
 // test/test_trends_query_runner.py::test_days_of_week_filters_events_and_day_buckets
