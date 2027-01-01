@@ -745,7 +745,9 @@ priv fn warehouse_folder_api(server: Server, req: Request, team: str, rest: Vec<
             let uid = warehouse_user_id(server)
             let id = pg_query(server.pg,"INSERT INTO dashhog.posthog_warehouse_saved_query_folder(team_id,name,created_by_id) VALUES($$1,$$2,nullif($$3,'')::bigint) RETURNING id::text",[team.clone(),name,uid])?
             if id.is_empty() { return warehouse_bad("Invalid request.") }
-            return warehouse_folder_detail(server,team,id.clone())?
+            let detail_opt = warehouse_folder_detail(server,team,id)?
+            let detail = detail_opt ?? return warehouse_not_found()
+            return pg_response(201,detail.body.clone())
         }
         return warehouse_405(method)
     }

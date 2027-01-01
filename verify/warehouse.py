@@ -56,6 +56,11 @@ def run(stack, binary):
     check(listing['count'] == 0 and listing['results'] == [], f'empty list: {listing}')
     check(send('GET', folders) == [], 'empty folder list')
     check(send('GET', annotations)['count'] == 0, 'empty annotation list')
+    # Creates return 201 under both router prefixes (regression: folder POST
+    # via environments once returned the detail helper's 200).
+    pfolder = send('POST', '/api/projects/1/warehouse_saved_query_folders/', {'name': 'Ops'}, 201)
+    send('DELETE', f"/api/projects/1/warehouse_saved_query_folders/{pfolder['id']}/", status=204)
+    check(send('GET', folders) == [], 'folder list clean after projects-prefix create/delete')
 
     # Create (201) and read back through both router prefixes.
     view_body = {'name': 'event_view', 'query': {'kind': 'HogQLQuery', 'query': 'select event as event from events LIMIT 100'}}
@@ -74,7 +79,7 @@ def run(stack, binary):
     check(again['id'] == vid and again['sync_frequency'] == '24hour', f'upsert: {again}')
 
     # Client-typed columns (types payload) surface in `columns`.
-    typed = send('POST', base, {
+    typed = send('POST', pbase, {
         'name': 'typed_view',
         'query': {'kind': 'HogQLQuery', 'query': 'SELECT hub_id FROM t'},
         'types': [['hub_id', 'Int64'], ['occupied_at', 'String']]}, 201)
