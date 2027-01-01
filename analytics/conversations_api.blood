@@ -145,6 +145,17 @@ priv fn conv_macro_unescape(body: str) -> str {
     body.replace("\\{\\{", "{{").replace("\\}\\}", "}}").replace("\\.", ".").replace("\\_", "_")
 }
 
+// Upstream is_ticket_number_search (ticket_filters.py:462-473): a search
+// that is all ASCII digits (after an optional leading "#") matches the
+// ticket_number exactly and nothing else; other searches are text matches.
+priv fn conv_search_is_number(search: str) -> bool {
+    if search.is_empty() { return false }
+    for c in search.chars() {
+        if c < 48 || c > 57 { return false }
+    }
+    true
+}
+
 // @migrate
 priv fn conversations_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     let _ = pg_query(pg, """
@@ -249,6 +260,7 @@ priv fn conversations_tickets_api(server: Server, req: Request, parts: Vec<str>)
         let channel_detail = if conv_channel_detail_ok(detail_raw) { detail_raw.clone() } else { "" }
         let search = pg_filter(req.query,"search")
         if search.starts_with("#") { search = search[1..].clone() }
+        let search_by_number = conv_search_is_number(search)
         let snoozed_raw = std.text.ascii_lower_str(pg_filter(req.query,"snoozed"))
         let snoozed = if snoozed_raw=="true" || snoozed_raw=="false" { snoozed_raw.clone() } else { "" }
         let sla_raw = pg_filter(req.query,"sla")
@@ -280,7 +292,7 @@ priv fn conversations_tickets_api(server: Server, req: Request, parts: Vec<str>)
                 AND ($$3='' OR priority=ANY(string_to_array($$3,',')))
                 AND ($$4='' OR channel_source=$$4)
                 AND ($$5='' OR channel_detail=$$5)
-                AND ($$6='' OR ticket_number::text=$$6 OR distinct_id ILIKE '%'||$$6||'%' OR anonymous_traits::text ILIKE '%'||$$6||'%' OR coalesce(data->>'email_from','') ILIKE '%'||$$6||'%')
+                AND ($$6='' OR ($$15='true' AND ticket_number::text=$$6) OR ($$15<>'true' AND (distinct_id ILIKE '%'||$$6||'%' OR anonymous_traits::text ILIKE '%'||$$6||'%' OR coalesce(data->>'email_from','') ILIKE '%'||$$6||'%')))
                 AND ($$7='' OR ($$7='true' AND snoozed_until IS NOT NULL) OR ($$7='false' AND snoozed_until IS NULL))
                 AND ($$8='' OR ($$8='breached' AND sla_due_at<now()) OR ($$8='at-risk' AND sla_due_at>=now() AND sla_due_at<now()+interval '1 hour') OR ($$8='on-track' AND sla_due_at>=now()+interval '1 hour'))
                 AND ($$9='' OR created_at>=NULLIF($$9,'')::timestamptz)
@@ -300,7 +312,8 @@ priv fn conversations_tickets_api(server: Server, req: Request, parts: Vec<str>)
         """, [team.clone(), statuses.clone(), priorities.clone(), channel.clone(), channel_detail.clone(),
               search.clone(), snoozed.clone(), sla.clone(), date_from.clone(),
               pg_filter(req.query,"distinct_ids"), pg_filter(req.query,"emails"),
-              "$limit", "$offset", base_url.clone()])?
+              "$limit", "$offset", base_url.clone(),
+              if search_by_number { "true" } else { "false" }])?
         if row.is_empty() { return bad }
         return pg_response(200, row)
     }
@@ -588,6 +601,14 @@ test "conversation macro shortcut slug" {
     assert !conv_macro_shortcut_ok("/cancel")
     assert !conv_macro_shortcut_ok("-cancel")
     assert conv_macro_unescape("Hi \\{\\{customer\\.first\\_name\\}\\}") == "Hi {{customer.first_name}}"
+}
+
+test "conversation ticket number search is digits only" {
+    assert conv_search_is_number("2")
+    assert conv_search_is_number("1234")
+    assert !conv_search_is_number("")
+    assert !conv_search_is_number("user-123")
+    assert !conv_search_is_number("²")
 }
 
 test "conversation ticket body validation" {

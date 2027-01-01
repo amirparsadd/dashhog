@@ -84,7 +84,12 @@ def run(stack, binary):
     check(send('GET', tickets + '?priority=invalid')['count'] == 2, 'invalid priority filter ignored')
     check(send('GET', tickets + '?priority=high')['count'] == 1, 'priority filter')
     check(send('GET', tickets + '?search=user-456')['count'] == 1, 'search filter')
-    check(send('GET', tickets + '?search=#2')['count'] == 1, 'ticket_number search')
+    # Upstream encodes the "#" (test_tickets.py search=%23<n>): a bare "#"
+    # is a URI fragment and well-behaved clients never send it. Numeric
+    # searches match ticket_number exactly (ticket_filters.py:462-473),
+    # so the "2" inside distinct_id "user-123" must not match.
+    check(send('GET', tickets + '?search=%232')['count'] == 1, 'ticket_number search')
+    check(send('GET', tickets + '?search=2')['count'] == 1, 'bare ticket_number search')
 
     detail = send('GET', f"{tickets}{first['id']}/")
     check(detail['id'] == first['id'] and detail['status'] == 'new', f'detail by uuid: {detail}')
