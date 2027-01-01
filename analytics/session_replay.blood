@@ -520,7 +520,7 @@ priv fn session_replay_api(server: Server, req: Request) -> Option<PgResponse> n
                     FROM filtered c ORDER BY c.chunk_time, c.window_id, c.seq) lines),'') END
             """, [team.clone(),id.clone(),"${range.start}","${range.end}"])?
             if rows.is_empty() { return missing }
-            return pg_response(200, rows)
+            return pg_response_full(200, rows, "application/x-ndjson", "max-age=3600")
         }
         // ?format=rrweb: every window as JSONL lines, no source listing.
         if format == "rrweb" {
@@ -533,7 +533,7 @@ priv fn session_replay_api(server: Server, req: Request) -> Option<PgResponse> n
                     FROM dashhog.session_recording_chunk c, rec
                     WHERE c.recording_id=rec.id ORDER BY c.chunk_time, c.window_id, c.seq) lines),'')
             """, [team.clone(),id.clone()])?
-            return pg_response(200, rows)
+            return pg_response_full(200, rows, "application/x-ndjson", "max-age=3600")
         }
         // Legacy paged chunk envelope, kept for existing consumers.
         if format == "json" || replay_snapshots_paged(req.query) {

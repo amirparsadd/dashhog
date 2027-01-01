@@ -89,13 +89,14 @@ priv fn request(fd: std.os.Fd, port: str) -> Request needs { std.sys.Net, std.sy
     Request { method, path, query, body, headers }
 }
 
-priv fn reply(fd: std.os.Fd, status: u64, content: [u8], mime: str = "application/json") needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn reply(fd: std.os.Fd, status: u64, content: [u8], mime: str = "application/json", cache: str = "") needs { std.sys.Net } fails { std.sys.IoError } {
     let reason = if status == 200 { "OK" } else if status == 201 { "Created" } else if status == 204 { "No Content" } else { "Error" }
     if status == 204 {
         return std.sys.Net.send(fd, "HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: private, no-store\r\n\r\n")?
     }
     let length = content.len()
-    std.sys.Net.send(fd, "HTTP/1.1 $status $reason\r\nContent-Type: $mime\r\nContent-Length: $length\r\nConnection: close\r\nCache-Control: private, no-store\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\n\r\n")?
+    let cache_header = if cache.is_empty() { "private, no-store" } else { cache }
+    std.sys.Net.send(fd, "HTTP/1.1 $status $reason\r\nContent-Type: $mime\r\nContent-Length: $length\r\nConnection: close\r\nCache-Control: $cache_header\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\n\r\n")?
     std.sys.Net.send(fd, content)?
 }
 
@@ -118,6 +119,11 @@ priv fn reply_redirect(fd: std.os.Fd, location: str, session_cookie: str, csrf_c
     let session_header = if session_cookie.is_empty() { "" } else { "Set-Cookie: $session_cookie\r\n" }
     let csrf_header = if csrf_cookie.is_empty() { "" } else { "Set-Cookie: $csrf_cookie\r\n" }
     std.sys.Net.send(fd, "HTTP/1.1 302 Found\r\nLocation: $location\r\n${session_header}${csrf_header}Connection: close\r\nCache-Control: private, no-store\r\nContent-Length: 0\r\n\r\n")?
+}
+
+priv fn reply_pg(fd: std.os.Fd, res: PgResponse) needs { std.sys.Net } fails { std.sys.IoError } {
+    let mime = if res.mime.is_empty() { "application/json" } else { res.mime }
+    reply(fd, res.status, res.body, mime, res.cache)?
 }
 
 priv fn mime_type(path: str) -> str {
@@ -181,41 +187,41 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
     }
     if !ingestion && path != "/_health" && !path.starts_with("/static/") {
         let response = postgres_api(server, req) ?? return reply(fd, 503, "{}")?
-        if response is .Some(res) { return reply(fd, res.status, res.body)? }
+        if response is .Some(res) { return reply_pg(fd, res)? }
         let person = person_api(server, req) ?? return reply(fd, 503, "{}")?
-        if person is .Some(res) { return reply(fd, res.status, res.body)? }
+        if person is .Some(res) { return reply_pg(fd, res)? }
         let groups = group_api(server, req) ?? return reply(fd, 503, "{}")?
-        if groups is .Some(res) { return reply(fd, res.status, res.body)? }
+        if groups is .Some(res) { return reply_pg(fd, res)? }
         let cohort = cohort_api(server, req) ?? return reply(fd, 503, "{}")?
-        if cohort is .Some(res) { return reply(fd, res.status, res.body)? }
+        if cohort is .Some(res) { return reply_pg(fd, res)? }
         let experiment = experiment_api(server, req) ?? return reply(fd, 503, "{}")?
-        if experiment is .Some(res) { return reply(fd, res.status, res.body)? }
+        if experiment is .Some(res) { return reply_pg(fd, res)? }
         let annotation = annotation_api(server, req) ?? return reply(fd, 503, "{}")?
-        if annotation is .Some(res) { return reply(fd, res.status, res.body)? }
+        if annotation is .Some(res) { return reply_pg(fd, res)? }
         let event_definition = event_definition_api(server, req) ?? return reply(fd, 503, "{}")?
-        if event_definition is .Some(res) { return reply(fd, res.status, res.body)? }
+        if event_definition is .Some(res) { return reply_pg(fd, res)? }
         let action = action_api(server, req) ?? return reply(fd, 503, "{}")?
-        if action is .Some(res) { return reply(fd, res.status, res.body)? }
+        if action is .Some(res) { return reply_pg(fd, res)? }
         let survey = survey_api(server, req) ?? return reply(fd, 503, "{}")?
-        if survey is .Some(res) { return reply(fd, res.status, res.body)? }
+        if survey is .Some(res) { return reply_pg(fd, res)? }
         let property_definition = property_definition_api(server, req) ?? return reply(fd, 503, "{}")?
-        if property_definition is .Some(res) { return reply(fd, res.status, res.body)? }
+        if property_definition is .Some(res) { return reply_pg(fd, res)? }
         let tags = tag_definition_api(server, req) ?? return reply(fd, 503, "{}")?
-        if tags is .Some(res) { return reply(fd, res.status, res.body)? }
+        if tags is .Some(res) { return reply_pg(fd, res)? }
         let warnings = ingestion_warnings_api(server, req) ?? return reply(fd, 503, "{}")?
-        if warnings is .Some(res) { return reply(fd, res.status, res.body)? }
+        if warnings is .Some(res) { return reply_pg(fd, res)? }
         let dashboard = dashboard_api(server, req) ?? return reply(fd, 503, "{}")?
-        if dashboard is .Some(res) { return reply(fd, res.status, res.body)? }
+        if dashboard is .Some(res) { return reply_pg(fd, res)? }
         let session_replay = session_replay_api(server, req) ?? return reply(fd, 503, "{}")?
-        if session_replay is .Some(res) { return reply(fd, res.status, res.body)? }
+        if session_replay is .Some(res) { return reply_pg(fd, res)? }
         let error_tracking = error_tracking_api(server, req) ?? return reply(fd, 503, "{}")?
-        if error_tracking is .Some(res) { return reply(fd, res.status, res.body)? }
+        if error_tracking is .Some(res) { return reply_pg(fd, res)? }
         let web_analytics = web_analytics_api(server, req) ?? return reply(fd, 503, "{}")?
-        if web_analytics is .Some(res) { return reply(fd, res.status, res.body)? }
+        if web_analytics is .Some(res) { return reply_pg(fd, res)? }
         let alerts = alerts_api(server, req) ?? return reply(fd, 503, "{}")?
-        if alerts is .Some(res) { return reply(fd, res.status, res.body)? }
+        if alerts is .Some(res) { return reply_pg(fd, res)? }
         let log_entries = logs_api(server, req)
-        if log_entries is .Some(res) { return reply(fd, res.status, res.body)? }
+        if log_entries is .Some(res) { return reply_pg(fd, res)? }
     }
     if req.method == "GET" {
         if path == "/_health" { return reply(fd, 200, "{\"status\":\"ok\"}")? }
@@ -344,12 +350,12 @@ priv fn route(fd: std.os.Fd, base: Server, req: Request) needs { std.sys.Env, st
         server.token = if scope.is_null() { "" } else { token.clone() }
         if surveys {
             let response = survey_sdk(server, req) ?? return reply(fd, 503, "{}")?
-            return reply(fd, response.status, response.body)?
+            return reply_pg(fd, response)?
         }
         return scoped_route(fd, server, req)?
     }
     let shared = dashboard_shared_api(base, req) ?? return reply(fd, 503, "{}")?
-    if shared is .Some(res) { return reply(fd, res.status, res.body)? }
+    if shared is .Some(res) { return reply_pg(fd, res)? }
     if path == "/_ready" || path == "/_health" { return scoped_route(fd,base,req)? }
     let web = base.web
     if path.starts_with("/static/") {

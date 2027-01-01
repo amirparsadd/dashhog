@@ -3,10 +3,16 @@ namespace dashhog
 priv struct PgResponse {
     priv status: u64
     priv body: str
+    priv mime: str = ""
+    priv cache: str = ""
 }
 
 priv fn pg_response(status: u64, body: str) -> Option<PgResponse> {
     .Some(PgResponse { status, body: body.clone() })
+}
+
+priv fn pg_response_full(status: u64, body: str, mime: str, cache: str) -> Option<PgResponse> {
+    .Some(PgResponse { status, body: body.clone(), mime: mime.clone(), cache: cache.clone() })
 }
 
 priv fn pg_filter(query: str, name: str) -> str {
