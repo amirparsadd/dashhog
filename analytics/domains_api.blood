@@ -1,0 +1,286 @@
+namespace dashhog
+
+// Upstream (pin in verify/posthog.rev):
+// - Router: posthog/api/rest_router.py:328-333 registers `domains`
+//   (organization_domain.OrganizationDomainViewset) on the organizations
+//   router (rest_router.py, organizations_router.register at :275ff), i.e.
+//   /api/organizations/{organization_id}/domains/ with organization_id
+//   being a UUID or "@current".
+// - ViewSet: posthog/api/organization_domain.py:141-146
+//   (TeamAndOrgViewSetMixin + ModelViewSet, scope_object="organization",
+//   permission_classes=[OrganizationAdminWritePermissions,
+//   TimeSensitiveActionPermission], queryset ordered by "domain").
+//   Actions: verify (POST detail, :148-158), scim/logs (GET detail,
+//   :231-246, DEFERRED below), create 201 (:160-175), destroy 204
+//   (:192-229).
+// - Serializer: organization_domain.py:55-84 fields
+//   (id, domain, is_verified, verified_at, verification_challenge,
+//   jit_provisioning_enabled, sso_enforcement, scim_base_url); verified_at /
+//   verification_challenge / is_verified / scim_base_url read-only (:79-84),
+//   domain read-only on update (:86-90, :130-132), jit/sso dropped on
+//   create (:97-100), jit/sso rejected before verification (:110-120).
+//   Domain validation regex DOMAIN_REGEX at :34, message at :105-108.
+// - Model: posthog/models/organization_domain.py:155-172 (UUIDTModel uuid
+//   pk via posthog/models/utils.py:74-85, organization FK :160, domain
+//   unique CharField(128) :161, verification_challenge default :162,
+//   verified_at nullable :163-165, jit default false :167-169, sso blank
+//   :170-172); is_verified = bool(verified_at) (:233-239);
+//   attempt_verification DNS TXT check (:273-294; _complete_verification
+//   at :267-271 sets verified_at=now()).
+//
+// DashHog scoping: server.blood route() resolves the organization segment
+// (UUID or @current) through pg_scoped_team (postgres_scope.blood:31-41)
+// into server.instance.org before dispatch, and scoped_route
+// (server.blood:155-159) only intercepts members/invites under
+// /api/organizations/ -- every other organization tail, including domains,
+// falls through to generated_routes (server.blood:227-228). Rows here are
+// therefore scoped by organization_id = server.instance.org, which is the
+// exact upstream scope_object="organization". Non-GET organization writes
+// are additionally admin-gated centrally (server.blood:485-489, level>=8),
+// mirroring OrganizationAdminWritePermissions; possession of a valid DashHog
+// credential is enforced centrally before dispatch (401).
+//
+// Parity-v1 divergences (documented, see PR):
+// - verify: DNS TXT lookup (_posthog-challenge.<domain>) is not performed
+//   (Blood std.sys.Dns has no TXT resolver); the action records
+//   last_verification_retry and returns the row unchanged with 200 -- the
+//   same outcome as upstream when DNS has no matching challenge. A domain
+//   can therefore only become verified out-of-band in v1, and the
+//   already-verified 400 (organization_domain.py:152-153) is ported.
+// - scim/logs (organization_domain.py:231-246) is deferred: returns .None
+//   so the central fallback answers 404 until a SCIM-log vertical lands.
+// - Cloud/feature gates are not applied: create's automatic-provisioning
+//   PermissionDenied (organization_domain.py:94-95, is_cloud only) and the
+//   jit feature_not_available validation (:121-126) have no DashHog store
+//   (organizations carry no available_product_features; context.blood
+//   hardcodes []). DashHog is self-hosted, so jit may be set on verified
+//   domains without that gate.
+// - destroy's would_block_self guard (:198-211, needs
+//   organization.enforce_verified_domains + acting user's email domain) is
+//   deferred: plain delete returns 204 as upstream does when unguarded.
+// - Accessing another organization's domains resolves to central 404
+//   (pg_scoped_team finds no membership) where upstream answers 403
+//   (test_organization_domain.py:85-87); fixing that needs server.blood,
+//   outside this vertical's ownership.
+// - Analytics capture calls (_capture_domain_event, organization_domain.py
+//   :37-52) are not emitted in v1.
+
+priv fn domains_invalid(detail: str, code: str, attr: str) -> Option<PgResponse> {
+    let attribute = if attr.is_empty() { "null" } else { std.json.encode(attr) }
+    pg_response(400, "{\"type\":\"validation_error\",\"code\":\"$code\",\"detail\":${std.json.encode(detail)},\"attr\":$attribute}")
+}
+
+// One label of DOMAIN_REGEX (organization_domain.py:34):
+// [a-z0-9]+(-[a-z0-9]+)* -- starts/ends alphanumeric, single hyphens only.
+priv fn domains_label_valid(label: str) -> bool {
+    if label.is_empty() { return false }
+    let last = label.len() - 1
+    if label.byte(0) == 45 || label.byte(last) == 45 { return false }
+    let i: u64 = 0
+    while i < label.len() {
+        let b = label.byte(i)
+        let lower = b >= 97 && b <= 122
+        if !lower && !std.text.is_ascii_digit(b) && b != 45 { return false }
+        if b == 45 && i > 0 && label.byte(i - 1) == 45 { return false }
+        i += 1
+    }
+    true
+}
+
+// DOMAIN_REGEX full match: ^([a-z0-9]+(-[a-z0-9]+)*\.)+[a-z]{2,}$
+// At least two labels; the final label is letters only, length >= 2.
+priv fn domains_domain_valid(domain: str) -> bool {
+    if domain.is_empty() { return false }
+    let labels = domain.split(".")
+    if labels.len() < 2 { return false }
+    let idx: u64 = 0
+    while idx < labels.len() {
+        let label = labels[idx].clone()
+        if idx + 1 == labels.len() {
+            if label.len() < 2 { return false }
+            let i: u64 = 0
+            while i < label.len() {
+                let b = label.byte(i)
+                if !(b >= 97 && b <= 122) { return false }
+                i += 1
+            }
+        } else if !domains_label_valid(label) { return false }
+        idx += 1
+    }
+    true
+}
+
+test "domain regex mirrors upstream DOMAIN_REGEX matrix" {
+    // posthog/api/test/test_organization_domain.py
+    // TestOrganizationDomainValidationNoDB (invalid / valid lists).
+    assert domains_domain_valid("posthog.com")
+    assert domains_domain_valid("eu.posthog.com")
+    assert domains_domain_valid("a-b.c-d.example.co.uk")
+    assert domains_domain_valid("123.example.com")
+    assert !domains_domain_valid("test@posthog.com")
+    assert !domains_domain_valid("one.two.c")
+    assert !domains_domain_valid("--alpha.com")
+    assert !domains_domain_valid("javascript: alert(1)")
+    assert !domains_domain_valid("posthog")
+    assert !domains_domain_valid("posthog.c0m")
+    assert !domains_domain_valid("posthog..com")
+    assert !domains_domain_valid("-posthog.com")
+    assert !domains_domain_valid("posthog-.com")
+    assert !domains_domain_valid("posthog.com.")
+    assert !domains_domain_valid("Posthog.com")
+    assert !domains_domain_valid("")
+}
+
+// @migrate
+priv fn domains_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_organizationdomain (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            organization_id uuid NOT NULL REFERENCES posthog_organization ON DELETE CASCADE,
+            domain text NOT NULL UNIQUE,
+            verification_challenge text NOT NULL DEFAULT '',
+            verified_at timestamptz,
+            last_verification_retry timestamptz,
+            jit_provisioning_enabled boolean NOT NULL DEFAULT false,
+            sso_enforcement text NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS organizationdomain_org_domain ON posthog_organizationdomain(organization_id,domain);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn domains_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || parts[2]!="organizations" || parts[3].is_empty() || parts[4]!="domains" { return .None }
+    let org = server.instance.org.clone()
+    if org.is_empty() { return .None }
+    // pg_scoped_team (server.blood route()) has already resolved this
+    // segment; accept exactly the forms it resolves.
+    if parts[3]!="@current" && parts[3]!=org { return .None }
+    let not_found = r#"{"detail":"Not found."}"#
+    let bad = r#"{"detail":"Invalid request."}"#
+    let method_not_allowed = r#"{"detail":"Method not allowed."}"#
+    // scim/logs (organization_domain.py:231-246) deferred in parity-v1.
+    if parts.len()==8 && parts[6]=="scim" && parts[7]=="logs" { return .None }
+    let pk = if parts.len()>=6 { parts[5].clone() } else { "" }
+    let action = if parts.len()==7 { parts[6].clone() } else { "" }
+    if parts.len()>6 && action!="verify" { return pg_response(404,not_found) }
+    if parts.len()>7 { return pg_response(404,not_found) }
+    if !pk.is_empty() && (try std.Uuid.parse(pk)) is .Err(_) { return pg_response(404,not_found) }
+    let method = req.method
+    let doc = "jsonb_build_object('id',id::text,'domain',domain,'is_verified',verified_at IS NOT NULL,'verified_at',CASE WHEN verified_at IS NULL THEN null ELSE to_char(verified_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ') END,'verification_challenge',verification_challenge,'jit_provisioning_enabled',jit_provisioning_enabled,'sso_enforcement',sso_enforcement,'scim_base_url',null)"
+    if !action.is_empty() {
+        // verify action only (organization_domain.py:148-158): POST detail.
+        if method!="POST" { return pg_response(405,method_not_allowed) }
+        let existing = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_organizationdomain WHERE organization_id=$$1::uuid AND id=$$2::uuid", [org.clone(),pk.clone()])?
+        if existing.is_empty() { return pg_response(404,not_found) }
+        let row = std.json.Value.parse(existing) ?? return pg_response(404,not_found)
+        if trend_field(row,"is_verified").as_bool() == .Some(true) {
+            return domains_invalid("This domain has already been verified.","already_verified","")
+        }
+        // DNS attempt deferred (see header): record the retry, row unchanged.
+        let updated = pg_query(server.pg, """
+            UPDATE dashhog.posthog_organizationdomain SET last_verification_retry=now()
+            WHERE organization_id=$$1::uuid AND id=$$2::uuid
+            RETURNING $doc
+        """, [org.clone(),pk.clone()])?
+        if updated.is_empty() { return pg_response(404,not_found) }
+        return pg_response(200,updated)
+    }
+    if method=="GET" && pk.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit==0 || limit>2147483647 || offset>2147483647 { return pg_response(400,"{}") }
+        let row = pg_query(server.pg, """
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_organizationdomain WHERE organization_id=$$1::uuid),'next',null,'previous',null,
+                'results',coalesce(jsonb_agg($doc ORDER BY domain),'[]'))
+            FROM (SELECT *,row_number() OVER (ORDER BY domain) rn FROM dashhog.posthog_organizationdomain WHERE organization_id=$$1::uuid) s
+            WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+        """, [org.clone(),"$offset","$limit"])?
+        return pg_response(200,row)
+    }
+    if method=="GET" && !pk.is_empty() {
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_organizationdomain WHERE organization_id=$$1::uuid AND id=$$2::uuid", [org.clone(),pk])?
+        if row.is_empty() { return pg_response(404,not_found) }
+        return pg_response(200,row)
+    }
+    if method=="POST" && pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return pg_response(400,bad)
+        if !body.is_object() { return pg_response(400,bad) }
+        let dv = body.get_view("domain") ?? return domains_invalid("This field is required.","required","domain")
+        if dv.is_null() { return domains_invalid("This field may not be null.","null","domain") }
+        if !dv.is_str() { return domains_invalid("Not a valid string.","invalid","domain") }
+        let domain = dv.as_str() ?? return pg_response(400,bad)
+        if domain.is_empty() { return domains_invalid("This field may not be blank.","blank","domain") }
+        if domain.len()>128 { return domains_invalid("Ensure this field has no more than 128 characters.","max_length","domain") }
+        if !domains_domain_valid(domain) {
+            return domains_invalid("Please enter a valid domain or subdomain name.","invalid_input","domain")
+        }
+        let dup = pg_query(server.pg, "SELECT domain FROM dashhog.posthog_organizationdomain WHERE domain=$$1", [domain.clone()])?
+        if !dup.is_empty() {
+            return domains_invalid("domain with this domain already exists.","unique","domain")
+        }
+        // jit/sso_enforcement are dropped on create (organization_domain.py:97-100)
+        // and read-only fields supplied by the client are ignored (:79-84).
+        let created_id = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_organizationdomain(organization_id,domain,verification_challenge)
+            VALUES($$1::uuid,$$2,replace(gen_random_uuid()::text,'-','')||replace(gen_random_uuid()::text,'-',''))
+            RETURNING id::text
+        """, [org.clone(),domain])?
+        if created_id.is_empty() { return pg_response(400,bad) }
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_organizationdomain WHERE organization_id=$$1::uuid AND id=$$2::uuid", [org.clone(),created_id])?
+        return pg_response(201,row)
+    }
+    if (method=="PATCH" || method=="PUT") && !pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return pg_response(400,bad)
+        if !body.is_object() { return pg_response(400,bad) }
+        let existing = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_organizationdomain WHERE organization_id=$$1::uuid AND id=$$2::uuid", [org.clone(),pk.clone()])?
+        if existing.is_empty() { return pg_response(404,not_found) }
+        let row = std.json.Value.parse(existing) ?? return pg_response(404,not_found)
+        let verified = trend_field(row,"is_verified").as_bool() == .Some(true)
+        let has_jit = body.get_view("jit_provisioning_enabled") is .Some(_)
+        let has_sso = body.get_view("sso_enforcement") is .Some(_)
+        let jit_text = if trend_field(row,"jit_provisioning_enabled").as_bool() == .Some(true) { "true" } else { "false" }
+        let sso_text = field(row,"sso_enforcement")
+        if has_jit {
+            let jv = trend_field(body,"jit_provisioning_enabled")
+            let jb = jv.as_bool() ?? return domains_invalid("Must be a valid boolean.","invalid","jit_provisioning_enabled")
+            jit_text = if jb { "true" } else { "false" }
+        }
+        if has_sso {
+            let sv = trend_field(body,"sso_enforcement")
+            if sv.is_null() { return domains_invalid("This field may not be null.","null","sso_enforcement") }
+            if !sv.is_str() { return domains_invalid("Not a valid string.","invalid","sso_enforcement") }
+            sso_text = sv.as_str() ?? return pg_response(400,bad)
+            if sso_text.len()>28 { return domains_invalid("Ensure this field has no more than 28 characters.","max_length","sso_enforcement") }
+        }
+        // UPDATE_ONLY_WHEN_VERIFIED gate (organization_domain.py:58-61,114-120),
+        // jit checked before sso (dict order). domain itself is immutable
+        // (:86-90,:130-132) and read-only fields are ignored.
+        if !verified && has_jit {
+            return domains_invalid("This attribute cannot be updated until the domain is verified.","verification_required","jit_provisioning_enabled")
+        }
+        if !verified && has_sso {
+            return domains_invalid("This attribute cannot be updated until the domain is verified.","verification_required","sso_enforcement")
+        }
+        let updated = pg_query(server.pg, """
+            UPDATE dashhog.posthog_organizationdomain
+            SET jit_provisioning_enabled=$$3::boolean, sso_enforcement=$$4
+            WHERE organization_id=$$1::uuid AND id=$$2::uuid
+            RETURNING $doc
+        """, [org.clone(),pk,jit_text,sso_text])?
+        if updated.is_empty() { return pg_response(404,not_found) }
+        return pg_response(200,updated)
+    }
+    if method=="DELETE" && !pk.is_empty() {
+        let row = pg_query(server.pg, "DELETE FROM dashhog.posthog_organizationdomain WHERE organization_id=$$1::uuid AND id=$$2::uuid RETURNING id::text", [org.clone(),pk])?
+        if row.is_empty() { return pg_response(404,not_found) }
+        return pg_response(204,"")
+    }
+    pg_response(405,method_not_allowed)
+}
