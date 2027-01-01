@@ -55,15 +55,17 @@ def run(stack, binary):
     check(empty == {'results': [], 'last_read': None}, f'empty list: {empty}')
 
     # Seed: other user, a flag owned by user 1, and activity rows.
+    # psql appends the "INSERT 0 1" command tag after RETURNING output;
+    # keep only the id line or it leaks into the seeding SQL below.
     other_id = stack.pg_query(db, """
         INSERT INTO dashhog.posthog_user(uuid,email,first_name,last_name,distinct_id)
         VALUES(gen_random_uuid(),'other-notif@example.com','Other','User',gen_random_uuid()::text)
         RETURNING id
-    """)
+    """).splitlines()[0].strip()
     flag_id = stack.pg_query(db, """
         INSERT INTO dashhog.posthog_featureflag(team_id,key,name,created_by_id)
         VALUES(1,'owned-flag','Owned flag',1) RETURNING id
-    """)
+    """).splitlines()[0].strip()
     stack.pg_query(db, f"""
         INSERT INTO dashhog.posthog_activitylog
             (team_id,organization_id,user_id,activity,item_id,scope,detail,created_at)
@@ -145,7 +147,7 @@ def run(stack, binary):
             (team_id,organization_id,user_id,activity,item_id,scope,detail,created_at)
         SELECT 1, organization_id, {other_id}, 'updated', '42', 'Insight', '{{}}',
                now() - interval '2 hours' - make_interval(mins => i)
-        FROM dashhog.posthog_team WHERE id=1, generate_series(0, 11) AS i
+        FROM dashhog.posthog_team t, generate_series(0, 11) AS i WHERE t.id=1
     """)
     top = send('GET', base + '?unread=true')
     check(len(top['results']) == 10 and all(r['scope'] == 'Insight' for r in top['results']),
