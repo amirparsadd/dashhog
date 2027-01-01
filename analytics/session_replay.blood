@@ -5,6 +5,37 @@ namespace dashhog
 // capture replay validation in rust/capture/src/events/recordings.rs at
 // verify/posthog.rev. Snapshot payloads are stored as ordered chunks in
 // PostgreSQL here; upstream keeps them in object storage (out of scope).
+//
+// Playback (snapshots action) mirrors the frontend player's two-call
+// protocol, not a plain chunk list:
+// - GET snapshots with no source/paging params lists blob_v2 sources:
+//   lib/api.ts listSnapshotSources (4410-4419) expects
+//   SessionRecordingSnapshotResponse {sources, replay_proxy_token,
+//   block_token, block_token_expires_at} (types.ts 1528-1534) and
+//   snapshotDataLogic.tsx (448-463) throws unless `sources` is present.
+//   Upstream recordings.py _gather_session_recording_sources (904-928)
+//   builds one source per storage block; here one source per window_id,
+//   blob_key is its ordinal index ordered by first chunk time.
+// - GET snapshots?source=blob_v2&start_blob_key=N&end_blob_key=M returns
+//   JSONL lines {"window_id":..,"data":[rrweb events]}: snapshotDataLogic
+//   (475-485, 509-513) sends that range with decompress=false, and
+//   replay-shared parseJsonSnapshots (process-all-snapshots.ts 614-628,
+//   mock at __mocks__/recording_snapshots.ts:8) consumes exactly that
+//   per-line shape. Upstream serves snappy length-prefixed blocks when
+//   decompress=false (recordings.py 1015-1024, recording_snapshots.py
+//   221-226 length_prefix_blocks); we always serve uncompressed lines,
+//   which the frontend text fallback decodes (parse-encoded-snapshots.ts
+//   149-152). Content-Type stays application/json because PgResponse
+//   carries no mime (server.blood reply wiring, out of scope here).
+// - ?format=rrweb returns the same JSONL for every window without a
+//   source range. The legacy paged envelope {id,count,results:[{seq,
+//   window_id,timestamp,data}]} is kept when limit/offset/window_id (or
+//   format=json) is present, and its keys are also retained alongside
+//   `sources` in the listing, for existing bare/paged consumers.
+// Click/keypress/mouse_activity counts are tallied at ingest from rrweb
+// incremental events (see replay_activity_counts); console_*, active_/
+// inactive_seconds and activity_score stay null: upstream derives them
+// from the log-entries/gap pipelines, not from snapshot chunks.
 
 priv fn session_replay_migrations() -> str {
     """
@@ -40,6 +71,9 @@ priv fn session_replay_migrations() -> str {
     );
     CREATE INDEX IF NOT EXISTS session_recording_chunk_order
         ON dashhog.session_recording_chunk(recording_id, chunk_time, window_id, seq);
+    ALTER TABLE dashhog.session_recording ADD COLUMN IF NOT EXISTS click_count bigint NOT NULL DEFAULT 0;
+    ALTER TABLE dashhog.session_recording ADD COLUMN IF NOT EXISTS keypress_count bigint NOT NULL DEFAULT 0;
+    ALTER TABLE dashhog.session_recording ADD COLUMN IF NOT EXISTS mouse_activity_count bigint NOT NULL DEFAULT 0;
     CREATE OR REPLACE FUNCTION dashhog.session_recording_ingest(tid bigint, batch text)
     RETURNS void LANGUAGE plpgsql SET search_path=dashhog AS $$ingest$$
     DECLARE line text; item jsonb; rid uuid; added bigint;
@@ -72,6 +106,9 @@ priv fn session_replay_migrations() -> str {
                 UPDATE dashhog.session_recording
                 SET snapshot_count=snapshot_count+1,
                     size_bytes=size_bytes+octet_length((item->>7)::text),
+                    click_count=coalesce(click_count,0)+coalesce((item->>9)::bigint,0),
+                    keypress_count=coalesce(keypress_count,0)+coalesce((item->>10)::bigint,0),
+                    mouse_activity_count=coalesce(mouse_activity_count,0)+coalesce((item->>11)::bigint,0),
                     updated_at=now()
                 WHERE id=rid;
             END IF;
@@ -85,7 +122,7 @@ priv fn session_replay_migrations() -> str {
             'recording_duration', coalesce(extract(epoch from (r.end_time-r.start_time))::bigint,0),
             'active_seconds', null, 'inactive_seconds', null,
             'start_time', r.start_time, 'end_time', r.end_time,
-            'click_count', null, 'keypress_count', null, 'mouse_activity_count', null,
+            'click_count', coalesce(r.click_count,0), 'keypress_count', coalesce(r.keypress_count,0), 'mouse_activity_count', coalesce(r.mouse_activity_count,0),
             'console_log_count', null, 'console_warn_count', null, 'console_error_count', null,
             'start_url', r.start_url,
             'retention_period_days', null, 'expiry_time', null, 'recording_ttl', null,
@@ -226,6 +263,122 @@ test "replay date bounds accept timestamps and expand plain dates" {
     assert replay_bound("junk", false) is .None
 }
 
+// rrweb constants (mobile-replay schema rr-web-schema.json definitions):
+// IncrementalSource MouseMove=1, MouseInteraction=2, Input=5, TouchMove=6;
+// MouseInteractions Click=2, ContextMenu=3, DoubleClick=4, TouchEnd=9.
+// This mirrors recording-api's FeatureRecorder.observe (rust replay-core
+// inspect/features.rs is_click/is_keypress, rrweb.rs:4,10-15,23-27):
+// click = type 3 + source 2 + interaction in {2,3,4,9}; keypress = type 3 +
+// source 5; mouse_activity = type 3 + source in {1,2,6}. Other counters
+// (rage/dead clicks, console) need cross-event state and stay null.
+@derive(Copy)
+priv struct ReplayActivity {
+    priv clicks: u64
+    priv keypresses: u64
+    priv mouse_activity: u64
+}
+
+priv fn replay_activity_counts(data: std.json.Value) -> ReplayActivity {
+    let clicks = 0u64
+    let keypresses = 0u64
+    let mouse_activity = 0u64
+    let events: Vec<std.json.Value> = []
+    if data.is_array() {
+        for i in 0..data.len() {
+            events.push(data.at(i) ?? .Null)
+        }
+    } else if data.is_object() {
+        events.push(data.clone())
+    }
+    for ev in events {
+        if trend_field(ev, "type").as_u64() != .Some(3) { continue }
+        let inner = trend_field(ev, "data")
+        let source = trend_field(inner, "source").as_u64() ?? continue
+        if source == 1 || source == 2 || source == 6 { mouse_activity += 1 }
+        if source == 5 { keypresses += 1 }
+        if source == 2 {
+            let kind = trend_field(inner, "type").as_u64() ?? 999
+            if kind == 2 || kind == 3 || kind == 4 || kind == 9 { clicks += 1 }
+        }
+    }
+    ReplayActivity { clicks, keypresses, mouse_activity }
+}
+
+test "replay activity counts follow rrweb incremental sources" {
+    let data = std.json.Value.parse(r#"[
+        {"type":3,"timestamp":1,"data":{"source":2,"type":2}},
+        {"type":3,"timestamp":2,"data":{"source":2,"type":4}},
+        {"type":3,"timestamp":3,"data":{"source":2,"type":3}},
+        {"type":3,"timestamp":4,"data":{"source":2,"type":9}},
+        {"type":3,"timestamp":5,"data":{"source":2,"type":1}},
+        {"type":3,"timestamp":6,"data":{"source":1,"positions":[]}},
+        {"type":3,"timestamp":7,"data":{"source":6}},
+        {"type":3,"timestamp":8,"data":{"source":5,"text":"a"}},
+        {"type":3,"timestamp":9,"data":{"source":5,"text":"b"}},
+        {"type":3,"timestamp":10,"data":{"source":0}},
+        {"type":2,"timestamp":11,"data":{"source":2,"type":2}},
+        {"type":3,"timestamp":12,"data":{"source":2,"type":2.5}},
+        "junk",
+        {"type":3,"timestamp":13}
+    ]"#)?
+    let counts = replay_activity_counts(data)
+    assert counts.clicks == 4 && counts.keypresses == 2 && counts.mouse_activity == 8
+    let single = replay_activity_counts(std.json.Value.parse(r#"{"type":3,"data":{"source":2,"type":2}}"#)?)
+    assert single.clicks == 1 && single.keypresses == 0 && single.mouse_activity == 1
+    let none = replay_activity_counts(std.json.Value.parse(r#"{"type":2,"data":{}}"#)?)
+    assert none.clicks == 0 && none.keypresses == 0 && none.mouse_activity == 0
+}
+
+// recording_snapshots.py SessionRecordingSnapshotsRequestSerializer.validate
+// (204-218): blob_v2 requires both keys, integer-parsed, and
+// end-start <= SNAPSHOT_MAX_BLOB_KEYS_PLAYER (100, line 70).
+@derive(Copy)
+priv struct ReplayBlobRange {
+    priv start: u64
+    priv end: u64
+}
+
+priv fn replay_blob_range(start_raw: str, end_raw: str) -> Option<ReplayBlobRange> {
+    if start_raw.is_empty() || end_raw.is_empty() { return .None }
+    let start = std.text.parse_u64(start_raw) ?? return .None
+    let end = std.text.parse_u64(end_raw) ?? return .None
+    if end < start || end - start > 100 { return .None }
+    .Some(ReplayBlobRange { start, end })
+}
+
+test "replay snapshot blob ranges mirror upstream validation" {
+    let first = replay_blob_range("0", "0") ?? fail std.Malformed { at: 0 }
+    assert first.start == 0 && first.end == 0
+    let widest = replay_blob_range("3", "103") ?? fail std.Malformed { at: 0 }
+    assert widest.start == 3 && widest.end == 103
+    assert replay_blob_range("0", "101") is .None
+    assert replay_blob_range("5", "4") is .None
+    assert replay_blob_range("", "0") is .None
+    assert replay_blob_range("0", "") is .None
+    assert replay_blob_range("a", "1") is .None
+    assert replay_blob_range("-1", "1") is .None
+    assert replay_blob_range("1.5", "2") is .None
+}
+
+// The player never sends limit/offset/window_id (api.ts getSnapshots uses
+// source/blob keys, listSnapshotSources sends no params), so their presence
+// selects the legacy paged chunk envelope instead of the sources listing.
+priv fn replay_snapshots_paged(query: str) -> bool {
+    for pair in query.split("&") {
+        if pair.starts_with("limit=") || pair.starts_with("offset=") || pair.starts_with("window_id=") { return true }
+    }
+    false
+}
+
+test "replay snapshots paging detection keeps the legacy chunk envelope reachable" {
+    assert replay_snapshots_paged("window_id=win-1&offset=1&limit=1")
+    assert replay_snapshots_paged("limit=5")
+    assert replay_snapshots_paged("offset=0")
+    assert !replay_snapshots_paged("")
+    assert !replay_snapshots_paged("source=blob_v2&start_blob_key=0&end_blob_key=0&decompress=false")
+    assert !replay_snapshots_paged("xlimit=5&mylimit=1")
+}
+
 // Mirror person_ingest: one SQL function call per batch, chunks appended in
 // arrival order. Called from persist_events (clickhouse.blood) alongside
 // person_ingest, so both the v0 capture() and v1 capture_v1() lanes and the
@@ -237,7 +390,8 @@ priv fn replay_ingest(pg: Postgres, team: str, events: str) needs { std.sys.Dns,
         if line.is_empty() { continue }
         let ev = std.json.Value.parse(line) ?? fail std.Malformed { at: 0 }
         let chunk = replay_chunk(ev) ?? continue
-        batch.push("[${std.json.encode(chunk.session_id)},${std.json.encode(chunk.window_id)},${std.json.encode(chunk.distinct_id)},${std.json.encode(chunk.timestamp)},${std.json.encode(chunk.uuid)},${std.json.encode(chunk.source)},${std.json.encode(chunk.library)},${chunk.data.encode()},${std.json.encode(chunk.url)}]\n")
+        let activity = replay_activity_counts(chunk.data)
+        batch.push("[${std.json.encode(chunk.session_id)},${std.json.encode(chunk.window_id)},${std.json.encode(chunk.distinct_id)},${std.json.encode(chunk.timestamp)},${std.json.encode(chunk.uuid)},${std.json.encode(chunk.source)},${std.json.encode(chunk.library)},${chunk.data.encode()},${std.json.encode(chunk.url)},${activity.clicks},${activity.keypresses},${activity.mouse_activity}]\n")
     }
     if batch.is_empty() { return }
     let tid = pg_query(pg,"SELECT id FROM dashhog.posthog_team WHERE uuid=$$1",[team.clone()])?
@@ -342,20 +496,83 @@ priv fn session_replay_api(server: Server, req: Request) -> Option<PgResponse> n
 
     if action == "snapshots" {
         if req.method != "GET" { return method }
-        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 1000
-        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
-        if limit>10000 || offset>9223372036854774807 { return bad }
-        if limit==0 { limit=1000 }
-        let window_id = pg_filter(req.query,"window_id")
+        let source_param = pg_filter(req.query,"source")
+        let format = pg_filter(req.query,"format")
+        if !source_param.is_empty() && source_param != "blob_v2" { return bad }
+        if !format.is_empty() && format != "rrweb" && format != "json" { return bad }
+        // blob_v2 range: one JSONL line per chunk in the requested windows,
+        // shaped {"window_id":..,"data":[events]} for parseJsonSnapshots.
+        // decompress is validated like upstream's BooleanField but ignored:
+        // lines are always served uncompressed (see header note).
+        if source_param == "blob_v2" {
+            let range = replay_blob_range(pg_filter(req.query,"start_blob_key"), pg_filter(req.query,"end_blob_key")) ?? return bad
+            let decompress = pg_filter(req.query,"decompress")
+            if !decompress.is_empty() && decompress != "true" && decompress != "false" && decompress != "1" && decompress != "0" { return bad }
+            let rows = pg_query(server.pg, """
+                WITH rec AS (SELECT id FROM dashhog.session_recording WHERE team_id=$$1::bigint AND session_id=$$2),
+                wins AS (SELECT c.window_id AS wid, (row_number() OVER (ORDER BY min(c.chunk_time), c.window_id)-1) AS idx
+                    FROM dashhog.session_recording_chunk c, rec
+                    WHERE c.recording_id=rec.id GROUP BY c.window_id),
+                filtered AS (SELECT c.* FROM dashhog.session_recording_chunk c, rec, wins
+                    WHERE c.recording_id=rec.id AND wins.wid=c.window_id AND wins.idx BETWEEN $$3::bigint AND $$4::bigint)
+                SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM rec) OR $$4::bigint >= (SELECT count(*) FROM wins) THEN '' ELSE coalesce((SELECT string_agg(line, E'\n') FROM (
+                    SELECT jsonb_build_object('window_id',c.window_id,'data',CASE WHEN jsonb_typeof(c.data::jsonb)='array' THEN c.data::jsonb ELSE jsonb_build_array(c.data::jsonb) END)::text AS line
+                    FROM filtered c ORDER BY c.chunk_time, c.window_id, c.seq) lines),'') END
+            """, [team.clone(),id.clone(),"${range.start}","${range.end}"])?
+            if rows.is_empty() { return missing }
+            return pg_response(200, rows)
+        }
+        // ?format=rrweb: every window as JSONL lines, no source listing.
+        if format == "rrweb" {
+            let exists = pg_query(server.pg, "SELECT 1 FROM dashhog.session_recording WHERE team_id=$$1::bigint AND session_id=$$2", [team.clone(),id.clone()])?
+            if exists.is_empty() { return missing }
+            let rows = pg_query(server.pg, """
+                WITH rec AS (SELECT id FROM dashhog.session_recording WHERE team_id=$$1::bigint AND session_id=$$2)
+                SELECT coalesce((SELECT string_agg(line, E'\n') FROM (
+                    SELECT jsonb_build_object('window_id',c.window_id,'data',CASE WHEN jsonb_typeof(c.data::jsonb)='array' THEN c.data::jsonb ELSE jsonb_build_array(c.data::jsonb) END)::text AS line
+                    FROM dashhog.session_recording_chunk c, rec
+                    WHERE c.recording_id=rec.id ORDER BY c.chunk_time, c.window_id, c.seq) lines),'')
+            """, [team.clone(),id.clone()])?
+            return pg_response(200, rows)
+        }
+        // Legacy paged chunk envelope, kept for existing consumers.
+        if format == "json" || replay_snapshots_paged(req.query) {
+            let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 1000
+            let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+            if limit>10000 || offset>9223372036854774807 { return bad }
+            if limit==0 { limit=1000 }
+            let window_id = pg_filter(req.query,"window_id")
+            let rows = pg_query(server.pg, """
+                WITH rec AS (SELECT id FROM dashhog.session_recording WHERE team_id=$$1::bigint AND session_id=$$2),
+                filtered AS (SELECT c.* FROM dashhog.session_recording_chunk c, rec
+                    WHERE c.recording_id=rec.id AND ($$3='' OR c.window_id=$$3))
+                SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM rec) THEN '' ELSE jsonb_build_object(
+                    'id',$$2,'count',(SELECT count(*) FROM filtered),
+                    'results',coalesce((SELECT jsonb_agg(jsonb_build_object('seq',c.seq,'window_id',c.window_id,'timestamp',c.chunk_time,'data',c.data::jsonb) ORDER BY c.chunk_time, c.window_id, c.seq)
+                        FROM (SELECT * FROM filtered ORDER BY chunk_time, window_id, seq LIMIT $$4::bigint OFFSET $$5::bigint) c),'[]'::jsonb))::text END
+            """, [team.clone(),id.clone(),window_id.clone(),"$limit","$offset"])?
+            if rows.is_empty() { return missing }
+            return pg_response(200, rows)
+        }
+        // Sources listing (the player's first call): one blob_v2 source per
+        // window, blob_key = ordinal. Legacy id/count/results keys ride
+        // along so bare consumers keep working; tokens are null because
+        // there is no block/proxy signing here (player then falls back to
+        // this endpoint for every block, snapshotDataLogic.tsx 283-295).
         let rows = pg_query(server.pg, """
             WITH rec AS (SELECT id FROM dashhog.session_recording WHERE team_id=$$1::bigint AND session_id=$$2),
-            filtered AS (SELECT c.* FROM dashhog.session_recording_chunk c, rec
-                WHERE c.recording_id=rec.id AND ($$3='' OR c.window_id=$$3))
+            wins AS (SELECT c.window_id AS wid, min(c.chunk_time) AS mn, max(c.chunk_time) AS mx,
+                (row_number() OVER (ORDER BY min(c.chunk_time), c.window_id)-1) AS idx
+                FROM dashhog.session_recording_chunk c, rec
+                WHERE c.recording_id=rec.id GROUP BY c.window_id),
+            filtered AS (SELECT c.* FROM dashhog.session_recording_chunk c, rec WHERE c.recording_id=rec.id)
             SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM rec) THEN '' ELSE jsonb_build_object(
+                'sources',coalesce((SELECT jsonb_agg(jsonb_build_object('source','blob_v2','start_timestamp',w.mn,'end_timestamp',w.mx,'blob_key',w.idx::text) ORDER BY w.idx) FROM wins w),'[]'::jsonb),
+                'replay_proxy_token',null,'block_token',null,'block_token_expires_at',null,
                 'id',$$2,'count',(SELECT count(*) FROM filtered),
                 'results',coalesce((SELECT jsonb_agg(jsonb_build_object('seq',c.seq,'window_id',c.window_id,'timestamp',c.chunk_time,'data',c.data::jsonb) ORDER BY c.chunk_time, c.window_id, c.seq)
-                    FROM (SELECT * FROM filtered ORDER BY chunk_time, window_id, seq LIMIT $$4::bigint OFFSET $$5::bigint) c),'[]'::jsonb))::text END
-        """, [team.clone(),id.clone(),window_id.clone(),"$limit","$offset"])?
+                    FROM (SELECT * FROM filtered ORDER BY chunk_time, window_id, seq LIMIT 1000) c),'[]'::jsonb))::text END
+        """, [team.clone(),id.clone()])?
         if rows.is_empty() { return missing }
         return pg_response(200, rows)
     }
