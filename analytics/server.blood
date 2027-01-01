@@ -312,7 +312,7 @@ priv fn serve() needs { std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Net, st
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.eprintln("DashHog listening on http://$bind:$port")
     loop {
-        let _ = (try alerts_evaluate_due(server.clone())).ok()
+        let _ = (try alerts_evaluate_due(server)).ok()
         let fd = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move fd)
         let req = request(fd, port) ?? {
