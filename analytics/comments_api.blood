@@ -419,13 +419,13 @@ priv fn comment_task_transition(server: Server, team: str, pk: str, complete: bo
             UPDATE dashhog.posthog_comment SET completed_at=now(), completed_by_id=NULLIF($$3,'')::bigint, updated_at=now()
             WHERE team_id=$$1::bigint AND id=$$2::uuid AND completed_at IS NULL
             RETURNING id::text
-        """, [team.clone(), pk.clone(), user_id.clone()])?
+        """, [team.clone(), pk.clone(), user_id])?
     } else {
         pg_query(server.pg, """
             UPDATE dashhog.posthog_comment SET completed_at=NULL, completed_by_id=NULL, updated_at=now()
             WHERE team_id=$$1::bigint AND id=$$2::uuid AND completed_at IS NOT NULL
             RETURNING id::text
-        """, [team.clone(), pk.clone(), user_id.clone()])?
+        """, [team.clone(), pk.clone()])?
     }
     if changed.is_empty() {
         return pg_response(400, if complete { r#"{"detail":"Task is already complete"}"# } else { r#"{"detail":"Task is already open"}"# })
