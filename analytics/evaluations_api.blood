@@ -1,0 +1,432 @@
+namespace dashhog
+
+// LLM evaluations (parity-v1 CRUD).
+// Upstream: products/ai_observability/backend/routes.py:195 registers
+//   routers.projects.register(r"evaluations", EvaluationViewSet, "project_evaluations", ["team_id"])
+//   -> /api/projects/{id}/evaluations/ (environments alias used in tests,
+//   products/ai_observability/backend/api/test/test_evaluations.py:498).
+// ViewSet: products/ai_observability/backend/api/evaluations.py:1835
+//   EvaluationViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin,
+//   ForbidDestroyModel, ModelViewSet): list 1894, retrieve 1899, create 1904
+//   (201), update/partial_update 1909/1914, safely_get_queryset 1864-1870
+//   (team-scoped, order -created_at,id, deleted=False except on update),
+//   safely_get_object 1872-1880 (custom 404 message naming the pk).
+// Serializer: evaluations.py:422 EvaluationSerializer, fields 504-517
+//   (id,name,description,directory_id,enabled,status,status_reason,
+//   status_reason_detail,evaluation_type,evaluation_config,output_type,
+//   output_config,conditions,target,target_config,model_configuration,
+//   created_at,updated_at,created_by,deleted,user_access_level);
+//   read_only_fields 520-528 (clients toggle `enabled`, status is coerced
+//   by Evaluation.save(), models/evaluations.py:177-216).
+// Model: models/evaluations.py:66-150 Evaluation (llm_analytics_evaluation,
+//   UUID pk, soft-delete `deleted` flag, status active/paused/error).
+//   EvaluationType llm_judge/hog/sentiment and OutputType
+//   boolean/numeric/categorical/sentiment: models/evaluation_configs.py:9-23.
+// Hard delete is forbidden (posthog/api/forbid_destroy_model.py:13-14 ->
+//   405 empty), soft delete goes through PATCH {"deleted": true}
+//   (test_evaluations.py:1599 test_delete_method_returns_405, 3014).
+// Filter: evaluations.py:1007-1042 EvaluationFilter (search on
+//   name/description, directory_id, directory_id__isnull, enabled,
+//   evaluation_type choice, order_by created_at/updated_at/name, id__in).
+// Deferred (noted in PR): detail=False actions overview/test_hog/
+//   test_on_sample/sample_traffic and runs/score-distribution (evaluations.py
+//   actions from ~1919 on, execution/scoring engines), evaluation_runs
+//   (api/evaluation_runs.py:66-206 enqueues a Temporal workflow, 202),
+//   evaluation_reports creation on create/update (api/evaluations.py:1795+
+//   create_evaluation/update_evaluation), per-object access levels
+//   (AccessControlPermission), created_by user object (null here),
+//   model_configuration/provider-key validation and full
+//   validate_evaluation_configs pydantic normalization
+//   (models/evaluation_configs.py) beyond the defaults merged below.
+
+// @migrate
+priv fn evaluations_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046200,7); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_llm_evaluation (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            name text NOT NULL,
+            description text NOT NULL DEFAULT '',
+            directory_id uuid,
+            enabled boolean NOT NULL DEFAULT false,
+            status text NOT NULL DEFAULT 'paused',
+            status_reason text,
+            status_reason_detail text,
+            evaluation_type text NOT NULL,
+            evaluation_config jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(evaluation_config)='object'),
+            output_type text NOT NULL,
+            output_config jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(output_config)='object'),
+            conditions jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(conditions)='array'),
+            target text NOT NULL DEFAULT 'generation',
+            target_config jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(target_config)='object'),
+            model_configuration jsonb,
+            deleted boolean NOT NULL DEFAULT false,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE INDEX IF NOT EXISTS llm_evaluation_team_created_idx ON posthog_llm_evaluation(team_id,created_at DESC,id);
+        CREATE INDEX IF NOT EXISTS llm_evaluation_team_enabled_idx ON posthog_llm_evaluation(team_id,enabled);
+        CREATE INDEX IF NOT EXISTS llm_evaluation_team_dir_idx ON posthog_llm_evaluation(team_id,directory_id,created_at DESC,id);
+        COMMIT;
+    """, [])?
+}
+
+// EvaluationSerializer doc fragment (evaluations.py:504-517). created_by is
+// the UserBasicSerializer upstream; we have no user row to join here, so it
+// is null (same gap as llm_analytics_api.blood datasets).
+priv fn evaluations_doc() -> str {
+    "jsonb_build_object('id',id::text,'name',name,'description',description,'directory_id',directory_id::text,'enabled',enabled,'status',status,'status_reason',status_reason,'status_reason_detail',status_reason_detail,'evaluation_type',evaluation_type,'evaluation_config',evaluation_config,'output_type',output_type,'output_config',output_config,'conditions',conditions,'target',target,'target_config',target_config,'model_configuration',model_configuration,'created_at',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'updated_at',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'created_by',null::jsonb,'deleted',deleted,'user_access_level','admin')"
+}
+
+priv fn evaluations_bool(raw: str) -> Option<bool> {
+    let value = std.text.ascii_lower_str(raw)
+    if value=="true" || value=="1" || value=="t" || value=="yes" || value=="on" { return .Some(true) }
+    if value=="false" || value=="0" || value=="f" || value=="no" || value=="off" { return .Some(false) }
+    .None
+}
+
+// EvaluationFilter.order_by choices (evaluations.py:1018-1032); the queryset
+// default is -created_at with id tie-break (1865). "" means invalid.
+priv fn evaluations_order(raw: str) -> str {
+    let value = if raw.is_empty() { "-created_at" } else { raw }
+    if value=="created_at" { return "created_at ASC,id ASC" }
+    if value=="-created_at" { return "created_at DESC,id ASC" }
+    if value=="updated_at" { return "updated_at ASC,id ASC" }
+    if value=="-updated_at" { return "updated_at DESC,id ASC" }
+    if value=="name" { return "name ASC,id ASC" }
+    if value=="-name" { return "name DESC,id ASC" }
+    ""
+}
+
+priv fn evaluations_char_len(text: str) -> u64 {
+    let length: u64 = 0
+    for _ in text.chars() { length+=1 }
+    length
+}
+
+priv fn evaluations_field_error(field_name: str, message: str) -> Option<PgResponse> {
+    pg_response(400, "{\"$field_name\":[${std.json.encode(message)}]}")
+}
+
+// Custom detail 404 (evaluations.py:1872-1880 safely_get_object): a missing
+// id, a soft-deleted row on read, or a non-UUID pk all land here.
+priv fn evaluations_not_found(pk: str) -> Option<PgResponse> {
+    let message = "No evaluation '$pk' in this project. List the project's evaluations to look one up by name."
+    pg_response(404, "{\"detail\":${std.json.encode(message)}}")
+}
+
+priv fn evaluations_type_valid(value: str) -> bool {
+    value=="llm_judge" || value=="hog" || value=="sentiment"
+}
+
+priv fn evaluations_output_valid(value: str) -> bool {
+    value=="boolean" || value=="numeric" || value=="categorical" || value=="sentiment"
+}
+
+priv fn evaluations_target_valid(value: str) -> bool {
+    value=="generation" || value=="trace" || value=="session"
+}
+
+// Output-config defaults filled by the pydantic configs
+// (models/evaluation_configs.py BooleanOutputConfig:67-71,
+// NumericOutputConfig:95, CategoricalOutputConfig:154-156), merged under
+// the caller's config at insert time.
+priv fn evaluations_output_defaults(output_type: str) -> str {
+    if output_type=="boolean" { return "{\"allows_na\":false,\"true_is_failure\":false}" }
+    if output_type=="numeric" { return "{\"allows_na\":false}" }
+    if output_type=="categorical" { return "{\"allows_na\":false,\"selection_mode\":\"single\"}" }
+    "{}"
+}
+
+// Field validation shared by create (required fields) and update. Read-only
+// serializer fields (evaluations.py:520-528) are ignored on write, as DRF
+// does. Returns an error response, or .None when usable.
+priv fn evaluations_validate(body: std.json.Value, creating: bool) -> Option<PgResponse> {
+    if body.get_view("name") is .Some(name_value) {
+        if !name_value.is_str() { return evaluations_field_error("name","Not a valid string.") }
+        let name = name_value.as_str() ?? ""
+        if name.trim().is_empty() { return evaluations_field_error("name","This field may not be blank.") }
+        if evaluations_char_len(name.trim())>400 { return evaluations_field_error("name","Ensure this field has no more than 400 characters.") }
+    } else if creating {
+        return evaluations_field_error("name","This field is required.")
+    }
+    if body.get_view("description") is .Some(desc_value) {
+        if !desc_value.is_str() { return evaluations_field_error("description","Not a valid string.") }
+    }
+    if body.get_view("enabled") is .Some(v) {
+        if v.as_bool() is .None { return evaluations_field_error("enabled","Must be a valid boolean.") }
+    }
+    if body.get_view("deleted") is .Some(v) {
+        if v.as_bool() is .None { return evaluations_field_error("deleted","Must be a valid boolean.") }
+    }
+    if body.get_view("evaluation_type") is .Some(v) {
+        if !v.is_str() || !evaluations_type_valid(v.as_str() ?? "") { return evaluations_field_error("evaluation_type","\"${field(body,"evaluation_type")}\" is not a valid choice.") }
+    } else if creating {
+        return evaluations_field_error("evaluation_type","This field is required.")
+    }
+    if body.get_view("output_type") is .Some(v) {
+        if !v.is_str() || !evaluations_output_valid(v.as_str() ?? "") { return evaluations_field_error("output_type","\"${field(body,"output_type")}\" is not a valid choice.") }
+    } else if creating {
+        return evaluations_field_error("output_type","This field is required.")
+    }
+    if body.get_view("target") is .Some(v) {
+        if !v.is_str() || !evaluations_target_valid(v.as_str() ?? "") { return evaluations_field_error("target","\"${field(body,"target")}\" is not a valid choice.") }
+    }
+    if body.get_view("evaluation_config") is .Some(v) {
+        if !v.is_object() { return evaluations_field_error("evaluation_config","Must be an object.") }
+    }
+    if body.get_view("output_config") is .Some(v) {
+        if !v.is_object() { return evaluations_field_error("output_config","Must be an object.") }
+    }
+    if body.get_view("target_config") is .Some(v) {
+        if !v.is_object() { return evaluations_field_error("target_config","Must be an object.") }
+    }
+    if body.get_view("conditions") is .Some(v) {
+        if !v.is_array() { return evaluations_field_error("conditions","Expected a list of items.") }
+        for i in 0..v.len() {
+            if !(v.at(i) ?? .Null).is_object() { return evaluations_field_error("conditions","Expected a list of items.") }
+        }
+    }
+    if body.get_view("directory_id") is .Some(v) {
+        if !v.is_null() {
+            if !v.is_str() || (try std.Uuid.parse(v.as_str() ?? "")) is .Err(_)  { return evaluations_field_error("directory_id","Must be a valid UUID.") }
+        }
+    }
+    if body.get_view("model_configuration") is .Some(v) {
+        if !v.is_null() && !v.is_object() { return evaluations_field_error("model_configuration","Must be an object.") }
+    }
+    .None
+}
+
+// directory_id param for SQL: "" encodes SQL NULL via NULLIF. Caller must
+// have validated any present value. For update, fall back to existing.
+priv fn evaluations_directory_param(body: std.json.Value, existing: std.json.Value) -> str {
+    if body.get_view("directory_id") is .Some(v) {
+        if v.is_null() { return "" }
+        let parsed = std.Uuid.parse(v.as_str() ?? "") ?? return ""
+        return parsed.text()
+    }
+    if trend_field(existing,"directory_id").is_null() { return "" }
+    field(existing,"directory_id")
+}
+
+// model_configuration param for SQL: "" encodes SQL NULL via NULLIF.
+priv fn evaluations_model_param(body: std.json.Value, existing: std.json.Value) -> str {
+    if body.get_view("model_configuration") is .Some(v) {
+        if v.is_null() { return "" }
+        return v.encode()
+    }
+    if trend_field(existing,"model_configuration").is_null() { return "" }
+    trend_field(existing,"model_configuration").encode()
+}
+
+// @route
+priv fn evaluations_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="evaluations" { return .None }
+    let method = req.method.clone()
+    let lower_method = std.text.ascii_lower_str(method)
+    let not_allowed = PgResponse { status: 405, body: "{\"detail\":\"Method \\\"$lower_method\\\" not allowed.\"}" }
+    let head = method=="HEAD"
+    let read = method=="GET" || head
+    let team = "${server.team_id}"
+    let doc = evaluations_doc()
+    let pk = if parts.len()>=6 { parts[5].clone() } else { "" }
+    if parts.len()>6 { return evaluations_not_found(pk) }
+
+    if pk.is_empty() {
+        if read { return evaluations_list(server, req, parts[2].clone(), head)? }
+        if method!="POST" { return .Some(not_allowed) }
+        let body = std.json.Value.parse(req.body) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+        if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        if evaluations_validate(body,true) is .Some(error) { return .Some(error) }
+        let evaluation_type = field(body,"evaluation_type")
+        let output_type = field(body,"output_type")
+        let target = if body.get_view("target") is .Some(_) { field(body,"target") } else { "generation" }
+        // sentiment is generation-only (evaluations.py validate());
+        // non-llm_judge types reject a model_configuration.
+        if evaluation_type=="sentiment" && target!="generation" {
+            return evaluations_field_error("target","Sentiment evaluations can only target each generation. Choose the 'generation' target.")
+        }
+        if body.get_view("model_configuration") is .Some(v) && !v.is_null() && evaluation_type!="llm_judge" {
+            return evaluations_field_error("model_configuration","This evaluation type does not use model configuration.")
+        }
+        let enabled = trend_field(body,"enabled").as_bool() ?? false
+        let status = if enabled { "active" } else { "paused" }
+        let deleted = trend_field(body,"deleted").as_bool() ?? false
+        let empty_existing = std.json.Value.parse("{}") ?? .Null
+        let directory = evaluations_directory_param(body, empty_existing)
+        let model_config = evaluations_model_param(body, empty_existing)
+        let description = if body.get_view("description") is .Some(_) { field(body,"description") } else { "" }
+        let evaluation_config = if body.get_view("evaluation_config") is .Some(_) { trend_field(body,"evaluation_config").encode() } else { "{}" }
+        let output_config = if body.get_view("output_config") is .Some(_) { trend_field(body,"output_config").encode() } else { "{}" }
+        let conditions = if body.get_view("conditions") is .Some(_) { trend_field(body,"conditions").encode() } else { "[]" }
+        let target_config = if target=="generation" { "{}" } else if body.get_view("target_config") is .Some(_) { trend_field(body,"target_config").encode() } else { "{}" }
+        let row = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_llm_evaluation(team_id,name,description,directory_id,enabled,status,evaluation_type,evaluation_config,output_type,output_config,conditions,target,target_config,model_configuration,deleted)
+            VALUES($$1::bigint,$$2,$$3,NULLIF($$4,'')::uuid,$$5::boolean,$$6,$$7,$$8::jsonb,$$9,($$11::jsonb || $$10::jsonb),$$12::jsonb,$$13,$$14::jsonb,NULLIF($$15,'')::jsonb,$$16::boolean)
+            RETURNING $doc
+        """, [team.clone(),field(body,"name").trim(),description,directory.clone(),if enabled { "true" } else { "false" },status.clone(),evaluation_type.clone(),evaluation_config.clone(),output_type.clone(),output_config.clone(),evaluations_output_defaults(output_type),conditions.clone(),target.clone(),target_config.clone(),model_config,if deleted { "true" } else { "false" }])?
+        if row.is_empty() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        return pg_response(201,row)
+    }
+
+    // ForbidDestroyModel.destroy (forbid_destroy_model.py:13-14): DELETE is
+    // 405 with an empty body, whatever the pk.
+    if method=="DELETE" { return pg_response(405,"") }
+
+    // Detail routes: pk is a UUID (UUIDTModel, models/evaluations.py:66).
+    // Detail=False action names at this position (overview, test_hog, ...)
+    // are execution/preview engines, deferred; they land on the custom 404
+    // here because they do not parse as UUIDs.
+    let id = (std.Uuid.parse(pk) ?? return evaluations_not_found(pk)).text()
+
+    if read {
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_llm_evaluation WHERE team_id=$$1::bigint AND id=$$2::uuid AND deleted=false", [team.clone(),id.clone()])?
+        if row.is_empty() { return evaluations_not_found(pk) }
+        return pg_response(200,if head { "" } else { row })
+    }
+    if method!="PATCH" && method!="PUT" { return .Some(not_allowed) }
+    let body = std.json.Value.parse(req.body) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+    if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+    let creating = method=="PUT"
+    if evaluations_validate(body,creating) is .Some(error) { return .Some(error) }
+    // Update queryset includes soft-deleted rows (evaluations.py:1869-1870
+    // filters deleted=False only when the action does not end in "update").
+    let existing_raw = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_llm_evaluation WHERE team_id=$$1::bigint AND id=$$2::uuid", [team.clone(),id.clone()])?
+    if existing_raw.is_empty() { return evaluations_not_found(pk) }
+    let existing = std.json.Value.parse(existing_raw) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+    let evaluation_type = if body.get_view("evaluation_type") is .Some(_) { field(body,"evaluation_type") } else { field(existing,"evaluation_type") }
+    let output_type = if body.get_view("output_type") is .Some(_) { field(body,"output_type") } else { field(existing,"output_type") }
+    let target = if body.get_view("target") is .Some(_) { field(body,"target") } else { field(existing,"target") }
+    if evaluation_type=="sentiment" && target!="generation" {
+        return evaluations_field_error("target","Sentiment evaluations can only target each generation. Choose the 'generation' target.")
+    }
+    if body.get_view("model_configuration") is .Some(v) && !v.is_null() && evaluation_type!="llm_judge" {
+        return evaluations_field_error("model_configuration","This evaluation type does not use model configuration.")
+    }
+    // Output type changes between numeric/categorical are rejected
+    // (evaluations.py validate()).
+    let existing_output = field(existing,"output_type")
+    if output_type!=existing_output && (output_type=="numeric" || output_type=="categorical" || existing_output=="numeric" || existing_output=="categorical") {
+        return evaluations_field_error("output_type","Create a new evaluation to change its output type.")
+    }
+    let name = if body.get_view("name") is .Some(_) { field(body,"name").trim() } else { field(existing,"name") }
+    let description = if body.get_view("description") is .Some(_) { field(body,"description") } else { field(existing,"description") }
+    let enabled = if body.get_view("enabled") is .Some(_) { trend_field(body,"enabled").as_bool() ?? false } else { (existing.get("enabled") ?? .Null).as_bool() ?? false }
+    let status = if enabled { "active" } else { "paused" }
+    let deleted = if body.get_view("deleted") is .Some(_) { trend_field(body,"deleted").as_bool() ?? false } else { (existing.get("deleted") ?? .Null).as_bool() ?? false }
+    // PATCH merges evaluation_config/output_config over the stored ones
+    // (prompt-only patches keep saved judge settings, evaluations.py
+    // validate()); PUT replaces them.
+    let partial = method=="PATCH"
+    let evaluation_config = if body.get_view("evaluation_config") is .Some(_) {
+        let incoming = trend_field(body,"evaluation_config").encode()
+        let stored = trend_field(existing,"evaluation_config").encode()
+        if partial {
+            pg_query(server.pg, "SELECT (($$1::jsonb)||($$2::jsonb))::text", [stored,incoming])?
+        } else { incoming }
+    } else { trend_field(existing,"evaluation_config").encode() }
+    let output_config = if body.get_view("output_config") is .Some(_) {
+        let incoming = trend_field(body,"output_config").encode()
+        let stored = trend_field(existing,"output_config").encode()
+        if partial {
+            pg_query(server.pg, "SELECT (($$1::jsonb)||($$2::jsonb))::text", [stored,incoming])?
+        } else {
+            pg_query(server.pg, "SELECT (($$1::jsonb)||($$2::jsonb))::text", [evaluations_output_defaults(output_type),incoming])?
+        }
+    } else { trend_field(existing,"output_config").encode() }
+    let conditions = if body.get_view("conditions") is .Some(_) { trend_field(body,"conditions").encode() } else { trend_field(existing,"conditions").encode() }
+    let target_config = if target=="generation" { "{}" } else if body.get_view("target_config") is .Some(_) { trend_field(body,"target_config").encode() } else { trend_field(existing,"target_config").encode() }
+    let directory = evaluations_directory_param(body, existing)
+    let model_config = evaluations_model_param(body, existing)
+    let row = pg_query(server.pg, """
+        UPDATE dashhog.posthog_llm_evaluation
+        SET name=$$3,description=$$4,directory_id=NULLIF($$5,'')::uuid,enabled=$$6::boolean,status=$$7,status_reason=NULL,status_reason_detail=NULL,evaluation_type=$$8,evaluation_config=$$9::jsonb,output_type=$$10,output_config=$$11::jsonb,conditions=$$12::jsonb,target=$$13,target_config=$$14::jsonb,model_configuration=NULLIF($$15,'')::jsonb,deleted=$$16::boolean,updated_at=now()
+        WHERE team_id=$$1::bigint AND id=$$2::uuid
+        RETURNING $doc
+    """, [team.clone(),id.clone(),name.clone(),description.clone(),directory,if enabled { "true" } else { "false" },status.clone(),evaluation_type.clone(),evaluation_config.clone(),output_type.clone(),output_config.clone(),conditions.clone(),target.clone(),target_config.clone(),model_config,if deleted { "true" } else { "false" }])?
+    if row.is_empty() { return evaluations_not_found(pk) }
+    pg_response(200,row)
+}
+
+priv fn evaluations_list(server: Server, req: Request, family: str, head: bool) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let query = req.query.clone()
+    let team = "${server.team_id}"
+    let doc = evaluations_doc()
+    // EvaluationFilter (evaluations.py:1007-1042).
+    let search = pg_filter(query,"search")
+    let enabled_raw = pg_filter(query,"enabled")
+    let enabled = if enabled_raw.is_empty() { "" } else if (evaluations_bool(enabled_raw) ?? return pg_response(400,"{}")) { "true" } else { "false" }
+    let evaluation_type = pg_filter(query,"evaluation_type")
+    if !evaluation_type.is_empty() && !evaluations_type_valid(evaluation_type) { return pg_response(400,"{}") }
+    let order = evaluations_order(pg_filter(query,"order_by"))
+    if order.is_empty() { return pg_response(400,"{}") }
+    let directory_raw = pg_filter(query,"directory_id")
+    let dir_mode = ""
+    let dir_id = ""
+    if !directory_raw.is_empty() {
+        dir_mode = "eq"
+        dir_id = (std.Uuid.parse(directory_raw) ?? return pg_response(400,"{}")).text()
+    }
+    let isnull_raw = pg_filter(query,"directory_id__isnull")
+    if !isnull_raw.is_empty() {
+        let isnull = evaluations_bool(isnull_raw) ?? return pg_response(400,"{}")
+        dir_mode = if isnull { "null" } else { "notnull" }
+        dir_id = ""
+    }
+    // id__in: repeated or comma-separated UUIDs (evaluations.py:1035-1038).
+    let ids: Vec<str> = []
+    for pair in query.split("&") {
+        if pair.starts_with("id__in=") {
+            for piece in pg_filter(pair,"id__in").split(",") {
+                let parsed = std.Uuid.parse(piece.trim()) ?? return pg_response(400,"{}")
+                ids.push(parsed.text())
+            }
+        }
+    }
+    for pair in query.split("&") {
+        if pair=="id__in=" { return pg_response(400,"{}") }
+    }
+    let limit_raw = pg_filter(query,"limit")
+    let limit = if limit_raw.is_empty() { 100 } else { std.text.parse_u64(limit_raw) ?? return pg_response(400,"{}") }
+    if limit==0 || limit>2147483647 { return pg_response(400,"{}") }
+    let size = if limit>100 { 100 } else { limit }
+    let offset_raw = pg_filter(query,"offset")
+    let offset = if offset_raw.is_empty() { 0 } else { std.text.parse_u64(offset_raw) ?? return pg_response(400,"{}") }
+    if offset>2147483647-size { return pg_response(400,"{}") }
+    let url = "/api/$family/${server.team_id}/evaluations/?"
+    for pair in query.split("&") {
+        if !pair.is_empty() && !pair.starts_with("offset=") && !pair.starts_with("limit=") { url.push("$pair&") }
+    }
+    url.push("limit=$size&offset=")
+    let where_clause = "e.team_id=$$1::bigint AND e.deleted=false AND ($$2='' OR strpos(lower(e.name),lower($$2))>0 OR strpos(lower(e.description),lower($$2))>0) AND ($$3='' OR e.enabled=($$3='true')) AND ($$4='' OR e.evaluation_type=$$4) AND CASE WHEN $$5='eq' THEN e.directory_id=NULLIF($$6,'')::uuid WHEN $$5='null' THEN e.directory_id IS NULL WHEN $$5='notnull' THEN e.directory_id IS NOT NULL ELSE true END AND ($$7::jsonb='[]'::jsonb OR e.id::text IN (SELECT jsonb_array_elements_text($$7::jsonb)))"
+    let row = pg_query(server.pg, """
+        SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_llm_evaluation e WHERE $where_clause),'next',CASE WHEN (SELECT count(*) FROM dashhog.posthog_llm_evaluation e WHERE $where_clause)>$$8::bigint+$$9::bigint THEN $$10||($$8::bigint+$$9::bigint)::text ELSE NULL END,'previous',CASE WHEN $$9::bigint>0 THEN $$10||greatest($$8::bigint-$$9::bigint,0)::text ELSE NULL END,'results',coalesce((SELECT jsonb_agg($doc ORDER BY $order) FROM (SELECT * FROM dashhog.posthog_llm_evaluation e WHERE $where_clause ORDER BY $order LIMIT $$8::bigint OFFSET $$9::bigint) s),'[]'::jsonb))::text
+    """, [team.clone(),search.clone(),enabled.clone(),evaluation_type.clone(),dir_mode.clone(),dir_id.clone(),std.json.encode(ids),"$size","$offset",url])?
+    pg_response(200,if head { "" } else { row })
+}
+
+test "evaluation list bool parsing" {
+    assert evaluations_bool("true") == .Some(true)
+    assert evaluations_bool("false") == .Some(false)
+    assert evaluations_bool("1") == .Some(true)
+    assert evaluations_bool("maybe") == .None
+}
+
+test "evaluation order mapping" {
+    assert evaluations_order("") == "created_at DESC,id ASC"
+    assert evaluations_order("-created_at") == "created_at DESC,id ASC"
+    assert evaluations_order("name") == "name ASC,id ASC"
+    assert evaluations_order("-updated_at") == "updated_at DESC,id ASC"
+    assert evaluations_order("bogus") == ""
+}
+
+test "evaluation output defaults" {
+    assert evaluations_output_defaults("boolean") == "{\"allows_na\":false,\"true_is_failure\":false}"
+    assert evaluations_output_defaults("sentiment") == "{}"
+}
