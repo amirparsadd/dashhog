@@ -35,9 +35,9 @@ namespace dashhog
 //   group-by, context, alerts/sampling/retention/metric_rules/views (separate
 //   viewsets in routes.py) and the Loki proxy (loki_api.py, snuffle).
 //
-// DashHog adaptation (this file): no `logs` table and no OTLP capture hook, so
-// log lines are read from the existing `events` ClickHouse table. Assumed
-// captured-event shape (via the existing /batch/ + /capture pipeline):
+// DashHog adaptation (this file): no `logs` table, so log lines are read
+// from the existing `events` ClickHouse table. Captured-event shape (via
+// /batch/ + /capture, or the OTLP hook below):
 //   event = "$$log" (or "log"), or any event carrying a $log/$log_body property
 //   properties = {
 //     $log_body | body | message | $message | log_body | $log.body | $log.message,
@@ -51,9 +51,16 @@ namespace dashhog
 //     ...remaining properties become `attributes` (reserved keys stripped)
 //   }
 // Divergence: upstream OTLP records never appear as events, so `$log` events
-// captured through /batch/ are a DashHog-only ingestion alias; a capture hook
-// translating OTLP -> $log events is wiring work for the orchestrator, not done
-// here. Loki/LogQL proxy, natural-language query, patterns,
+// are a DashHog-only ingestion alias. The OTLP -> $log capture hook now lives
+// in capture_v1.blood (`capture_otlp_logs`, POST /i/v1/logs OTLP/JSON:
+// resourceLogs[].scopeLogs[].logRecords[] -> $log events with the property
+// names above; severity by OTel number bands then severityText via
+// log_severity_from_number/log_severity_normalize here; distinct_id from the
+// person-link attribute keys in products/logs/backend/models.py:40-56, else a
+// synthetic per-service anon id). It is not yet routed: server.blood route()
+// must add "/i/v1/logs" to its sdk endpoint list and scoped_route's ingestion
+// list + v1 dispatch must call capture_otlp_logs (see capture_v1.blood header).
+// Loki/LogQL proxy, natural-language query, patterns,
 // alerts, sampling/retention rules, person/session scopes and customColumns
 // are explicitly out of scope (unsupported inputs return 400 instead of being
 // silently ignored).
