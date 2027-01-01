@@ -132,8 +132,14 @@ priv fn warehouse_tables_api(server: Server, req: Request) -> Option<PgResponse>
     let team = "${server.team_id}"
     let created_ts = "to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
     // safely_get_queryset exclusions (table.py:662-672): deleted rows and
-    // DIRECT-access sourced rows are invisible to every action.
-    let live = "coalesce(data->>'deleted','')<>'true' AND NOT (jsonb_typeof(data->'external_data_source')='object' AND data->'external_data_source'->>'access_method'='direct')"
+    // DIRECT-access sourced rows are invisible to every action. NOTE: do not
+    // write this as NOT (jsonb_typeof(...)='object' AND ...): for rows with
+    // no external_data_source key jsonb_typeof(NULL) is SQL NULL, so
+    // NOT(NULL AND ...) is NULL and the row is filtered out (live suite:
+    // manual tables vanished from the list, only sourced rows remained).
+    // coalesce(...->>'access_method','')<>'direct' is true for absent,
+    // null and non-object sources alike.
+    let live = "coalesce(data->>'deleted','')<>'true' AND coalesce(data->'external_data_source'->>'access_method','')<>'direct'"
     // hogql_name: stored value wins; otherwise mirror
     // get_data_warehouse_table_name (posthog/hogql/database/database.py:3670)
     // approximately from a stored external_data_source object.
