@@ -55,7 +55,7 @@ priv fn run_insight(server: Server, body: str) -> str needs { std.sys.Clock, std
     }
     let .Some(plan) = daily_plan(query, today) else { return "" }
     let grouped = grouped_counts(server, plan)?
-    let plan = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names: grouped.names.clone(), criteria_op: plan.criteria_op.clone(), criteria_value: plan.criteria_value, breakdown_prop: plan.breakdown_prop.clone(), breakdown_limit: plan.breakdown_limit, formulas: plan.formulas.clone(), formula_names: plan.formula_names.clone() }
+    let plan = DailyPlan { first: plan.first, last: plan.last, width: plan.width, series: plan.series.clone(), filters: plan.filters.clone(), weekdays: plan.weekdays.clone(), sticky: plan.sticky, cumulative: plan.cumulative, names: grouped.names.clone(), criteria_op: plan.criteria_op.clone(), criteria_value: plan.criteria_value, breakdown_prop: plan.breakdown_prop.clone(), breakdown_type: plan.breakdown_type.clone(), breakdown_limit: plan.breakdown_limit, formulas: plan.formulas.clone(), formula_names: plan.formula_names.clone() }
     daily_response_grouped(plan, grouped)
 }
 
