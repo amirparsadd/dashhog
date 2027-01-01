@@ -26,9 +26,12 @@ namespace dashhog
 //   ilike_pattern :66 escapes %/_), severityLevels -> `severity_text IN (...)`
 //   (:472), trace_id filters accept hex and are normalised to the stored form
 //   (:72-91), default date_from="-1h" (api.py:1631). Aux actions: count (:1910,
-//   returns {count}), has_logs GET (:2356, returns {hasLogs}), sparkline,
-//   facet_values (FACET_FIELDS={severity_text,service_name},
-//   log_facet_values_query_runner.py), attributes/values, patterns, services,
+//   returns {count}), has_logs GET (:2356, returns {hasLogs}), sparkline POST
+//   (:1821, bare array of {time,severity|service,count[,bytes_uncompressed]}),
+//   facet_values POST (:1867, {results:[{value,count}]}, exactly one of
+//   facetField in FACET_FIELDS={severity_text,service_name}
+//   (log_facet_values_query_runner.py:24) / facetResourceAttribute /
+//   facetAttribute), services POST (:2006), attributes/values, patterns,
 //   group-by, context, alerts/sampling/retention/metric_rules/views (separate
 //   viewsets in routes.py) and the Loki proxy (loki_api.py, snuffle).
 //
@@ -50,16 +53,57 @@ namespace dashhog
 // Divergence: upstream OTLP records never appear as events, so `$log` events
 // captured through /batch/ are a DashHog-only ingestion alias; a capture hook
 // translating OTLP -> $log events is wiring work for the orchestrator, not done
-// here. Loki/LogQL proxy, natural-language query, sparkline, facets, patterns,
+// here. Loki/LogQL proxy, natural-language query, patterns,
 // alerts, sampling/retention rules, person/session scopes and customColumns
 // are explicitly out of scope (unsupported inputs return 400 instead of being
 // silently ignored).
+//
+// Aux adaptations below (sparkline api.py:1821 + sparkline_query_runner.py,
+// facet_values api.py:1867 + log_facet_values_query_runner.py, services
+// api.py:2006 + services_query_runner.py):
+// - Upstream routes are POST actions; GET is additionally accepted as a
+//   DashHog alias (query-string filters via logs_query_filters) for
+//   sparkline/facet_values/services, and `facets` is a DashHog-only alias of
+//   facet_values that, with no facet target, returns combined
+//   severity_text/service_name/host counts in one response.
+// - Sparkline bucket width follows LogsQueryRunnerMixin.query_date_range
+//   (logs_query_runner.py:689-724: span/BUCKET_TARGET=50 snapped to the
+//   closest of 1/5/10s and 1/2/5/10/15/30/60/120/240/360/720/1440m), the spine
+//   is LEFT JOINed so empty buckets read "(no value)"/0, and the tail past
+//   SPARKLINE_TOP_BREAKDOWN_VALUES=10 folds into
+//   "$$_posthog_breakdown_other_$$" (sparkline_query_runner.py:34,
+//   breakdowns.py:6). Bounds are exact (same predicate as list/count) rather
+//   than widened to the containing bucket as upstream's rollup scan does, so
+//   bucket counts always sum to `count`. bytes_uncompressed (rankBy=bytes)
+//   sums length(log_body) — the events table has no _bytes_uncompressed.
+// - Facets cross-filter like upstream: a column facet drops its own
+//   severityLevels/serviceNames and its own severity/service log filters
+//   (log_facet_values_query_runner.py _column_facet_filter_exprs, tests
+//   test_log_facet_values.py:79/:220), a resource-attribute facet drops its
+//   own log_resource_attribute filter, empty-value column filters are
+//   ignored, and facetSearch is a case-insensitive substring. Unlike the
+//   upstream rollups (which ignore body search and log-attribute filters),
+//   events-backed facets apply every other list filter; attribute values
+//   fall back between the resource map and flat properties (captured $log
+//   events are flat), and host aliases (host/host.name/host.hostname/
+//   hostname) resolve in both places.
+// - Services implements only the no-baseline window of
+//   services_query_runner.py (aggregates + top-25 sparkline, classify_service
+//   with compared=False: degraded at >=100 logs and >=5% errors); compare /
+//   baselineDateRange return 400 instead of being ignored, and `source`,
+//   rollup-only fields and exclusion-rule `active_rules` are omitted.
 
 priv struct LogsPlan {
     priv statement: str
     priv limit: u64
     priv order_by: str
     priv exclude_attributes: bool
+}
+
+priv struct LogsBounds {
+    priv text: str
+    priv from_ns: i64
+    priv to_ns: i64
 }
 
 priv struct LogsFilters {
@@ -311,8 +355,29 @@ priv fn logs_sql_list(values: Vec<str>) -> str {
 }
 
 priv fn logs_filter_leaf_sql(filter: std.json.Value) -> Option<str> {
+    logs_filter_leaf_sql_ex(filter, "", "")
+}
+
+// Facet variant: a leaf naming the facet's own target is dropped (Some(""))
+// so a facet's counts reflect every other filter (cross-filtering), and an
+// empty-value severity/service column leaf is ignored rather than failing
+// the whole group (log_facet_values_query_runner / LogsFilterBuilder
+// _column_filter_expr in logs_query_runner.py).
+priv fn logs_filter_leaf_sql_ex(filter: std.json.Value, exclude_kind: str, exclude_key: str) -> Option<str> {
     let key = trend_text(filter, "key")
     if key.is_empty() { return .None }
+    let kind0 = trend_text(filter, "type")
+    let is_severity_key = key == "severity_level" || key == "severity_text" || key == "level"
+    let is_service_key = key == "service_name" || key == "service"
+    if exclude_kind == "severity" && (kind0 == "log" || kind0.is_empty()) && is_severity_key { return .Some("") }
+    if exclude_kind == "service" && (kind0 == "log" || kind0.is_empty()) && is_service_key { return .Some("") }
+    if exclude_kind == "resource" && kind0 == "log_resource_attribute" && key == exclude_key { return .Some("") }
+    if exclude_kind == "attribute" && kind0 == "log_attribute" && key == exclude_key { return .Some("") }
+    let op0 = trend_text(filter, "operator")
+    if !exclude_kind.is_empty() && (op0 == "exact" || op0 == "is_not") && (is_severity_key || is_service_key) {
+        let empty_value = trend_field(filter, "value")
+        if empty_value.is_null() || (empty_value.is_array() && empty_value.len() == 0) { return .Some("") }
+    }
     let kind = trend_text(filter, "type")
     let op = trend_text(filter, "operator")
     let value = trend_field(filter, "value")
@@ -356,13 +421,17 @@ priv fn logs_filter_leaf_sql(filter: std.json.Value) -> Option<str> {
 }
 
 priv fn logs_filter_group_sql(node: std.json.Value, depth: u64) -> Option<str> {
+    logs_filter_group_sql_ex(node, depth, "", "")
+}
+
+priv fn logs_filter_group_sql_ex(node: std.json.Value, depth: u64, exclude_kind: str, exclude_key: str) -> Option<str> {
     if depth > 6 { return .None }
     if node.is_null() { return .Some("") }
     if node.is_array() {
         let parts: Vec<str> = []
         for i in 0..node.len() {
             let leaf = node.at(i) ?? return .None
-            let sql = logs_filter_group_sql(leaf, depth + 1) ?? return .None
+            let sql = logs_filter_group_sql_ex(leaf, depth + 1, exclude_kind, exclude_key) ?? return .None
             if !sql.is_empty() { parts.push(sql) }
         }
         if parts.is_empty() { return .Some("") }
@@ -371,7 +440,7 @@ priv fn logs_filter_group_sql(node: std.json.Value, depth: u64) -> Option<str> {
     if !node.is_object() { return .None }
     let has_values = node.get_view("values") is .Some(_)
     if !has_values {
-        let leaf = logs_filter_leaf_sql(node) ?? return .None
+        let leaf = logs_filter_leaf_sql_ex(node, exclude_kind, exclude_key) ?? return .None
         return .Some(leaf)
     }
     let values = trend_field(node, "values")
@@ -380,47 +449,61 @@ priv fn logs_filter_group_sql(node: std.json.Value, depth: u64) -> Option<str> {
     let parts: Vec<str> = []
     for i in 0..values.len() {
         let child = values.at(i) ?? return .None
-        let sql = logs_filter_group_sql(child, depth + 1) ?? return .None
+        let sql = logs_filter_group_sql_ex(child, depth + 1, exclude_kind, exclude_key) ?? return .None
         if !sql.is_empty() { parts.push(sql) }
     }
     if parts.is_empty() { return .Some("") }
     .Some(std.text.join(parts, joiner))
 }
 
-priv fn logs_plan(filters: LogsFilters, team: str, now: i64, count_only: bool) -> Option<LogsPlan> {
+priv fn logs_with_sql() -> str {
+    let stamp = "toUnixTimestamp64Nano(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),9,'UTC'))"
+    "WITH $stamp AS stamp, JSONExtractString(payload,'uuid') AS event_uuid, ${log_severity_sql()} AS log_severity, ${log_body_sql()} AS log_body, ${log_trace_sql()} AS log_trace_id, ${log_span_sql()} AS log_span_id, ${log_service_sql()} AS log_service"
+}
+
+// Shared WHERE for list/count and the aggregate endpoints. skip_severity /
+// skip_services implement facet cross-filtering (the facet's own dedicated
+// filter is omitted); the cursor (`after`) is list-only and handled in
+// logs_plan so list/query statements stay byte-identical.
+priv fn logs_predicate(filters: LogsFilters, team: str, now: i64, skip_severity: bool, skip_services: bool) -> Option<LogsBounds> {
     let from_ns = logs_boundary_ns(filters.date_from, now, true) ?? return .None
     let to_ns = logs_boundary_ns(filters.date_to, now, false) ?? return .None
     if from_ns > to_ns && to_ns != std.i64.MIN { return .None }
-    let predicate = "team_id = ${sql_text(team)} AND ${log_event_sql()} AND stamp >= $from_ns AND stamp <= $to_ns"
-    if !filters.severity.is_empty() {
-        predicate.push(" AND log_severity IN (${logs_sql_list(filters.severity)})")
+    let text = "team_id = ${sql_text(team)} AND ${log_event_sql()} AND stamp >= $from_ns AND stamp <= $to_ns"
+    if !skip_severity && !filters.severity.is_empty() {
+        text.push(" AND log_severity IN (${logs_sql_list(filters.severity)})")
     }
-    if !filters.services.is_empty() {
+    if !skip_services && !filters.services.is_empty() {
         let literals = logs_sql_list(filters.services)
-        predicate.push(" AND log_service IN ($literals)")
+        text.push(" AND log_service IN ($literals)")
     }
     if !filters.search.is_empty() {
-        predicate.push(" AND positionCaseInsensitiveUTF8(log_body,${sql_text(filters.search)}) > 0")
+        text.push(" AND positionCaseInsensitiveUTF8(log_body,${sql_text(filters.search)}) > 0")
     }
     if !filters.trace_id.is_empty() {
-        predicate.push(" AND lower(log_trace_id) = lower(${sql_text(filters.trace_id)})")
+        text.push(" AND lower(log_trace_id) = lower(${sql_text(filters.trace_id)})")
     }
     if !filters.span_id.is_empty() {
-        predicate.push(" AND lower(log_span_id) = lower(${sql_text(filters.span_id)})")
+        text.push(" AND lower(log_span_id) = lower(${sql_text(filters.span_id)})")
     }
     if !filters.uuid.is_empty() {
-        predicate.push(" AND event_uuid = ${sql_text(filters.uuid)}")
+        text.push(" AND event_uuid = ${sql_text(filters.uuid)}")
     }
     if !filters.extra.is_empty() {
-        predicate.push(" AND (${filters.extra})")
+        text.push(" AND (${filters.extra})")
     }
+    .Some(LogsBounds { text, from_ns, to_ns })
+}
+
+priv fn logs_plan(filters: LogsFilters, team: str, now: i64, count_only: bool) -> Option<LogsPlan> {
+    let bounds = logs_predicate(filters, team, now, false, false) ?? return .None
+    let predicate = bounds.text
     if !filters.after.is_empty() {
         let .Some(cursor) = logs_cursor_decode(filters.after) else { return .None }
         let op = if filters.order_by == "earliest" { ">" } else { "<" }
         predicate.push(" AND (stamp $op ${cursor.0} OR (stamp = ${cursor.0} AND event_uuid $op ${sql_text(cursor.1)}))")
     }
-    let stamp = "toUnixTimestamp64Nano(parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),9,'UTC'))"
-    let withs = "WITH $stamp AS stamp, JSONExtractString(payload,'uuid') AS event_uuid, ${log_severity_sql()} AS log_severity, ${log_body_sql()} AS log_body, ${log_trace_sql()} AS log_trace_id, ${log_span_sql()} AS log_span_id, ${log_service_sql()} AS log_service"
+    let withs = logs_with_sql()
     if count_only {
         return .Some(LogsPlan { statement: "$withs SELECT count() FROM events WHERE $predicate FORMAT TabSeparatedRaw", limit: filters.limit, order_by: filters.order_by.clone(), exclude_attributes: filters.exclude_attributes })
     }
@@ -428,6 +511,176 @@ priv fn logs_plan(filters: LogsFilters, team: str, now: i64, count_only: bool) -
     let fetch = filters.limit + 1
     let offset_clause = if filters.after.is_empty() { filters.offset } else { 0 }
     .Some(LogsPlan { statement: "$withs SELECT payload FROM events WHERE $predicate ORDER BY stamp $direction, event_uuid $direction LIMIT $fetch OFFSET $offset_clause FORMAT TabSeparatedRaw", limit: filters.limit, order_by: filters.order_by.clone(), exclude_attributes: filters.exclude_attributes })
+}
+
+// --- sparkline (api.py:1821, sparkline_query_runner.py) ---
+// Bucket width: span/BUCKET_TARGET(50) snapped to the closest candidate
+// (logs_query_runner.py:689-724 find_closest, ties to the smaller value).
+priv fn logs_bucket_width_ns(from_ns: i64, to_ns: i64) -> i64 {
+    let span = if to_ns > from_ns { to_ns - from_ns } else { 0 }
+    let step = span / 50
+    let candidates: Vec<i64> = [1, 5, 10, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400]
+    let chosen = candidates[0]
+    let chosen_diff = std.i64.MAX
+    for seconds in candidates {
+        let diff = step - seconds * 1_000_000_000
+        let adiff = if diff < 0 { -diff } else { diff }
+        if adiff < chosen_diff || (adiff == chosen_diff && seconds < chosen) {
+            chosen_diff = adiff
+            chosen = seconds
+        }
+    }
+    chosen * 1_000_000_000
+}
+
+priv fn logs_floor_div(a: i64, b: i64) -> i64 {
+    if a >= 0 { return a / b }
+    -((-a + b - 1) / b)
+}
+
+priv fn logs_sparkline_plan(filters: LogsFilters, team: str, now: i64, breakdown: str, rank_bytes: bool) -> Option<LogsPlan> {
+    let bounds = logs_predicate(filters, team, now, false, false) ?? return .None
+    if bounds.from_ns < 0 || bounds.to_ns < 0 { return .None }
+    let width_ns = logs_bucket_width_ns(bounds.from_ns, bounds.to_ns)
+    let aligned_ns = logs_floor_div(bounds.from_ns, width_ns) * width_ns
+    let last_ns = logs_floor_div(if bounds.to_ns > bounds.from_ns { bounds.to_ns - 1_000_000_000 } else { bounds.from_ns }, width_ns) * width_ns
+    let last_ns = if last_ns < aligned_ns { aligned_ns } else { last_ns }
+    let buckets = (last_ns - aligned_ns) / width_ns + 1
+    if buckets < 1 || buckets > 10000 { return .None }
+    let value_expr = if breakdown == "service" { "log_service" } else { "log_severity" }
+    let bytes_expr = if rank_bytes { "sum(length(log_body))" } else { "0" }
+    let rank_field = if rank_bytes { "bytes_uncompressed" } else { "event_count" }
+    let predicate = bounds.text
+    let withs = logs_with_sql()
+    let statement = "$withs SELECT formatDateTime(fromUnixTimestamp64Nano(spine.bucket_ns),'%Y-%m-%dT%H:%M:%SZ','UTC'), if(coalesce(ac.label,'')='','(no value)',ac.label), ifNull(ac.event_count,0), ifNull(ac.bytes_uncompressed,0) FROM (SELECT toInt64($aligned_ns) + number * toInt64($width_ns) AS bucket_ns FROM numbers($buckets)) AS spine LEFT JOIN (SELECT time_bucket AS time, if(breakdown_rank <= 10, breakdown_value, '$$_posthog_breakdown_other_$$') AS label, sum(event_count) AS event_count, sum(bytes_uncompressed) AS bytes_uncompressed FROM (SELECT time, breakdown_value, event_count, bytes_uncompressed, dense_rank() OVER (ORDER BY breakdown_total DESC, breakdown_value ASC) AS breakdown_rank FROM (SELECT time, breakdown_value, event_count, bytes_uncompressed, sum($rank_field) OVER (PARTITION BY breakdown_value) AS breakdown_total FROM (SELECT intDiv(stamp,toInt64($width_ns)) * toInt64($width_ns) AS time, $value_expr AS breakdown_value, count() AS event_count, $bytes_expr AS bytes_uncompressed FROM events WHERE $predicate GROUP BY time, breakdown_value))) GROUP BY time, label) AS ac ON spine.bucket_ns = ac.time ORDER BY spine.bucket_ns ASC, coalesce(ac.label,'') ASC LIMIT 1000 FORMAT TabSeparatedRaw"
+    .Some(LogsPlan { statement, limit: filters.limit, order_by: filters.order_by.clone(), exclude_attributes: filters.exclude_attributes })
+}
+
+priv fn logs_sparkline_render(raw: str, breakdown: str, rank_bytes: bool) -> str {
+    let key = if breakdown == "service" { "service" } else { "severity" }
+    let rows: Vec<str> = []
+    for line in raw.lines() {
+        if line.is_empty() { continue }
+        let fields: Vec<str> = []
+        for piece in line.split("\t") { fields.push(piece.clone()) }
+        if fields.len() < 3 { continue }
+        let count = std.text.parse_u64(fields[2].trim()) ?? 0
+        let row_json = "{\"time\":${std.json.encode(fields[0])},\"$key\":${std.json.encode(fields[1])},\"count\":$count"
+        if rank_bytes {
+            let bytes = if fields.len() > 3 { std.text.parse_u64(fields[3].trim()) ?? 0 } else { 0 }
+            row_json.push(",\"bytes_uncompressed\":$bytes")
+        }
+        row_json.push("}")
+        rows.push(row_json)
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+// --- facets (api.py:1867, log_facet_values_query_runner.py) ---
+priv fn logs_is_host_key(key: str) -> bool {
+    key == "host" || key == "host.name" || key == "host.hostname" || key == "hostname"
+}
+
+priv fn logs_host_sql() -> str {
+    let keys: Vec<str> = ["host.name", "host.hostname", "hostname", "host"]
+    let exprs: Vec<str> = []
+    for key in keys {
+        exprs.push("nullIf(JSONExtractString(payload,'properties','resource_attributes',${sql_text(key)}),'')")
+        exprs.push("nullIf(${log_prop_sql(key)},'')")
+    }
+    "coalesce(${std.text.join(exprs, ",")},'')"
+}
+
+priv fn logs_facet_value_sql(kind: str, key: str) -> str {
+    if kind == "severity" { return "log_severity" }
+    if kind == "service" { return "log_service" }
+    if logs_is_host_key(key) { return logs_host_sql() }
+    if kind == "resource" {
+        return "coalesce(nullIf(JSONExtractString(payload,'properties','resource_attributes',${sql_text(key)}),''),nullIf(${log_prop_sql(key)},''),'')"
+    }
+    "coalesce(nullIf(${log_prop_sql(key)},''),nullIf(JSONExtractString(payload,'properties','resource_attributes',${sql_text(key)}),''),'')"
+}
+
+priv fn logs_facet_plan(filters: LogsFilters, team: str, now: i64, kind: str, key: str, facet_search: str, limit: u64) -> Option<LogsPlan> {
+    let skip_severity = kind == "severity"
+    let skip_services = kind == "service"
+    let bounds = logs_predicate(filters, team, now, skip_severity, skip_services) ?? return .None
+    let value_expr = logs_facet_value_sql(kind, key)
+    let predicate = bounds.text
+    if !facet_search.is_empty() {
+        predicate.push(" AND positionCaseInsensitiveUTF8($value_expr,${sql_text(facet_search)}) > 0")
+    }
+    if kind == "resource" || kind == "attribute" {
+        predicate.push(" AND $value_expr != ''")
+    }
+    let withs = logs_with_sql()
+    let statement = "$withs SELECT $value_expr AS facet_value, count() AS facet_count FROM events WHERE $predicate GROUP BY facet_value ORDER BY facet_count DESC, facet_value ASC LIMIT $limit FORMAT TabSeparatedRaw"
+    .Some(LogsPlan { statement, limit, order_by: filters.order_by.clone(), exclude_attributes: filters.exclude_attributes })
+}
+
+priv fn logs_facet_render(raw: str) -> str {
+    let rows: Vec<str> = []
+    for line in raw.lines() {
+        if line.is_empty() { continue }
+        let fields: Vec<str> = []
+        for piece in line.split("\t") { fields.push(piece.clone()) }
+        if fields.len() < 2 { continue }
+        let count = std.text.parse_u64(fields[1].trim()) ?? 0
+        rows.push("{\"value\":${std.json.encode(fields[0])},\"count\":$count}")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+// --- services (api.py:2006, services_query_runner.py, no-baseline window) ---
+priv fn logs_services_round(x: f64, places: f64) -> f64 {
+    std.f64.round(x * places) / places
+}
+
+priv fn logs_environment_sql() -> str {
+    "coalesce(nullIf(JSONExtractString(payload,'properties','resource_attributes','deployment.environment.name'),''),nullIf(JSONExtractString(payload,'properties','resource_attributes','deployment.environment'),''),nullIf(JSONExtractString(payload,'properties','resource_attributes','env'),''),nullIf(${log_prop_sql("deployment.environment.name")},''),nullIf(${log_prop_sql("deployment.environment")},''),nullIf(${log_prop_sql("env")},''),'')"
+}
+
+priv fn logs_services_extra(service_search: str, environment: str) -> str {
+    let extra = ""
+    if !service_search.is_empty() {
+        extra.push(" AND positionCaseInsensitiveUTF8(log_service,${sql_text(service_search)}) > 0")
+    }
+    if !environment.is_empty() {
+        let env_sql = logs_environment_sql()
+        if environment == "(none)" {
+            extra.push(" AND $env_sql = ''")
+        } else {
+            extra.push(" AND lower($env_sql) = lower(${sql_text(environment)})")
+        }
+    }
+    extra
+}
+
+priv fn logs_services_plan(filters: LogsFilters, team: str, now: i64, service_search: str, environment: str) -> Option<LogsBounds> {
+    let bounds = logs_predicate(filters, team, now, false, false) ?? return .None
+    let text = bounds.text.clone()
+    let from_ns = bounds.from_ns
+    let to_ns = bounds.to_ns
+    text.push(logs_services_extra(service_search, environment))
+    .Some(LogsBounds { text, from_ns, to_ns })
+}
+
+priv fn logs_services_statement(bounds: LogsBounds) -> str {
+    let predicate = bounds.text
+    let withs = logs_with_sql()
+    "$withs SELECT log_service, count() AS log_count, sumIf(1,log_severity IN ('error','fatal')), sumIf(1,log_severity IN ('trace','debug')), sumIf(1,log_severity='info'), sumIf(1,log_severity='warn'), formatDateTime(fromUnixTimestamp64Nano(max(stamp)),'%Y-%m-%dT%H:%M:%SZ','UTC'), count() OVER () AS total_services FROM events WHERE $predicate GROUP BY log_service ORDER BY log_count DESC, log_service ASC LIMIT 10000 FORMAT TabSeparatedRaw"
+}
+
+priv fn logs_services_sparkline_statement(bounds: LogsBounds, top_services: Vec<str>) -> str {
+    let width_ns = logs_bucket_width_ns(bounds.from_ns, bounds.to_ns)
+    let predicate = bounds.text
+    let literals = logs_sql_list(top_services)
+    let withs = logs_with_sql()
+    "$withs SELECT formatDateTime(fromUnixTimestamp64Nano(intDiv(stamp,toInt64($width_ns)) * toInt64($width_ns)),'%Y-%m-%dT%H:%M:%SZ','UTC'), if(log_service='','(no service)',log_service), count() FROM events WHERE $predicate AND log_service IN ($literals) GROUP BY intDiv(stamp,toInt64($width_ns)), log_service ORDER BY 1 ASC, 2 ASC LIMIT 10000 FORMAT TabSeparatedRaw"
+}
+
+priv fn logs_window_statement(bounds: LogsBounds) -> str {
+    "SELECT formatDateTime(fromUnixTimestamp64Nano(${bounds.from_ns}),'%Y-%m-%dT%H:%M:%SZ','UTC'), formatDateTime(fromUnixTimestamp64Nano(${bounds.to_ns}),'%Y-%m-%dT%H:%M:%SZ','UTC') FORMAT TabSeparatedRaw"
 }
 
 // --- entry rendering: _LogEntrySerializer (api.py:784) / runner _calculate ---
@@ -512,6 +765,10 @@ priv fn logs_query_echo(filters: LogsFilters) -> str {
 }
 
 priv fn logs_body_filters(query: std.json.Value) -> Option<LogsFilters> {
+    logs_body_filters_ex(query, "", "")
+}
+
+priv fn logs_body_filters_ex(query: std.json.Value, exclude_kind: str, exclude_key: str) -> Option<LogsFilters> {
     let range = trend_field(query, "dateRange")
     let severity_raw = trend_field(query, "severityLevels")
     let severity: Vec<str> = []
@@ -540,7 +797,7 @@ priv fn logs_body_filters(query: std.json.Value) -> Option<LogsFilters> {
     let order_by = if order == "earliest" { "earliest" } else { "latest" }
     let limit = trend_field(query, "limit").as_u64() ?? 1000
     let limit = if limit == 0 { 1000 } else if limit > 2000 { 2000 } else { limit }
-    let extra = logs_filter_group_sql(trend_field(query, "filterGroup"), 0) ?? return .None
+    let extra = logs_filter_group_sql_ex(trend_field(query, "filterGroup"), 0, exclude_kind, exclude_key) ?? return .None
     .Some(LogsFilters {
         severity,
         services,
@@ -665,6 +922,214 @@ priv fn logs_api(server: Server, req: Request) -> Option<PgResponse> needs { std
         return pg_response(200, "{\"hasLogs\":$has}")
     }
 
+    if tail == "sparkline" || tail == "facet_values" || tail == "facets" || tail == "services" {
+        if parts.len() > 6 { return missing }
+        if req.method != "POST" && req.method != "GET" { return method }
+        let now = std.sys.Clock.wall().ns
+        let is_post = req.method == "POST"
+        let filters = logs_query_filters(req) ?? return bad
+        let breakdown = "severity"
+        let rank_bytes = false
+        let facet_kind = ""
+        let facet_key = ""
+        let facet_search = ""
+        let facet_limit: u64 = 100
+        let service_search = ""
+        let environment = ""
+        if is_post {
+            let body = std.json.Value.parse(req.body) ?? return bad
+            let query = trend_field(body, "query")
+            let query = if query.is_object() { query } else { body }
+            if !query.is_object() { return bad }
+            if !trend_field(query, "customColumns").is_null() && trend_field(query, "customColumns").len() > 0 {
+                return pg_response(400, "{\"error\":\"customColumns are not supported by the events-backed logs reader\"}")
+            }
+            if !trend_text(query, "personId").is_empty() || !trend_text(query, "sessionId").is_empty() {
+                return pg_response(400, "{\"error\":\"personId/sessionId log scopes are not supported by the events-backed logs reader\"}")
+            }
+            if tail == "sparkline" {
+                let given = trend_text(query, "sparklineBreakdownBy")
+                if given.is_empty() { breakdown = "severity" } else { breakdown = given }
+                let rank = trend_text(query, "sparklineRankBy")
+                if rank == "bytes" { rank_bytes = true } else if !rank.is_empty() && rank != "count" { return bad }
+                if breakdown != "severity" && breakdown != "service" { return bad }
+            }
+            if tail == "facet_values" || tail == "facets" {
+                let facet_field = trend_text(query, "facetField")
+                let facet_resource = trend_text(query, "facetResourceAttribute")
+                let facet_attribute = trend_text(query, "facetAttribute")
+                let targets: u64 = (if facet_field.is_empty() { 0 } else { 1 }) + (if facet_resource.is_empty() { 0 } else { 1 }) + (if facet_attribute.is_empty() { 0 } else { 1 })
+                if (tail == "facet_values" && targets != 1) || targets > 1 {
+                    return pg_response(400, "{\"error\":\"Provide exactly one of facetField, facetResourceAttribute or facetAttribute\"}")
+                }
+                if !facet_field.is_empty() && facet_field != "severity_text" && facet_field != "service_name" {
+                    return pg_response(400, "{\"error\":\"facetField must be one of ['service_name', 'severity_text']\"}")
+                }
+                if facet_field == "severity_text" { facet_kind = "severity"; facet_key = "severity_text" }
+                else if facet_field == "service_name" { facet_kind = "service"; facet_key = "service_name" }
+                else if !facet_resource.is_empty() { facet_kind = "resource"; facet_key = facet_resource }
+                else if !facet_attribute.is_empty() { facet_kind = "attribute"; facet_key = facet_attribute }
+                facet_search = trend_text(query, "facetSearch")
+            }
+            if tail == "services" {
+                if !trend_field(body, "baselineDateRange").is_null() {
+                    return pg_response(400, "{\"error\":\"baselineDateRange services comparison is not supported by the events-backed logs reader\"}")
+                }
+                let compare = trend_text(query, "compare")
+                if !compare.is_empty() && compare != "none" {
+                    if compare == "previous_period" || compare == "previous_day" || compare == "previous_week" {
+                        return pg_response(400, "{\"error\":\"compare services comparison is not supported by the events-backed logs reader\"}")
+                    }
+                    return pg_response(400, "{\"error\":\"compare must be one of none, previous_period, previous_day, previous_week\"}")
+                }
+                service_search = trend_text(query, "serviceNameSearch")
+                environment = trend_text(query, "environment")
+            }
+            if tail == "facet_values" || tail == "facets" {
+                let .Some(parsed) = logs_body_filters_ex(query, facet_kind, facet_key) else { return bad }
+                filters = parsed
+                facet_limit = if trend_field(query, "limit").is_null() { 100 } else { filters.limit }
+            } else {
+                let .Some(parsed) = logs_body_filters(query) else { return bad }
+                filters = parsed
+            }
+        } else {
+            if tail == "sparkline" {
+                let given = pg_filter(req.query, "sparklineBreakdownBy")
+                if !given.is_empty() { breakdown = given }
+                let rank = pg_filter(req.query, "sparklineRankBy")
+                if rank == "bytes" { rank_bytes = true } else if !rank.is_empty() && rank != "count" { return bad }
+                if breakdown != "severity" && breakdown != "service" { return bad }
+            }
+            if tail == "facet_values" || tail == "facets" {
+                let facet_field = pg_filter(req.query, "facetField")
+                let facet_resource = pg_filter(req.query, "facetResourceAttribute")
+                let facet_attribute = pg_filter(req.query, "facetAttribute")
+                let targets: u64 = (if facet_field.is_empty() { 0 } else { 1 }) + (if facet_resource.is_empty() { 0 } else { 1 }) + (if facet_attribute.is_empty() { 0 } else { 1 })
+                if (tail == "facet_values" && targets != 1) || targets > 1 {
+                    return pg_response(400, "{\"error\":\"Provide exactly one of facetField, facetResourceAttribute or facetAttribute\"}")
+                }
+                if !facet_field.is_empty() && facet_field != "severity_text" && facet_field != "service_name" {
+                    return pg_response(400, "{\"error\":\"facetField must be one of ['service_name', 'severity_text']\"}")
+                }
+                if facet_field == "severity_text" { facet_kind = "severity"; facet_key = "severity_text" }
+                else if facet_field == "service_name" { facet_kind = "service"; facet_key = "service_name" }
+                else if !facet_resource.is_empty() { facet_kind = "resource"; facet_key = facet_resource }
+                else if !facet_attribute.is_empty() { facet_kind = "attribute"; facet_key = facet_attribute }
+                facet_search = pg_filter(req.query, "facetSearch")
+                facet_limit = filters.limit
+            }
+            if tail == "services" {
+                let compare = pg_filter(req.query, "compare")
+                if !compare.is_empty() && compare != "none" { return bad }
+                service_search = pg_filter(req.query, "serviceNameSearch")
+                environment = pg_filter(req.query, "environment")
+            }
+        }
+
+        if tail == "sparkline" {
+            let .Some(plan) = logs_sparkline_plan(filters, server.instance.team, now, breakdown, rank_bytes) else { return bad }
+            let raw = sql(server.db, plan.statement) ?? return pg_response(503, "{}")
+            return pg_response(200, logs_sparkline_render(raw, breakdown, rank_bytes))
+        }
+
+        if tail == "facet_values" || tail == "facets" {
+            if facet_kind.is_empty() {
+                let kinds: Vec<str> = ["severity", "service", "resource"]
+                let keys: Vec<str> = ["severity_text", "service_name", "host.name"]
+                let labels: Vec<str> = ["severity_text", "service_name", "host"]
+                let parts_json: Vec<str> = []
+                for i in 0..3 {
+                    let kind_i = kinds[i].clone()
+                    let key_i = keys[i].clone()
+                    let facet_filters = if is_post {
+                        let body2 = std.json.Value.parse(req.body) ?? return bad
+                        let query2 = trend_field(body2, "query")
+                        let query2 = if query2.is_object() { query2 } else { body2 }
+                        logs_body_filters_ex(query2, kind_i, key_i) ?? return bad
+                    } else { filters }
+                    let .Some(plan) = logs_facet_plan(facet_filters, server.instance.team, now, kind_i, key_i, facet_search, facet_limit) else { return bad }
+                    let raw = sql(server.db, plan.statement) ?? return pg_response(503, "{}")
+                    parts_json.push("\"${labels[i]}\":${logs_facet_render(raw)}")
+                }
+                return pg_response(200, "{${std.text.join(parts_json, ",")}}")
+            }
+            let .Some(plan) = logs_facet_plan(filters, server.instance.team, now, facet_kind, facet_key, facet_search, facet_limit) else { return bad }
+            let raw = sql(server.db, plan.statement) ?? return pg_response(503, "{}")
+            return pg_response(200, "{\"results\":${logs_facet_render(raw)}}")
+        }
+
+        // services (POST upstream; GET alias above)
+        let .Some(bounds) = logs_services_plan(filters, server.instance.team, now, service_search, environment) else { return bad }
+        if bounds.from_ns < 0 || bounds.to_ns < 0 { return bad }
+        let raw = sql(server.db, logs_services_statement(bounds)) ?? return pg_response(503, "{}")
+        let raw_names: Vec<str> = []
+        let log_counts: Vec<u64> = []
+        let error_counts: Vec<u64> = []
+        let debug_counts: Vec<u64> = []
+        let info_counts: Vec<u64> = []
+        let warn_counts: Vec<u64> = []
+        let last_seens: Vec<str> = []
+        let total_services: u64 = 0
+        for line in raw.lines() {
+            if line.is_empty() { continue }
+            let fields: Vec<str> = []
+            for piece in line.split("\t") { fields.push(piece.clone()) }
+            if fields.len() < 8 { continue }
+            if total_services == 0 { total_services = std.text.parse_u64(fields[7].trim()) ?? 0 }
+            raw_names.push(fields[0].clone())
+            log_counts.push(std.text.parse_u64(fields[1].trim()) ?? 0)
+            error_counts.push(std.text.parse_u64(fields[2].trim()) ?? 0)
+            debug_counts.push(std.text.parse_u64(fields[3].trim()) ?? 0)
+            info_counts.push(std.text.parse_u64(fields[4].trim()) ?? 0)
+            warn_counts.push(std.text.parse_u64(fields[5].trim()) ?? 0)
+            last_seens.push(fields[6].clone())
+        }
+        let total_logs: u64 = 0
+        for n in log_counts { total_logs = total_logs + n }
+        let entries: Vec<str> = []
+        let ok_count: u64 = 0
+        let degraded_count: u64 = 0
+        let top_share: f64 = 0.0
+        for i in 0..raw_names.len() {
+            let log_count = log_counts[i]
+            let error_count = error_counts[i]
+            let pct = if log_count > 0 { 100.0 * error_count.to_f64() / log_count.to_f64() } else { 0.0 }
+            let degraded = log_count >= 100 && pct >= 5.0
+            if degraded { degraded_count = degraded_count + 1 } else { ok_count = ok_count + 1 }
+            let status = if degraded { "degraded" } else { "ok" }
+            let display = if raw_names[i].is_empty() { "(no service)" } else { raw_names[i].clone() }
+            let share = if total_logs > 0 { logs_services_round(100.0 * log_count.to_f64() / total_logs.to_f64(), 100.0) } else { 0.0 }
+            if i < 5 { top_share = top_share + share }
+            entries.push("{\"service_name\":${std.json.encode(display)},\"status\":\"$status\",\"reason\":\"error rate ${logs_services_round(pct, 10.0)}%\",\"error_rate\":${logs_services_round(if log_count > 0 { error_count.to_f64() / log_count.to_f64() } else { 0.0 }, 10000.0)},\"error_rate_pct\":${logs_services_round(pct, 10.0)},\"log_count\":$log_count,\"error_count\":$error_count,\"severity_breakdown\":{\"debug\":${debug_counts[i]},\"info\":${info_counts[i]},\"warn\":${warn_counts[i]},\"error\":$error_count},\"last_seen\":${std.json.encode(last_seens[i])},\"volume_share_pct\":$share}")
+        }
+        let top_names: Vec<str> = []
+        for i in 0..raw_names.len() {
+            if i < 25 { top_names.push(raw_names[i].clone()) }
+        }
+        let spark_rows: Vec<str> = []
+        if !top_names.is_empty() {
+            let spark_raw = sql(server.db, logs_services_sparkline_statement(bounds, top_names)) ?? return pg_response(503, "{}")
+            for line in spark_raw.lines() {
+                if line.is_empty() { continue }
+                let fields: Vec<str> = []
+                for piece in line.split("\t") { fields.push(piece.clone()) }
+                if fields.len() < 3 { continue }
+                let count = std.text.parse_u64(fields[2].trim()) ?? 0
+                spark_rows.push("{\"time\":${std.json.encode(fields[0])},\"service_name\":${std.json.encode(fields[1])},\"count\":$count}")
+            }
+        }
+        let window_raw = sql(server.db, logs_window_statement(bounds)) ?? return pg_response(503, "{}")
+        let window_fields: Vec<str> = []
+        for piece in window_raw.trim().split("\t") { window_fields.push(piece.clone()) }
+        let window_from = if window_fields.len() > 0 { window_fields[0].clone() } else { "" }
+        let window_to = if window_fields.len() > 1 { window_fields[1].clone() } else { "" }
+        let top_n = if raw_names.len() < 5 { raw_names.len() } else { 5 }
+        let truncated = total_services > raw_names.len()
+        let summary = "{\"top_services_count\":$top_n,\"top_services_volume_share_pct\":${logs_services_round(top_share, 100.0)},\"status_counts\":{\"ok\":$ok_count,\"degraded\":$degraded_count,\"regressed\":0,\"improved\":0,\"recovered\":0,\"new\":0,\"silent\":0},\"truncated\":$truncated}"
+        return pg_response(200, "{\"services\":[${std.text.join(entries, ",")}],\"sparkline\":[${std.text.join(spark_rows, ",")}],\"total_services\":$total_services,\"summary\":$summary,\"window\":{\"current\":{\"from\":${std.json.encode(window_from)},\"to\":${std.json.encode(window_to)}},\"timezone\":\"UTC\"}}")
+    }
+
     if tail.is_empty() {
         if req.method != "GET" { return method }
         let .Some(filters) = logs_query_filters(req) else { return bad }
@@ -764,4 +1229,91 @@ test "PostHog logs entry rendering matches the upstream serializer shape" {
     assert trend_field(entry, "attributes").get_view("$$lib") is .None
     assert trend_text(trend_field(entry, "resource_attributes"), "service.name") == "api"
     assert trend_field(entry, "live_logs_checkpoint").is_null()
+}
+
+// Upstream: test_sparkline_query_runner.py:73-82 (09:00-10:31:35 near-full) and
+// test_sparkline_api.py:40-54 (5-day fixture window, tz-aware bucket times);
+// bucket picker logs_query_runner.py:689-724 (BUCKET_TARGET=50, closest candidate).
+test "PostHog logs sparkline bucket width follows the upstream adaptive picker" {
+    let near_full_from = 1578744000000000000
+    let near_full_to = near_full_from + 5495_000_000_000
+    assert logs_bucket_width_ns(near_full_from, near_full_to) == 120_000_000_000
+    let five_days = 5 * 86_400_000_000_000
+    assert logs_bucket_width_ns(near_full_from, near_full_from + five_days) == 7200_000_000_000
+    assert logs_bucket_width_ns(near_full_from, near_full_from) == 1_000_000_000
+}
+
+test "PostHog logs sparkline plan spine-fills and collapses the tail like upstream" {
+    let query = std.json.Value.parse(r#"{"dateRange":{"date_from":"2020-01-10T00:00:00Z","date_to":"2020-01-10T02:00:00Z"},"severityLevels":["error"],"sparklineBreakdownBy":"service","sparklineRankBy":"bytes"}"#)?
+    let filters = logs_body_filters(query) ?? fail std.Malformed { at: 0 }
+    let plan = logs_sparkline_plan(filters, "team", 1_700_000_000_000_000_000, "service", true) ?? fail std.Malformed { at: 0 }
+    assert plan.statement.contains("numbers(")
+    assert plan.statement.contains("dense_rank() OVER (ORDER BY breakdown_total DESC, breakdown_value ASC)")
+    assert plan.statement.contains("'$$_posthog_breakdown_other_$$'")
+    assert plan.statement.contains("log_service AS breakdown_value")
+    assert plan.statement.contains("sum(length(log_body))")
+    assert plan.statement.contains("log_severity IN (unhex(")
+    assert plan.statement.contains("'(no value)'")
+    assert plan.statement.contains("LIMIT 1000")
+    let rendered = std.json.Value.parse(logs_sparkline_render("2020-01-10T00:00:00Z\tapi\t2\t40\n2020-01-10T00:02:00Z\t(no value)\t0\t0", "service", true))?
+    assert rendered.len() == 2
+    assert trend_text(rendered.at(0) ?? .Null, "service") == "api"
+    assert trend_field(rendered.at(0) ?? .Null, "count").as_u64() == .Some(2)
+    assert trend_field(rendered.at(0) ?? .Null, "bytes_uncompressed").as_u64() == .Some(40)
+    let no_bytes = std.json.Value.parse(logs_sparkline_render("2020-01-10T00:00:00Z\tapi\t2", "service", false))?
+    assert trend_field(no_bytes.at(0) ?? .Null, "bytes_uncompressed").is_null()
+    let by_severity = std.json.Value.parse(logs_sparkline_render("2020-01-10T00:00:00Z\terror\t1", "severity", false))?
+    assert trend_text(by_severity.at(0) ?? .Null, "severity") == "error"
+}
+
+// Upstream: test_log_facet_values.py:79-96 (own filter ignored, other honoured),
+// :220-228 (own log-filter exclusion stripped), :152-165 (empty column filter
+// ignored, facetSearch case-insensitive); runner _column_facet_filter_exprs.
+test "PostHog logs facets cross-filter: own filter dropped, other filters kept" {
+    let group = std.json.Value.parse(r#"{"type":"AND","values":[{"key":"severity_level","type":"log","operator":"is_not","value":["error"]},{"key":"service_name","type":"log","operator":"exact","value":["api"]}]}"#)?
+    let severity_sql = logs_filter_group_sql_ex(group, 0, "severity", "severity_text") ?? fail std.Malformed { at: 0 }
+    assert !severity_sql.contains("NOT IN")
+    assert severity_sql.contains("'service.name'")
+    let service_sql = logs_filter_group_sql_ex(group, 0, "service", "service_name") ?? fail std.Malformed { at: 0 }
+    assert service_sql.contains("NOT IN")
+    assert !service_sql.contains("'service.name'")
+    let empty_group = std.json.Value.parse(r#"{"type":"AND","values":[{"key":"severity_level","type":"log","operator":"exact","value":[]}]}"#)?
+    let empty_sql = logs_filter_group_sql_ex(empty_group, 0, "attribute", "hostname") ?? fail std.Malformed { at: 0 }
+    assert empty_sql.is_empty()
+    let query = std.json.Value.parse(r#"{"dateRange":{"date_from":"2020-01-01","date_to":"2020-01-31"},"severityLevels":["error"],"serviceNames":["api"]}"#)?
+    let filters = logs_body_filters(query) ?? fail std.Malformed { at: 0 }
+    let severity_plan = logs_facet_plan(filters, "team", 1_700_000_000_000_000_000, "severity", "severity_text", "", 100) ?? fail std.Malformed { at: 0 }
+    assert !severity_plan.statement.contains("log_severity IN (unhex(")
+    assert severity_plan.statement.contains("log_service IN (unhex(")
+    assert severity_plan.statement.contains("GROUP BY facet_value ORDER BY facet_count DESC, facet_value ASC LIMIT 100")
+    let service_plan = logs_facet_plan(filters, "team", 1_700_000_000_000_000_000, "service", "service_name", "AP", 100) ?? fail std.Malformed { at: 0 }
+    assert !service_plan.statement.contains("log_service IN (unhex(")
+    assert service_plan.statement.contains("log_severity IN (unhex(")
+    assert service_plan.statement.contains("positionCaseInsensitiveUTF8(log_service,unhex(")
+    let host_sql = logs_facet_value_sql("resource", "host.name")
+    assert host_sql.contains("'resource_attributes'")
+    assert host_sql.contains("coalesce(")
+    let rendered = std.json.Value.parse(logs_facet_render("api\t2\nworker\t1"))?
+    assert trend_text(rendered.at(0) ?? .Null, "value") == "api"
+    assert trend_field(rendered.at(1) ?? .Null, "count").as_u64() == .Some(1)
+}
+
+// Upstream: services_query_runner.py aggregates (error/fatal, severity buckets,
+// count() OVER () total, LIMIT 10000) and _sparkline_query top-25 scoping;
+// classify_service no-baseline thresholds (MIN_LOGS_FOR_RATE=100, 5%).
+test "PostHog logs services aggregates match the upstream no-baseline shape" {
+    let query = std.json.Value.parse(r#"{"dateRange":{"date_from":"2020-01-01","date_to":"2020-01-31"},"severityLevels":["error"]}"#)?
+    let filters = logs_body_filters(query) ?? fail std.Malformed { at: 0 }
+    let bounds = logs_services_plan(filters, "team", 1_700_000_000_000_000_000, "AP", "") ?? fail std.Malformed { at: 0 }
+    let statement = logs_services_statement(bounds)
+    assert statement.contains("sumIf(1,log_severity IN ('error','fatal'))")
+    assert statement.contains("sumIf(1,log_severity IN ('trace','debug'))")
+    assert statement.contains("count() OVER ()")
+    assert statement.contains("LIMIT 10000")
+    assert statement.contains("positionCaseInsensitiveUTF8(log_service,unhex(")
+    let spark = logs_services_sparkline_statement(bounds, ["api", ""])
+    assert spark.contains("'(no service)'")
+    assert spark.contains("unhex(")
+    assert logs_services_round(12.345, 10.0) == 12.3
+    assert logs_services_round(0.333333, 10000.0) == 0.3333
 }
