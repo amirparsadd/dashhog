@@ -1,0 +1,442 @@
+namespace dashhog
+
+// Core comments, parity-v1. Upstream at verify/posthog.rev:
+// - posthog/api/rest_router.py:494-499 registers CommentViewSet as
+//   "comments" on projects_router (rest_router.py:105), so the wire prefix
+//   is /api/projects/{id}/comments/ and /api/environments/{id}/comments/.
+// - posthog/api/comments.py:852 CommentViewSet(TeamAndOrgViewSetMixin,
+//   ForbidDestroyModel, ModelViewSet); serializer at :356 (Meta :428-440
+//   excludes team; read_only id/created_by/version/completed_at/
+//   completed_by); list filters in safely_get_queryset (:1166-1252);
+//   custom actions thread/count/complete/reopen (:1254-1320).
+// - posthog/api/forbid_destroy_model.py: destroy is always 405; soft
+//   delete is PATCH {"deleted": true}.
+// - posthog/models/comment/comment.py:21-48 model fields. Comments attach
+//   to insights/dashboards/etc only loosely via (scope, item_id) strings
+//   plus item_context jsonb -- there is no generic FK upstream either;
+//   v1 stores those same loose fields team-scoped and does not resolve
+//   the target object (universal divergence: ticket/observation/desktop
+//   object-level access checks gating those scopes are not enforced).
+
+// @migrate
+priv fn comments_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_comment (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            content text,
+            rich_content jsonb,
+            version integer NOT NULL DEFAULT 0,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            created_by_id bigint REFERENCES posthog_user ON DELETE SET NULL,
+            deleted boolean NOT NULL DEFAULT false,
+            item_id text,
+            item_context jsonb,
+            scope varchar(79) NOT NULL,
+            source_comment_id uuid REFERENCES posthog_comment(id) ON DELETE CASCADE,
+            is_task boolean NOT NULL DEFAULT false,
+            completed_at timestamptz,
+            completed_by_id bigint REFERENCES posthog_user ON DELETE SET NULL,
+            UNIQUE(team_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS comment_team_scope_item ON posthog_comment(team_id,scope,item_id);
+        CREATE INDEX IF NOT EXISTS comment_team_created ON posthog_comment(team_id,created_at DESC,id DESC);
+        CREATE OR REPLACE FUNCTION comment_utc(ts timestamptz) RETURNS text LANGUAGE sql STABLE STRICT AS $$utc$$
+          SELECT to_char(ts AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS') ||
+            CASE WHEN extract(microseconds FROM ts)::bigint % 1000000=0 THEN '' ELSE to_char(ts,'.US') END || 'Z'
+        $$utc$$;
+        COMMIT;
+    """, [])?
+}
+
+priv fn comment_user_doc(alias: str) -> str {
+    "jsonb_build_object('id',$alias.id,'uuid',$alias.uuid,'distinct_id',$alias.distinct_id,'type','human','first_name',$alias.first_name,'last_name',$alias.last_name,'email',$alias.email,'is_email_verified',$alias.is_email_verified,'hedgehog_config',null,'role_at_organization',null)"
+}
+
+priv fn comment_doc() -> str {
+    let author = comment_user_doc("u")
+    let completer = comment_user_doc("b")
+    "jsonb_build_object('id',c.id,'created_by',CASE WHEN u.id IS NOT NULL THEN $author END,'content',c.content,'rich_content',c.rich_content,'deleted',c.deleted,'version',c.version,'created_at',dashhog.comment_utc(c.created_at),'item_id',c.item_id,'item_context',c.item_context,'scope',c.scope,'source_comment',c.source_comment_id,'is_task',coalesce(c.is_task,false),'completed_at',dashhog.comment_utc(c.completed_at),'completed_by',CASE WHEN b.id IS NOT NULL THEN $completer END,'slack_thread',null)"
+}
+
+priv fn comment_where() -> str {
+    "c.scope<>'EmailThread' AND (NOT $$11::boolean OR c.scope NOT IN ('Ticket','conversations_ticket','ReplayObservation','task','task_artifact','task_preview','task_browser','canvas','desktop_canvas')) AND ($$2='' OR c.scope=$$2) AND (NULLIF($$3,'') IS NULL OR c.item_id=$$3) AND (NULLIF($$4,'')::bigint IS NULL OR c.created_by_id=NULLIF($$4,'')::bigint) AND (NULLIF($$5,'')::uuid IS NULL OR c.source_comment_id=NULLIF($$5,'')::uuid) AND ($$6='' OR ($$6='task' AND c.is_task) OR ($$6='comment' AND NOT c.is_task)) AND ($$6<>'task' OR $$7='' OR ($$7='open' AND c.completed_at IS NULL) OR ($$7='completed' AND c.completed_at IS NOT NULL)) AND ($$8='' OR strpos(lower(coalesce(c.content,'')),lower($$8))>0) AND (NOT $$9::boolean OR NOT c.deleted) AND (NOT $$10::boolean OR c.item_context IS NULL OR NOT (c.item_context ? 'is_emoji') OR (c.item_context->'is_emoji')='false'::jsonb)"
+}
+
+priv fn comment_invalid(detail: str, code: str, attr: str) -> Option<PgResponse> {
+    let attribute = if attr.is_empty() { "null" } else { std.json.encode(attr) }
+    pg_response(400, "{\"type\":\"validation_error\",\"code\":\"$code\",\"detail\":${std.json.encode(detail)},\"attr\":$attribute}")
+}
+
+priv fn comment_text_len(s: str) -> u64 {
+    let length: u64 = 0
+    for _ in s.chars() { length += 1 }
+    length
+}
+
+priv fn comment_canonical_scope(scope: str) -> str {
+    if scope == "desktop_canvas" { "canvas" } else { scope.clone() }
+}
+
+priv fn comment_bool_text(value: std.json.Value) -> str {
+    if value.as_bool() == .Some(true) { "true" } else { "false" }
+}
+
+// mode is "list", "count" or "thread" (thread_pk forces source_comment).
+priv fn comment_list_response(server: Server, req: Request, mode: str, thread_pk: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let team = "${server.team_id}"
+    let q = req.query
+    let scope_raw = pg_filter(q, "scope").trim()
+    let scope = comment_canonical_scope(scope_raw)
+    let created_by = pg_filter(q, "created_by")
+    if !created_by.is_empty() && (std.text.parse_u64(created_by) ?? 0) == 0 {
+        return comment_invalid("created_by must be a numeric user ID", "invalid", "created_by")
+    }
+    let source = if mode == "thread" { thread_pk.clone() } else { pg_filter(q, "source_comment") }
+    if !source.is_empty() {
+        let _ = std.Uuid.parse(source.clone()) ?? return comment_invalid("Must be a valid UUID.", "invalid", "source_comment")
+    }
+    let kind_raw = pg_filter(q, "kind")
+    let kind = if kind_raw == "any" || kind_raw == "comment" || kind_raw == "task" { kind_raw.clone() } else { "" }
+    let completed = pg_filter(q, "completed")
+    let completed_arg = if completed == "open" || completed == "completed" { completed.clone() } else { "" }
+    let restrict_unscoped = (scope_raw.is_empty() && mode != "thread") || false
+    let filter_deleted = pg_filter(q, "deleted") != "true"
+    let exclude_emoji = pg_filter(q, "exclude_emoji_reactions") == "true"
+    let where_sql = comment_where()
+    let args: Vec<str> = [team.clone(), scope.clone(), pg_filter(q, "item_id"), created_by.clone(), source.clone(), kind.clone(),
+        completed_arg.clone(), pg_filter(q, "search"), if filter_deleted { "true" } else { "false" },
+        if exclude_emoji { "true" } else { "false" }, if restrict_unscoped { "true" } else { "false" }]
+    if mode == "count" {
+        let n = pg_query(server.pg, """
+            SELECT count(*)::text FROM dashhog.posthog_comment c
+            WHERE c.team_id=$$1::bigint AND $where_sql
+        """, args)?
+        return pg_response(200, "{\"count\":$n}")
+    }
+    let limit = std.text.parse_u64(pg_filter(q, "limit")) ?? 100
+    let offset = std.text.parse_u64(pg_filter(q, "offset")) ?? 0
+    if limit == 0 || limit > 2147483647 || offset > 9223372036854775807 {
+        return pg_response(400, r#"{"detail":"Invalid request."}"#)
+    }
+    let capped = if limit > 1000 { 1000 } else { limit }
+    let doc = comment_doc()
+    let page_args = args.clone()
+    page_args.push("$capped")
+    page_args.push("$offset")
+    let row = pg_query(server.pg, """
+        SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_comment c WHERE c.team_id=$$1 AND $where_sql),'next',null,'previous',null,
+            'results',coalesce((SELECT jsonb_agg($doc ORDER BY c.created_at DESC,c.id DESC)
+                FROM (SELECT id FROM dashhog.posthog_comment c WHERE c.team_id=$$1 AND $where_sql ORDER BY c.created_at DESC,c.id DESC LIMIT $$12::bigint OFFSET $$13::bigint) page
+                JOIN dashhog.posthog_comment c ON c.id=page.id
+                LEFT JOIN dashhog.posthog_user u ON u.id=c.created_by_id
+                LEFT JOIN dashhog.posthog_user b ON b.id=c.completed_by_id),'[]'::jsonb))::text
+    """, page_args)?
+    pg_response(200, row)
+}
+
+priv fn comment_fetch_doc(server: Server, team: str, pk: str, include_deleted: bool) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let doc = comment_doc()
+    pg_query(server.pg, """
+        SELECT $doc FROM dashhog.posthog_comment c
+        LEFT JOIN dashhog.posthog_user u ON u.id=c.created_by_id
+        LEFT JOIN dashhog.posthog_user b ON b.id=c.completed_by_id
+        WHERE c.team_id=$$1::bigint AND c.id=$$2::uuid AND (NOT $$3::boolean OR NOT c.deleted)
+    """, [team.clone(), pk.clone(), if include_deleted { "false" } else { "true" }])?
+}
+
+priv fn comment_fetch_raw(server: Server, team: str, pk: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    pg_query(server.pg, """
+        SELECT jsonb_build_object('id',id,'created_by_id',created_by_id,'deleted',deleted,'is_task',is_task,'scope',scope,'item_id',item_id,'item_context',item_context,'content',content,'rich_content',rich_content,'completed_at',completed_at,'source_comment_id',source_comment_id)::text
+        FROM dashhog.posthog_comment WHERE team_id=$$1::bigint AND id=$$2::uuid
+    """, [team.clone(), pk.clone()])?
+}
+
+// @route
+priv fn comments_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="comments" { return .None }
+    let missing = pg_response(404, r#"{"detail":"Not found."}"#)
+    let method_not_allowed = pg_response(405, r#"{"detail":"Method not allowed."}"#)
+    let team = "${server.team_id}"
+    let method = req.method
+    // DELETE is forbidden upstream for every pk (ForbidDestroyModel).
+    if method == "DELETE" && parts.len() == 6 { return pg_response(405, r#"{"detail":"Method \"delete\" not allowed."}"#) }
+    if parts.len() == 5 {
+        if method == "GET" { return comment_list_response(server, req, "list", "")? }
+        if method != "POST" { return method_not_allowed }
+        // create (below)
+    } else if parts.len() == 6 && parts[5] == "count" {
+        if method != "GET" { return method_not_allowed }
+        return comment_list_response(server, req, "count", "")?
+    } else if parts.len() == 6 {
+        let pk = parts[5].clone()
+        let parsed = std.Uuid.parse(pk) ?? return missing
+        let pk_text = parsed.text()
+        if method == "GET" {
+            let include_deleted = pg_filter(req.query, "deleted") == "true"
+            let row = comment_fetch_doc(server, team.clone(), pk_text.clone(), include_deleted)?
+            if row.is_empty() { return missing }
+            let wanted_scope = comment_canonical_scope(pg_filter(req.query, "scope").trim())
+            if !wanted_scope.is_empty() {
+                let doc = std.json.Value.parse(row.clone()) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+                if field(doc, "scope") != wanted_scope { return missing }
+            }
+            return pg_response(200, row)
+        }
+        if method == "PATCH" || method == "PUT" {
+            return comment_update(server, req, team.clone(), pk_text, method)?
+        }
+        return method_not_allowed
+    } else if parts.len() == 7 {
+        let action = parts[6].clone()
+        if action != "thread" && action != "complete" && action != "reopen" { return missing }
+        let parsed = std.Uuid.parse(parts[5].clone()) ?? return missing
+        let pk_text = parsed.text()
+        if action == "thread" {
+            if method != "GET" { return method_not_allowed }
+            return comment_list_response(server, req, "thread", pk_text)?
+        }
+        if method != "POST" { return method_not_allowed }
+        return comment_task_transition(server, team.clone(), pk_text, action == "complete")?
+    } else {
+        return missing
+    }
+
+    // POST create on the collection.
+    let body = std.json.Value.parse(req.body) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+    if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+    let scope_value = trend_field(body, "scope")
+    let scope = if scope_value.is_str() { (scope_value.as_str() ?? "").trim() } else { "" }
+    let source_value = trend_field(body, "source_comment")
+    let has_source = !source_value.is_null()
+    if !has_source && scope.is_empty() {
+        return comment_invalid("This field is required.", "required", "scope")
+    }
+    if comment_text_len(scope.clone()) > 79 {
+        return comment_invalid("Ensure this field has no more than 79 characters.", "max_length", "scope")
+    }
+    if !scope.is_empty() && !scope_value.is_str() {
+        return comment_invalid("Not a valid string.", "invalid", "scope")
+    }
+    let canonical = comment_canonical_scope(scope.clone())
+    if canonical == "EmailThread" {
+        return pg_response(403, r#"{"detail":"Email thread messages cannot be managed through the comments API"}"#)
+    }
+    let context_value = trend_field(body, "item_context")
+    if !context_value.is_null() && !context_value.is_object() {
+        return comment_invalid("Must be an object.", "invalid", "item_context")
+    }
+    let content_value = trend_field(body, "content")
+    if !content_value.is_null() && !content_value.is_str() && !content_value.is_number() {
+        return comment_invalid("Not a valid string.", "invalid", "content")
+    }
+    let content = if content_value.is_str() { content_value.as_str() ?? "" } else if content_value.is_number() { content_value.encode() } else { "" }
+    let rich_value = trend_field(body, "rich_content")
+    let deleting = trend_field(body, "deleted").as_bool() == .Some(true)
+    if !deleting && content.trim().is_empty() && rich_value.is_null() {
+        return comment_invalid("A comment must have content", "invalid", "content")
+    }
+    let is_task = trend_field(body, "is_task").as_bool() == .Some(true)
+    if has_source && is_task {
+        return comment_invalid("Replies cannot be tasks.", "invalid", "is_task")
+    }
+    let item_value = trend_field(body, "item_id")
+    let item_id = if item_value.is_str() { (item_value.as_str() ?? "").trim() } else if item_value.is_number() { item_value.encode() } else { "" }
+    if !has_source && comment_text_len(item_id.clone()) > 72 {
+        return comment_invalid("Ensure this field has no more than 72 characters.", "max_length", "item_id")
+    }
+    let user_id = server.user_id.clone()
+    let created_id = ""
+    if has_source {
+        let src_text = if source_value.is_str() { source_value.as_str() ?? "" } else if source_value.is_number() { source_value.encode() } else { "" }
+        let src_uuid = std.Uuid.parse(src_text.clone()) ?? return comment_invalid("Comment not found.", "invalid", "source_comment")
+        // Resolve reply root: parent may itself be a reply (one extra hop).
+        let root = comment_resolve_root(server, team.clone(), src_uuid.text())?
+        if root.is_empty() {
+            return comment_invalid("Comment not found.", "invalid", "source_comment")
+        }
+        let root_doc = std.json.Value.parse(root.clone()) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+        let root_scope = comment_canonical_scope(field(root_doc, "scope"))
+        if root_scope == "EmailThread" {
+            return pg_response(403, r#"{"detail":"Email thread messages cannot be managed through the comments API"}"#)
+        }
+        let root_id = field(root_doc, "id")
+        let root_item = field(root_doc, "item_id")
+        let root_item_json = trend_field(root_doc, "item_id")
+        let root_item_arg = if root_item_json.is_null() { "" } else { root_item.clone() }
+        let root_context_arg = trend_field(root_doc, "item_context").encode()
+        created_id = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_comment(team_id,content,rich_content,created_by_id,item_id,item_context,scope,source_comment_id,is_task)
+            VALUES($$1::bigint,$$2,$$3::jsonb,NULLIF($$4,'')::bigint,NULLIF($$5,'')::text,
+                (coalesce(nullif($$7::jsonb,'null'::jsonb) - 'threadState','{}'::jsonb)
+                 || CASE WHEN $$8::jsonb->'is_emoji' IS NOT NULL THEN jsonb_build_object('is_emoji',$$8::jsonb->'is_emoji') ELSE '{}'::jsonb END
+                 || CASE WHEN $$8::jsonb->>'threadState' IN ('resolved','open') THEN jsonb_build_object('threadState',$$8::jsonb->'threadState') ELSE '{}'::jsonb END),
+                $$6,NULLIF($$9,'')::uuid,$$10::boolean)
+            RETURNING id::text
+        """, [team.clone(), content.clone(), rich_value.encode(), user_id.clone(), root_item_arg.clone(), root_scope.clone(),
+              root_context_arg.clone(), context_value.encode(), root_id.clone(), "false"])?
+    } else {
+        created_id = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_comment(team_id,content,rich_content,created_by_id,item_id,item_context,scope,source_comment_id,is_task)
+            VALUES($$1::bigint,$$2,$$3::jsonb,NULLIF($$4,'')::bigint,NULLIF($$5,'')::text,
+                (CASE WHEN $$6::jsonb='null'::jsonb THEN NULL ELSE $$6::jsonb - 'from_slack' - 'slack_synced_ts' - 'slack_message_ts' - 'slack_author_name' - 'slack_author_avatar' - 'slack_import_state' END),
+                $$7,NULL,$$8::boolean)
+            RETURNING id::text
+        """, [team.clone(), content.clone(), rich_value.encode(), user_id.clone(), item_id.clone(), context_value.encode(),
+              canonical.clone(), comment_bool_text(trend_field(body, "is_task"))])?
+    }
+    if created_id.is_empty() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+    let row = comment_fetch_doc(server, team.clone(), created_id.clone(), true)?
+    pg_response(201, row)
+}
+
+priv fn comment_resolve_root(server: Server, team: str, pk: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let raw = comment_fetch_raw(server, team.clone(), pk.clone())?
+    if raw.is_empty() { return raw }
+    let doc = std.json.Value.parse(raw.clone()) ?? return raw
+    let parent = trend_field(doc, "source_comment_id")
+    if parent.is_null() { return raw }
+    let parent_id = if parent.is_str() { parent.as_str() ?? "" } else { "" }
+    if parent_id.is_empty() { return raw }
+    let root_raw = comment_fetch_raw(server, team.clone(), parent_id.clone())?
+    if root_raw.is_empty() { return raw }
+    root_raw
+}
+
+priv fn comment_update(server: Server, req: Request, team: str, pk: str, method: str) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let raw = comment_fetch_raw(server, team.clone(), pk.clone())?
+    if raw.is_empty() { return pg_response(404, r#"{"detail":"Not found."}"#) }
+    let existing = std.json.Value.parse(raw.clone()) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+    if method == "PUT" && trend_field(existing, "deleted").as_bool() == .Some(true) {
+        return pg_response(404, r#"{"detail":"Not found."}"#)
+    }
+    let creator = trend_field(existing, "created_by_id")
+    let mine = !creator.is_null() && (trend_field(existing, "created_by_id").as_u64() ?? 0) == (std.text.parse_u64(server.user_id.clone()) ?? 0)
+    if !mine {
+        return pg_response(403, r#"{"detail":"You can only modify your own comments"}"#)
+    }
+    let body = std.json.Value.parse(req.body) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+    if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+    let context_value = trend_field(body, "item_context")
+    let has_context = body.get_view("item_context") is .Some(_)
+    if has_context && !context_value.is_null() && !context_value.is_object() {
+        return comment_invalid("Must be an object.", "invalid", "item_context")
+    }
+    let existing_task = trend_field(existing, "is_task").as_bool() == .Some(true)
+    let has_task = body.get_view("is_task") is .Some(_)
+    if has_task && (trend_field(body, "is_task").as_bool() == .Some(true)) != existing_task {
+        return comment_invalid("Cannot change task state after creation.", "invalid", "is_task")
+    }
+    let has_content = body.get_view("content") is .Some(_)
+    let content_value = trend_field(body, "content")
+    if has_content && !content_value.is_null() && !content_value.is_str() && !content_value.is_number() {
+        return comment_invalid("Not a valid string.", "invalid", "content")
+    }
+    let content = if content_value.is_str() { content_value.as_str() ?? "" } else if content_value.is_number() { content_value.encode() } else { field(existing, "content") }
+    let rich_value = if body.get_view("rich_content") is .Some(_) { trend_field(body, "rich_content") } else { trend_field(existing, "rich_content") }
+    let deleting = trend_field(body, "deleted").as_bool() == .Some(true)
+    if !deleting && content.trim().is_empty() && rich_value.is_null() {
+        return comment_invalid("A comment must have content", "invalid", "content")
+    }
+    let scope_value = trend_field(body, "scope")
+    let has_scope = body.get_view("scope") is .Some(_)
+    let scope = if has_scope && scope_value.is_str() { comment_canonical_scope((scope_value.as_str() ?? "").trim()) } else { field(existing, "scope") }
+    if has_scope && comment_text_len(scope.clone()) > 79 {
+        return comment_invalid("Ensure this field has no more than 79 characters.", "max_length", "scope")
+    }
+    if has_scope && scope_value.is_str() && scope.clone() == "EmailThread" {
+        return pg_response(403, r#"{"detail":"Email thread messages cannot be managed through the comments API"}"#)
+    }
+    let item_value = trend_field(body, "item_id")
+    let has_item = body.get_view("item_id") is .Some(_)
+    let item_id = if has_item && item_value.is_str() { (item_value.as_str() ?? "").trim() } else if has_item && item_value.is_number() { item_value.encode() } else if has_item { "" } else { field(existing, "item_id") }
+    if has_item && comment_text_len(item_id.clone()) > 72 {
+        return comment_invalid("Ensure this field has no more than 72 characters.", "max_length", "item_id")
+    }
+    let source_value = trend_field(body, "source_comment")
+    let has_source = body.get_view("source_comment") is .Some(_)
+    let source_text = if has_source && source_value.is_str() { source_value.as_str() ?? "" } else if has_source && source_value.is_number() { source_value.encode() } else { "" }
+    if has_source && !source_value.is_null() {
+        let _ = std.Uuid.parse(source_text.clone()) ?? return comment_invalid("Comment not found.", "invalid", "source_comment")
+    }
+    let has_rich = body.get_view("rich_content") is .Some(_)
+    let has_deleted = body.get_view("deleted") is .Some(_)
+    let deleted_arg = if has_deleted { comment_bool_text(trend_field(body, "deleted")) } else { comment_bool_text(trend_field(existing, "deleted")) }
+    let bump = has_content && !content.trim().is_empty()
+    let row = pg_query(server.pg, """
+        UPDATE dashhog.posthog_comment SET
+            content=CASE WHEN $$3::boolean THEN NULLIF($$4,'') ELSE content END,
+            rich_content=CASE WHEN $$5::boolean THEN $$6::jsonb ELSE rich_content END,
+            deleted=CASE WHEN $$7::boolean THEN $$8::boolean ELSE deleted END,
+            item_id=CASE WHEN $$9::boolean THEN NULLIF($$10,'') ELSE item_id END,
+            item_context=CASE WHEN $$11::boolean THEN (CASE WHEN $$12::jsonb='null'::jsonb THEN NULL ELSE $$12::jsonb - 'from_slack' - 'slack_synced_ts' - 'slack_message_ts' - 'slack_author_name' - 'slack_author_avatar' - 'slack_import_state' END) ELSE item_context END,
+            scope=CASE WHEN $$13::boolean THEN $$14 ELSE scope END,
+            source_comment_id=CASE WHEN $$15::boolean THEN NULLIF($$16,'')::uuid ELSE source_comment_id END,
+            version=version+CASE WHEN $$17::boolean THEN 1 ELSE 0 END,
+            updated_at=now()
+        WHERE team_id=$$1::bigint AND id=$$2::uuid
+        RETURNING id::text
+    """, [team.clone(), pk.clone(),
+          if has_content { "true" } else { "false" }, content.clone(),
+          if has_rich { "true" } else { "false" }, rich_value.encode(),
+          if has_deleted { "true" } else { "false" }, deleted_arg.clone(),
+          if has_item { "true" } else { "false" }, item_id.clone(),
+          if has_context { "true" } else { "false" }, context_value.encode(),
+          if has_scope { "true" } else { "false" }, scope.clone(),
+          if has_source { "true" } else { "false" }, source_text.clone(),
+          if bump { "true" } else { "false" }])?
+    if row.is_empty() { return pg_response(404, r#"{"detail":"Not found."}"#) }
+    let updated = comment_fetch_doc(server, team.clone(), pk.clone(), true)?
+    pg_response(200, updated)
+}
+
+priv fn comment_task_transition(server: Server, team: str, pk: str, complete: bool) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let raw = comment_fetch_raw(server, team.clone(), pk.clone())?
+    if raw.is_empty() { return pg_response(404, r#"{"detail":"Not found."}"#) }
+    let existing = std.json.Value.parse(raw.clone()) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+    if trend_field(existing, "deleted").as_bool() == .Some(true) {
+        return pg_response(404, r#"{"detail":"Not found."}"#)
+    }
+    if trend_field(existing, "is_task").as_bool() != .Some(true) {
+        return pg_response(400, if complete { r#"{"detail":"Only tasks can be marked complete"}"# } else { r#"{"detail":"Only tasks can be reopened"}"# })
+    }
+    let already = !trend_field(existing, "completed_at").is_null()
+    if complete && already {
+        return pg_response(400, r#"{"detail":"Task is already complete"}"#)
+    }
+    if !complete && !already {
+        return pg_response(400, r#"{"detail":"Task is already open"}"#)
+    }
+    let user_id = server.user_id.clone()
+    let changed = if complete {
+        pg_query(server.pg, """
+            UPDATE dashhog.posthog_comment SET completed_at=now(), completed_by_id=NULLIF($$3,'')::bigint, updated_at=now()
+            WHERE team_id=$$1::bigint AND id=$$2::uuid AND completed_at IS NULL
+            RETURNING id::text
+        """, [team.clone(), pk.clone(), user_id])?
+    } else {
+        pg_query(server.pg, """
+            UPDATE dashhog.posthog_comment SET completed_at=NULL, completed_by_id=NULL, updated_at=now()
+            WHERE team_id=$$1::bigint AND id=$$2::uuid AND completed_at IS NOT NULL
+            RETURNING id::text
+        """, [team.clone(), pk.clone()])?
+    }
+    if changed.is_empty() {
+        return pg_response(400, if complete { r#"{"detail":"Task is already complete"}"# } else { r#"{"detail":"Task is already open"}"# })
+    }
+    let row = comment_fetch_doc(server, team.clone(), pk.clone(), true)?
+    pg_response(200, row)
+}
+
+test "comment canonical scope and text length" {
+    assert comment_canonical_scope("desktop_canvas") == "canvas"
+    assert comment_canonical_scope("Insight") == "Insight"
+    assert comment_text_len("héllo") == 5
+    assert comment_text_len("") == 0
+}
