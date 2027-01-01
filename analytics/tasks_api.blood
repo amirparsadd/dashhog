@@ -1,0 +1,297 @@
+namespace dashhog
+
+// Tasks parity-v1: core `tasks` CRUD only.
+// Upstream registration (project/team-scoped, NOT organization-scoped):
+//   products/tasks/backend/routes.py:47
+//     routers.projects.register(r"tasks", tasks.TaskViewSet, "project_tasks", ["team_id"])
+//   -> /api/projects/{id}/tasks/ and /api/environments/{id}/tasks/
+// ViewSet: products/tasks/backend/presentation/views/api.py:679 TaskViewSet
+//   (lookup_value_regex = UUID pk, api.py:692/347; pagination default 50 max 100, api.py:527-529)
+//   list api.py:781, retrieve api.py:865, create api.py:1039 (201 api.py:1200),
+//   update->partial_update api.py:1286-1320, destroy (soft delete) api.py:1322-1326 (204).
+// Serializer fields: products/tasks/backend/presentation/serializers.py:637-743 (TaskSerializer),
+//   DTO mirrors them: products/tasks/backend/facade/contracts.py:319-365 (no team_id field).
+// Write fields/validation: serializers.py:841-1037 (TaskWriteSerializer), repository format
+//   serializers.py:819-838, server-only origins rejected serializers.py:1073-1077 with the
+//   reserved set at products/tasks/backend/models.py:551-590.
+// Model: products/tasks/backend/models.py:470 Task (UUID pk models.py:593, team FK :594,
+//   task_number :598, title :599, description :601, archived :718-725, slug property :1022-1027).
+// List defaults: internal excluded unless internal=true/all and archived excluded unless
+//   archived=true/all (facade/api.py:8299-8313); search matches title/description (facade/api.py:8212-8219).
+// Deferred (documented gaps, not implemented here): all sibling resources registered in
+//   routes.py:48-82 (runs, living_artifacts, thread_messages, task_channels+feed,
+//   task_mentions, task_activity, sandbox_*, tasks/config, tasks/@me/config,
+//   tasks/repo_routing_rules, desktop*) and all TaskViewSet detail/collection actions
+//   (search, pinned, models, repositories, sources, pin, handoff, close, run, warm,
+//   usage, artifacts, comments, review, summaries, session sync, ...). Run starting
+//   (start_run/model/profile/idempotency handling in create) is also deferred: such
+//   write-only keys are accepted and stripped, the task row alone is created.
+
+// @migrate
+priv fn tasks_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046199,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_task (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            task_number bigint,
+            data jsonb NOT NULL DEFAULT '{}',
+            deleted boolean NOT NULL DEFAULT false,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            last_activity_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(team_id,task_number)
+        );
+        CREATE INDEX IF NOT EXISTS tasks_team_activity ON posthog_task(team_id,last_activity_at DESC,id DESC);
+        CREATE INDEX IF NOT EXISTS tasks_team_created ON posthog_task(team_id,created_at DESC,id DESC);
+        COMMIT;
+    """, [])?
+}
+
+priv fn tasks_len(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n+=1 }
+    n
+}
+
+// Mirrors Task.generate_team_prefix (models.py:1015-1020), ASCII approximation.
+priv fn tasks_slug_prefix(name: str) -> str {
+    let clean = ""
+    let uppers = ""
+    for c in name.chars() {
+        if (c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) {
+            std.text.push_char(mut clean, c)
+            if c>=65 && c<=90 { std.text.push_char(mut uppers, c) }
+        }
+    }
+    if uppers.len()>=3 { return uppers[0..3].clone() }
+    if clean.is_empty() { return "TSK" }
+    let take = if clean.len()<3 { clean.len() } else { 3 }
+    std.text.ascii_upper_str(clean[0..take].clone())
+}
+
+priv fn tasks_repo_valid(value: str, gitlab: bool) -> bool {
+    if value.trim().is_empty() { return false }
+    let parts = value.split("/")
+    if gitlab {
+        if parts.len()<2 { return false }
+    } else if parts.len()!=2 { return false }
+    for p in parts { if p.trim().is_empty() { return false } }
+    true
+}
+
+// Write validation mirroring TaskWriteSerializer (serializers.py:841ff). Returns false -> 400.
+priv fn tasks_body_valid(body: std.json.Value) -> bool {
+    if !body.is_object() { return false }
+    let ri = trend_field(body, "repository_integration")
+    let gitlab = !ri.is_null() && ri.encode()!="\"\""
+    if body.get_view("title") is .Some(_) {
+        let v = trend_field(body, "title")
+        if !v.is_str() || tasks_len(v.as_str() ?? "")>255 { return false }
+    }
+    if body.get_view("title_manually_set") is .Some(_) {
+        if trend_field(body, "title_manually_set").as_bool() is .None { return false }
+    }
+    if body.get_view("description") is .Some(_) {
+        if !trend_field(body, "description").is_str() { return false }
+    }
+    if body.get_view("origin_product") is .Some(_) {
+        let v = trend_field(body, "origin_product")
+        if !v.is_str() { return false }
+        // Writable origins: OriginProduct choices (models.py:494-549) minus the
+        // server-only reserved set (models.py:551-590).
+        let allowed: Vec<str> = ["error_tracking","eval_clusters","user_created","support_queue","session_summaries","posthog_ai","signal_report","hogdesk","loop","mcp_analytics"]
+        if !allowed.contains(v.as_str() ?? "") { return false }
+    }
+    if body.get_view("runtime") is .Some(_) {
+        let v = trend_field(body, "runtime")
+        if !v.is_str() || (field(body, "runtime")!="acp" && field(body, "runtime")!="pi") { return false }
+    }
+    if body.get_view("repository") is .Some(_) {
+        let v = trend_field(body, "repository")
+        if !v.is_null() {
+            if !v.is_str() || tasks_len(v.as_str() ?? "")>255 { return false }
+            let repo = v.as_str() ?? ""
+            if !repo.is_empty() && !tasks_repo_valid(repo, gitlab) { return false }
+        }
+    }
+    if body.get_view("repositories") is .Some(_) {
+        let v = trend_field(body, "repositories")
+        if !v.is_array() || v.len()>10 { return false }
+        for i in 0..v.len() {
+            let item = v.at(i) ?? return false
+            if !item.is_str() { return false }
+            let repo = item.as_str() ?? ""
+            if tasks_len(repo)>255 || !tasks_repo_valid(repo, gitlab) { return false }
+            for j in i+1..v.len() {
+                let other = v.at(j) ?? return false
+                if other.encode()==item.encode() { return false }
+            }
+        }
+    }
+    // repository + repositories conflict (serializers.py:1120-1124)
+    if body.get_view("repository") is .Some(_) && body.get_view("repositories") is .Some(_) {
+        let repos = trend_field(body, "repositories")
+        let legacy = trend_field(body, "repository")
+        if !legacy.is_null() && repos.is_array() {
+            if repos.len()==0 { return false }
+            let head = repos.at(0) ?? .Null
+            if head.encode()!=legacy.encode() { return false }
+        }
+    }
+    for key in ["github_integration","repository_integration","github_user_integration","signal_report"] {
+        if body.get_view(key) is .Some(_) {
+            let v = trend_field(body, key)
+            if !v.is_null() && !v.is_number() && !v.is_str() { return false }
+        }
+    }
+    if body.get_view("channel") is .Some(_) {
+        let v = trend_field(body, "channel")
+        if !v.is_null() {
+            if !v.is_str() { return false }
+            if field(body, "channel").is_empty() || (try std.Uuid.parse(field(body, "channel"))) is .Err(_) { return false }
+        }
+    }
+    for key in ["archived","auto_publish"] {
+        if body.get_view(key) is .Some(_) {
+            let v = trend_field(body, key)
+            if !v.is_null() && v.as_bool() is .None { return false }
+        }
+    }
+    if body.get_view("ci_prompt") is .Some(_) {
+        let v = trend_field(body, "ci_prompt")
+        if !v.is_null() && !v.is_str() { return false }
+    }
+    if body.get_view("branch") is .Some(_) {
+        let v = trend_field(body, "branch")
+        if !v.is_null() && (!v.is_str() || tasks_len(v.as_str() ?? "")>255) { return false }
+    }
+    true
+}
+
+// @route
+priv fn tasks_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="tasks" { return .None }
+    let missing = PgResponse { status: 404, body: r#"{"detail":"Not found."}"# }
+    let bad = PgResponse { status: 400, body: r#"{"detail":"Invalid request."}"# }
+    if parts.len()>6 { return .Some(missing) }
+    let pk_raw = if parts.len()==6 { parts[5].clone() } else { "" }
+    let pk = if pk_raw.is_empty() { "" } else { (std.Uuid.parse(pk_raw) ?? return .Some(missing)).text() }
+    let method = req.method
+    let team = "${server.team_id}"
+    let ts = "to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
+    let upd = "to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
+    let act = "to_char(last_activity_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
+    // Explicit TaskSerializer field set (serializers.py:709-743); server-owned
+    // fields (id/task_number/slug/timestamps/internal) always win over client data.
+    // Booleans are read only when JSON-typed boolean, so bad stored types cannot 503.
+    let doc = "jsonb_build_object('id',id::text,'task_number',task_number,'slug',CASE WHEN task_number IS NULL THEN '' ELSE coalesce(data->>'slug_prefix','TSK')||'-'||task_number::text END,'title',coalesce(nullif(data->>'title',''),left(coalesce(data->>'description',''),255)),'title_manually_set',CASE WHEN jsonb_typeof(data->'title_manually_set')='boolean' THEN data->'title_manually_set' ELSE 'false'::jsonb END,'description',coalesce(data->>'description',''),'origin_product',coalesce(data->>'origin_product','user_created'),'runtime',coalesce(data->>'runtime','acp'),'repository',data->'repository','repositories',CASE WHEN jsonb_typeof(data->'repositories')='array' THEN data->'repositories' WHEN data->>'repository' IS NOT NULL THEN jsonb_build_array(data->>'repository') ELSE '[]'::jsonb END,'github_integration',coalesce(data->'github_integration','null'::jsonb),'github_user_integration',coalesce(data->'github_user_integration','null'::jsonb),'signal_report',coalesce(data->'signal_report','null'::jsonb),'json_schema',coalesce(data->'json_schema','null'::jsonb),'internal',false,'archived',CASE WHEN jsonb_typeof(data->'archived')='boolean' THEN data->'archived' ELSE 'false'::jsonb END,'archived_at',CASE WHEN jsonb_typeof(data->'archived')='boolean' AND (data->'archived')::text='true' THEN coalesce(data->'archived_at',to_jsonb($upd)) ELSE 'null'::jsonb END,'latest_run',coalesce(data->'latest_run','null'::jsonb),'created_at',$ts,'updated_at',$upd,'last_activity_at',$act,'created_by',coalesce(data->'created_by','null'::jsonb),'ci_prompt',coalesce(data->'ci_prompt','null'::jsonb),'channel',coalesce(data->'channel','null'::jsonb),'slack_thread_references',coalesce(data->'slack_thread_references','[]'::jsonb),'origin_key',coalesce(data->'origin_key','null'::jsonb),'client_provenance',coalesce(data->'client_provenance','null'::jsonb),'last_client',coalesce(data->'last_client','null'::jsonb),'last_client_at',coalesce(data->'last_client_at','null'::jsonb),'repository_integration',coalesce(data->'repository_integration','null'::jsonb),'status',CASE WHEN data ? 'status' THEN data->'status' ELSE '\"idle\"'::jsonb END,'status_reason',coalesce(data->'status_reason','null'::jsonb),'status_detail',coalesce(data->'status_detail','null'::jsonb))"
+    if method=="GET" && pk.is_empty() {
+        let limit_raw = pg_filter(req.query, "limit")
+        let offset_raw = pg_filter(req.query, "offset")
+        let limit = if limit_raw.is_empty() { 50 } else { std.text.parse_u64(limit_raw) ?? return .Some(bad) }
+        let offset = if offset_raw.is_empty() { 0 } else { std.text.parse_u64(offset_raw) ?? return .Some(bad) }
+        if limit==0 || limit>2147483647 || offset>2147483647 { return .Some(bad) }
+        let size = if limit>100 { 100 } else { limit }
+        let archived_raw = pg_filter(req.query, "archived")
+        let internal_raw = pg_filter(req.query, "internal")
+        let row = pg_query(server.pg, """
+            WITH matched AS (
+                SELECT * FROM dashhog.posthog_task t
+                WHERE t.team_id=$$1 AND NOT t.deleted
+                  AND ($$2='all' OR ($$2='true' AND coalesce(t.data->>'archived','false')='true')
+                       OR ($$2<>'true' AND $$2<>'all' AND coalesce(t.data->>'archived','false')='false'))
+                  AND ($$3='all' OR ($$3='true' AND coalesce(t.data->>'internal','false')='true')
+                       OR ($$3<>'true' AND $$3<>'all' AND coalesce(t.data->>'internal','false')='false'))
+                  AND ($$4='' OR t.data->>'origin_product'=$$4)
+                  AND ($$5='' OR NOT (coalesce(t.data->>'origin_product','user_created')=$$5))
+                  AND ($$6='' OR lower(coalesce(t.data->>'repository',''))=lower($$6))
+                  AND ($$7='' OR t.data->>'channel'=$$7)
+                  AND ($$8='' OR t.data->>'status'=$$8)
+                  AND ($$9='' OR strpos(lower(coalesce(t.data->>'title','')),lower($$9))>0
+                       OR strpos(lower(coalesce(t.data->>'description','')),lower($$9))>0)
+            ), page AS (
+                SELECT * FROM matched ORDER BY last_activity_at DESC,created_at DESC,id DESC
+                LIMIT $$10::bigint OFFSET $$11::bigint
+            )
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM matched),'next',null,'previous',null,
+                'results',coalesce(jsonb_agg($doc ORDER BY last_activity_at DESC,created_at DESC,id DESC),'[]'))
+            FROM page
+        """, [team.clone(),archived_raw.clone(),internal_raw.clone(),pg_filter(req.query,"origin_product"),
+              pg_filter(req.query,"exclude_origin_product"),pg_filter(req.query,"repository"),
+              pg_filter(req.query,"channel"),pg_filter(req.query,"task_status"),
+              pg_filter(req.query,"search"),"$size","$offset"])?
+        return pg_response(200, row)
+    }
+    if method=="GET" && !pk.is_empty() {
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_task WHERE team_id=$$1 AND id=$$2::uuid AND NOT deleted", [team.clone(),pk.clone()])?
+        if row.is_empty() { return .Some(missing) }
+        return pg_response(200, row)
+    }
+    if method=="POST" && pk.is_empty() {
+        if req.body.contains("\\u0000") { return .Some(bad) }
+        let body = std.json.Value.parse(req.body) ?? return .Some(bad)
+        if !tasks_body_valid(body) { return .Some(bad) }
+        let team_name = pg_query(server.pg, "SELECT name FROM dashhog.posthog_team WHERE id=$$1", [team.clone()])?
+        let prefix = tasks_slug_prefix(team_name)
+        let created_id = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_task(team_id,task_number,data)
+            VALUES($$1,(SELECT coalesce(max(task_number),0)+1 FROM dashhog.posthog_task WHERE team_id=$$1),
+                (($$2::jsonb - 'id' - 'team_id' - 'task_number' - 'slug' - 'slug_prefix' - 'internal' - 'created_at' - 'updated_at' - 'last_activity_at' - 'deleted' - 'latest_run' - 'created_by' - 'branch' - 'runtime_adapter' - 'model' - 'reasoning_effort' - 'initial_permission_mode' - 'pending_user_message' - 'pending_user_artifact_ids' - 'auto_publish' - 'start_run' - 'run_data' - 'signal_report_task_relationship' - 'idempotency_key' - 'idempotency_fingerprint')
+                 || jsonb_build_object('slug_prefix',$$3::text)))
+            RETURNING id::text
+        """, [team.clone(),body.encode(),prefix])?
+        if created_id.is_empty() { return .Some(bad) }
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_task WHERE team_id=$$1 AND id=$$2::uuid AND NOT deleted", [team.clone(),created_id])?
+        if row.is_empty() { return .Some(bad) }
+        return pg_response(201, row)
+    }
+    if (method=="PATCH" || method=="PUT") && !pk.is_empty() {
+        // Upstream update() delegates to partial_update (api.py:1287-1288): both are partial.
+        if req.body.contains("\\u0000") { return .Some(bad) }
+        let body = std.json.Value.parse(req.body) ?? return .Some(bad)
+        if !tasks_body_valid(body) { return .Some(bad) }
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_task
+            SET data=data || ($$3::jsonb - 'id' - 'team_id' - 'task_number' - 'slug' - 'slug_prefix' - 'internal' - 'created_at' - 'updated_at' - 'last_activity_at' - 'deleted' - 'latest_run' - 'created_by' - 'branch' - 'runtime_adapter' - 'model' - 'reasoning_effort' - 'initial_permission_mode' - 'pending_user_message' - 'pending_user_artifact_ids' - 'auto_publish' - 'start_run' - 'run_data' - 'signal_report_task_relationship' - 'idempotency_key' - 'idempotency_fingerprint'),
+                updated_at=now(), last_activity_at=now()
+            WHERE team_id=$$1 AND id=$$2::uuid AND NOT deleted
+            RETURNING $doc
+        """, [team.clone(),pk.clone(),body.encode()])?
+        if row.is_empty() { return .Some(missing) }
+        return pg_response(200, row)
+    }
+    if method=="DELETE" && !pk.is_empty() {
+        // Upstream destroy soft-deletes (api.py:1323-1326).
+        let row = pg_query(server.pg, "UPDATE dashhog.posthog_task SET deleted=true,updated_at=now() WHERE team_id=$$1 AND id=$$2::uuid AND NOT deleted RETURNING id::text", [team.clone(),pk.clone()])?
+        if row.is_empty() { return .Some(missing) }
+        return pg_response(204, "")
+    }
+    let verb = std.text.ascii_lower_str(method)
+    let detail = "Method \"$verb\" not allowed."
+    pg_response(405, "{\"detail\":${std.json.encode(detail)}}")
+}
+
+test "tasks slug prefix" {
+    assert tasks_slug_prefix("My Team") == "MYT"
+    assert tasks_slug_prefix("Acme Inc") == "ACM"
+    assert tasks_slug_prefix("PostHog") == "POS"
+    assert tasks_slug_prefix("ABCdef") == "ABC"
+    assert tasks_slug_prefix("") == "TSK"
+    assert tasks_slug_prefix("123]") == "123"
+}
+
+test "tasks body validation" {
+    let ok = std.json.Value.parse(r#"{"title":"x","description":"d","origin_product":"user_created"}"#) ?? .Null
+    assert tasks_body_valid(ok)
+    let bad_repo = std.json.Value.parse(r#"{"repository":"nope"}"#) ?? .Null
+    assert !tasks_body_valid(bad_repo)
+    let reserved = std.json.Value.parse(r#"{"origin_product":"onboarding"}"#) ?? .Null
+    assert !tasks_body_valid(reserved)
+    let dup = std.json.Value.parse(r#"{"repositories":["a/b","a/b"]}"#) ?? .Null
+    assert !tasks_body_valid(dup)
+}
