@@ -9,20 +9,23 @@ priv fn generated_routes(server: Server, req: Request) -> Option<PgResponse> nee
     if generated_r0 is .Some(res) { return .Some(res) }
     let generated_r1 = customer_analytics_api(server, req)?
     if generated_r1 is .Some(res) { return .Some(res) }
-    let generated_r2 = llm_analytics_api(server, req)?
+    let generated_r2 = domains_api(server, req)?
     if generated_r2 is .Some(res) { return .Some(res) }
-    let generated_r3 = messaging_api(server, req)?
+    let generated_r3 = llm_analytics_api(server, req)?
     if generated_r3 is .Some(res) { return .Some(res) }
-    let generated_r4 = signals_api(server, req)?
+    let generated_r4 = messaging_api(server, req)?
     if generated_r4 is .Some(res) { return .Some(res) }
-    let generated_r5 = wizard_api(server, req)?
+    let generated_r5 = signals_api(server, req)?
     if generated_r5 is .Some(res) { return .Some(res) }
+    let generated_r6 = wizard_api(server, req)?
+    if generated_r6 is .Some(res) { return .Some(res) }
     .None
 }
 
 priv fn generated_migrations(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     let _ = cdp_migrate(pg)?
     let _ = customer_analytics_migrate(pg)?
+    let _ = domains_migrate(pg)?
     let _ = llm_analytics_migrate(pg)?
     let _ = messaging_migrate(pg)?
     let _ = signals_migrate(pg)?
