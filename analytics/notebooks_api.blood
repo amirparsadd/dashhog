@@ -10,6 +10,9 @@ namespace dashhog
 // text_content is re-derived from a markdown notebook's attrs.markdown
 // (products/notebooks/backend/markdown_conversion.py:90-102,
 // presentation/views/notebook.py NotebookSerializer.create:522-539).
+// On update the same derivation applies when the request carries new
+// markdown content without an explicit text_content; an explicit
+// text_content (or a patch with no content) is stored/kept as supplied.
 // Folder sync (_create_in_folder, FileSystem), ResourceNotebook
 // account/group links (parent_resource always null), access-control
 // levels (user_access_level always "manager") and the app-builder
@@ -265,7 +268,7 @@ priv fn notebooks_api(server: Server, req: Request) -> Option<PgResponse> needs 
             UPDATE dashhog.posthog_notebook
             SET data=data||jsonb_build_object('content',$eff,'text_content',
                 CASE WHEN ($eff)->'content'->0->>'type'='ph-markdown-notebook'
-                    THEN coalesce(($eff)#>>'{content,content,0,attrs,markdown}','')
+                    THEN coalesce(($eff)#>>'{content,0,attrs,markdown}','')
                     ELSE coalesce(data->>'text_content','') END)
             WHERE team_id=$$1 AND short_id=$$2
             RETURNING $full_doc
@@ -289,9 +292,11 @@ priv fn notebooks_api(server: Server, req: Request) -> Option<PgResponse> needs 
             else { "${current}" }
         let undelete = trend_field(body,"deleted").as_bool() == .Some(false)
         let user_obj5 = "coalesce((SELECT jsonb_build_object('id',u.id,'uuid',u.uuid::text,'distinct_id',u.distinct_id,'first_name',u.first_name,'last_name',u.last_name,'email',u.email,'is_email_verified',u.is_email_verified) FROM dashhog.posthog_user u WHERE u.id=$$5::bigint),data->'last_modified_by','null'::jsonb)"
+        let patch_content = "(CASE WHEN $$3::jsonb ? 'content' THEN $$3::jsonb->'content' ELSE data->'content' END)"
+        let derived_text = "CASE WHEN ($$3::jsonb ? 'content') AND NOT ($$3::jsonb ? 'text_content') AND ($patch_content)->'content'->0->>'type'='ph-markdown-notebook' THEN to_jsonb(coalesce(($patch_content)#>>'{content,0,attrs,markdown}','')) ELSE (data||($$3::jsonb $strip-'version'))->'text_content' END"
         let row = pg_query(server.pg, """
             UPDATE dashhog.posthog_notebook
-            SET data=(data||($$3::jsonb $strip-'version')||jsonb_build_object('version',$$4::int,'last_modified_by',$user_obj5)),
+            SET data=((data||($$3::jsonb $strip-'version')||jsonb_build_object('version',$$4::int,'last_modified_by',$user_obj5))||jsonb_build_object('text_content',$derived_text)),
                 last_modified_by_id=NULLIF($$5,'0')::bigint,last_modified_at=now()
             WHERE team_id=$$1 AND short_id=$$2 AND ($$6::boolean OR coalesce((data->>'deleted')::boolean,false)=false)
             RETURNING $full_doc

@@ -135,6 +135,20 @@ def run(stack, binary):
                    {'short_id': 'something', 'version': titled['version']})
     check(renamed['short_id'] == created['short_id'], f'short_id change: {renamed}')
 
+    # Update derivation mirrors create: new markdown content without an
+    # explicit text_content re-derives it; explicit text is kept, and a
+    # title-only patch does not re-derive over it.
+    md2_content = {"type": "doc", "content": [{"type": "ph-markdown-notebook",
+                   "attrs": {"nodeId": "markdown-notebook-v2", "markdown": "# Updated\n\nNew body"}}]}
+    md2 = send('PATCH', f"{base}{md['short_id']}/",
+               {'content': md2_content, 'version': md['version']})
+    check(md2['text_content'] == '# Updated\n\nNew body' and md2['version'] == md['version'] + 1,
+          f'markdown update text: {md2}')
+    chosen = send('PATCH', f"{base}{md['short_id']}/", {'text_content': 'chosen search text'})
+    check(chosen['text_content'] == 'chosen search text', f'explicit update text: {chosen}')
+    retitled = send('PATCH', f"{base}{md['short_id']}/", {'title': 'MD title'})
+    check(retitled['text_content'] == 'chosen search text', f'title-only text kept: {retitled}')
+
     # TestNotebookVariables: round-trip, null default, uniqueness, names.
     variables = [{'name': 'country', 'type': 'string', 'value': 'US'},
                  {'name': 'lookback_days', 'type': 'number', 'value': 30}]
