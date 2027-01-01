@@ -16,11 +16,44 @@ namespace dashhog
 // $exception_message|$exception_value(s), $exception_stacktrace (string,
 // {frames:[...]}, or frame list).
 //
-// Fingerprint (bounded, diverges from Cymbal): sha256 hex over
-// normalize(type) + "|" + truncate(normalize(message),200) + "|" +
-// first-3-frames "basename(file-no-query)|normalize(function)" lines,
-// truncated to 32 hex chars. Normalization = trim + collapse whitespace.
-// This is NOT bit-compatible with Cymbal V1/V2 fingerprints.
+// Fingerprint: Cymbal V2 (see below). Rust strategy at
+// rust/cymbal/src/modes/processing/fingerprinting/mod.rs:154-174 selects
+// FrameSelection::AllFrames (every frame, lines 447-449 — NOT V1's
+// in-app/resolved frameset), ChainSelection::All (every exception),
+// unresolved_include_line/column=false, source normalization
+// {strip_query_strings, strip_hashed_chunks, basename_only}, and message
+// normalization {mask_quoted, mask_hex_ids, mask_numbers, truncate 200}.
+// Hashing is SHA-512 concatenated updates with NO separators:
+// FingerprintBuilder (mod.rs:42-58) formats the digest lowercase hex (128
+// chars). Per exception (mod.rs:429-445): hash exception_type verbatim;
+// hash the normalized message ONLY when the stack is not Resolved (None or
+// Raw). Per frame (mod.rs:468-519): hash normalized source, then module
+// (query-strip only, mod.rs:264-276), then resolved_name and stop; else
+// mangled_name, (V2 skips line/column), then lang. Source normalization
+// order (mod.rs:223-262): strip at first '?', basename after last '/' or
+// '\\', then mask [A-Za-z0-9]{8,} tokens containing a digit or all-uppercase
+// with "*". Message masking order (mod.rs:302-332): quoted spans -> "'*'",
+// then 0x-hex/UUID/bare-hex>=16 -> "*", then numbers -> "#", then first
+// 200 chars. Blood has no regex engine (see event_filters.blood), so each
+// regex above is a hand-written byte scanner with the same leftmost,
+// non-overlapping replace-all semantics.
+//
+// Bounded divergences from Cymbal (no symbolication stage here):
+// - SDK frame fields map to Rust Frame as: source=filename|source|file,
+//   module=module, resolved_name=resolved_name (only when present),
+//   mangled_name=mangled_name|function|name, lang=lang|language (absent
+//   -> "" instead of the resolver's language). A frames array/object is
+//   treated as a Resolved stack; a string/absent stacktrace is treated as
+//   Raw/None (type + masked message only, frames unhashed), matching
+//   mod.rs:433-440 and golden_raw_stack_uses_type_and_message.
+// - Elixir type normalization (compute_for_lib, mod.rs:130-149) is NOT
+//   ported. Grouping rules, manual/client fingerprints, embeddings, and
+//   the multi-version cache/DB selection walk in
+//   stages/grouping/fingerprint.rs:111-177 are NOT ported; the bounded
+//   analog is the legacy-hash fallback read in error_tracking_ingest_batch.
+// - The pre-V2 bounded hash (sha256, 32 hex chars, first-3 frames) is kept
+//   only as error_tracking_fingerprint_legacy for that fallback read. It
+//   is NOT Rust V1 either (Rust V1 is SHA-512, mod.rs:83-84).
 
 priv fn error_tracking_normalize(raw: str) -> str {
     let out = ""
@@ -75,9 +108,237 @@ priv fn error_tracking_frames_key(raw: str) -> str {
     out
 }
 
-priv fn error_tracking_fingerprint(typ: str, message: str, frames: str) -> str {
+// Pre-V2 bounded hash, retained ONLY as the ingest fallback read for rows
+// created before the V2 switch (see error_tracking_migrations). Not Rust V1.
+priv fn error_tracking_fingerprint_legacy(typ: str, message: str, frames: str) -> str {
     let material = "${error_tracking_normalize(typ)}|${error_tracking_truncate(error_tracking_normalize(message),200)}|${error_tracking_frames_key(frames)}"
     std.enc.hex_32(std.crypto.sha256(material))[0..32].clone()
+}
+
+// --- Cymbal V2 normalization (fingerprinting/mod.rs:218-333) ---
+
+// String value of obj[key] when the key is present and a string, else None.
+// Presence matters: a present-but-empty resolved_name still short-circuits
+// the frame hash in Rust (mod.rs:490-496).
+priv fn error_tracking_opt_text(obj: std.json.Value, key: str) -> Option<str> {
+    if obj.get_view(key) is .Some(v) {
+        if v.is_str() { return v.as_str() }
+    }
+    .None
+}
+
+priv fn error_tracking_v2_token_is_hash(raw: str, start: u64, end: u64) -> bool {
+    let has_digit: bool = false
+    let all_upper: bool = true
+    let i: u64 = start
+    while i < end {
+        let b = raw.byte(i)
+        if std.text.is_ascii_digit(b) { has_digit = true }
+        if !std.text.is_ascii_upper(b) { all_upper = false }
+        i += 1
+    }
+    has_digit || all_upper
+}
+
+// [A-Za-z0-9]{8,} runs -> "*" when the token contains a digit or every
+// letter is uppercase (mod.rs:246-259).
+priv fn error_tracking_v2_mask_hashed_chunks(raw: str) -> str {
+    let out = ""
+    let mark: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if std.text.is_ascii_alnum(raw.byte(i)) {
+            let j: u64 = i
+            while j < raw.len() && std.text.is_ascii_alnum(raw.byte(j)) { j += 1 }
+            if j - i >= 8 && error_tracking_v2_token_is_hash(raw, i, j) {
+                if mark < i { out.push(raw[mark..i].clone()) }
+                out.push("*")
+                i = j
+                mark = j
+                continue
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    if mark < raw.len() { out.push(raw[mark..raw.len()].clone()) }
+    out
+}
+
+// Normalization::apply_source (mod.rs:223-262): strip query, basename,
+// then hashed-chunk masking.
+priv fn error_tracking_v2_apply_source(raw: str) -> str {
+    let end: u64 = raw.len()
+    let i: u64 = 0
+    while i < end {
+        if raw.byte(i) == 63 { end = i; break }
+        i += 1
+    }
+    let base_start: u64 = 0
+    let j: u64 = 0
+    while j < end {
+        let b = raw.byte(j)
+        if b == 47 || b == 92 { base_start = j + 1 }
+        j += 1
+    }
+    error_tracking_v2_mask_hashed_chunks(raw[base_start..end].clone())
+}
+
+// Normalization::apply_module (mod.rs:264-276): query-strip only.
+priv fn error_tracking_v2_apply_module(raw: str) -> str {
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == 63 { return raw[0..i].clone() }
+        i += 1
+    }
+    raw.clone()
+}
+
+// '...' and "..." spans -> "'*'" (mod.rs:307-311). Unterminated quotes are
+// left as-is, exactly as the regex would not match them.
+priv fn error_tracking_v2_mask_quoted(raw: str) -> str {
+    let out = ""
+    let mark: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 39 || b == 34 {
+            let matched: bool = false
+            let end: u64 = i
+            let j: u64 = i + 1
+            while j < raw.len() {
+                if raw.byte(j) == b { matched = true; end = j + 1; break }
+                j += 1
+            }
+            if matched {
+                if mark < i { out.push(raw[mark..i].clone()) }
+                out.push("'*'")
+                i = end
+                mark = end
+                continue
+            }
+        }
+        i += 1
+    }
+    if mark < raw.len() { out.push(raw[mark..raw.len()].clone()) }
+    out
+}
+
+priv fn error_tracking_v2_is_uuid_at(raw: str, i: u64) -> bool {
+    if i + 36 > raw.len() { return false }
+    let j: u64 = 0
+    while j < 36 {
+        let b = raw.byte(i + j)
+        if j == 8 || j == 13 || j == 18 || j == 23 {
+            if b != 45 { return false }
+        } else if !std.text.is_ascii_hexdigit(b) { return false }
+        j += 1
+    }
+    true
+}
+
+// 0x[0-9a-fA-F]+ | UUID | [0-9a-fA-F]{16,} -> "*" (mod.rs:312-321). Scanner
+// tries the alternatives in regex order at each position, leftmost first.
+priv fn error_tracking_v2_mask_hex_ids(raw: str) -> str {
+    let out = ""
+    let mark: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let matched_end: u64 = 0
+        if raw.byte(i) == 48 && i + 2 < raw.len() && raw.byte(i + 1) == 120 && std.text.is_ascii_hexdigit(raw.byte(i + 2)) {
+            let j: u64 = i + 2
+            while j < raw.len() && std.text.is_ascii_hexdigit(raw.byte(j)) { j += 1 }
+            matched_end = j
+        } else if error_tracking_v2_is_uuid_at(raw, i) {
+            matched_end = i + 36
+        } else if std.text.is_ascii_hexdigit(raw.byte(i)) {
+            let j: u64 = i
+            while j < raw.len() && std.text.is_ascii_hexdigit(raw.byte(j)) { j += 1 }
+            if j - i >= 16 { matched_end = j }
+        }
+        if matched_end > i {
+            if mark < i { out.push(raw[mark..i].clone()) }
+            out.push("*")
+            i = matched_end
+            mark = matched_end
+            continue
+        }
+        i += 1
+    }
+    if mark < raw.len() { out.push(raw[mark..raw.len()].clone()) }
+    out
+}
+
+// \d+(\.\d+)? -> "#" (mod.rs:322-325).
+priv fn error_tracking_v2_mask_numbers(raw: str) -> str {
+    let out = ""
+    let mark: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if std.text.is_ascii_digit(raw.byte(i)) {
+            let j: u64 = i
+            while j < raw.len() && std.text.is_ascii_digit(raw.byte(j)) { j += 1 }
+            if j < raw.len() && raw.byte(j) == 46 && j + 1 < raw.len() && std.text.is_ascii_digit(raw.byte(j + 1)) {
+                j += 1
+                while j < raw.len() && std.text.is_ascii_digit(raw.byte(j)) { j += 1 }
+            }
+            if mark < i { out.push(raw[mark..i].clone()) }
+            out.push("#")
+            i = j
+            mark = j
+            continue
+        }
+        i += 1
+    }
+    if mark < raw.len() { out.push(raw[mark..raw.len()].clone()) }
+    out
+}
+
+// MessageNormalization::apply (mod.rs:302-332), V2 settings.
+priv fn error_tracking_v2_mask_message(raw: str) -> str {
+    let masked = error_tracking_v2_mask_numbers(error_tracking_v2_mask_hex_ids(error_tracking_v2_mask_quoted(raw)))
+    error_tracking_truncate(masked, 200)
+}
+
+// Cymbal V2 SHA-512 over an exception list (mod.rs:364-445, 468-519).
+// Input JSON: array of {"exception_type":str, "exception_message":str,
+// "resolved_stack":bool, "frames":[{"source"?:str, "module"?:str,
+// "resolved_name"?:str, "mangled_name":str, "lang":str}]}. Frame keys
+// source/module/resolved_name are hashed only when present as strings
+// (Some in Rust); unknown keys (line, column, in_app, resolved) are
+// ignored, which is exactly V2 dropping them.
+priv fn error_tracking_v2_fingerprint(exceptions: std.json.Value) -> str {
+    let material = ""
+    if exceptions.is_array() {
+        for idx in 0..exceptions.len() {
+            let exc = exceptions.at(idx) ?? .Null
+            material.push(error_tracking_opt_text(exc, "exception_type") ?? "")
+            let resolved_stack = trend_field(exc, "resolved_stack").as_bool() == .Some(true)
+            if !resolved_stack {
+                material.push(error_tracking_v2_mask_message(error_tracking_opt_text(exc, "exception_message") ?? ""))
+            }
+            let frames = trend_field(exc, "frames")
+            if resolved_stack && frames.is_array() {
+                for fi in 0..frames.len() {
+                    let frame = frames.at(fi) ?? .Null
+                    if error_tracking_opt_text(frame, "source") is .Some(source) {
+                        material.push(error_tracking_v2_apply_source(source))
+                    }
+                    if error_tracking_opt_text(frame, "module") is .Some(module) {
+                        material.push(error_tracking_v2_apply_module(module))
+                    }
+                    if error_tracking_opt_text(frame, "resolved_name") is .Some(resolved_name) {
+                        material.push(resolved_name)
+                    } else {
+                        material.push(error_tracking_opt_text(frame, "mangled_name") ?? "")
+                        material.push(error_tracking_opt_text(frame, "lang") ?? "")
+                    }
+                }
+            }
+        }
+    }
+    std.enc.hex_str(std.crypto.sha512(material))
 }
 
 priv fn error_tracking_title(typ: str, message: str) -> str {
@@ -139,14 +400,80 @@ priv fn error_tracking_list_first(node: std.json.Value) -> str {
     error_tracking_text(node)
 }
 
-// Pure extraction: {type,message,frames,title,fingerprint} for one event.
+priv fn error_tracking_opt_first(obj: std.json.Value, a: str, b: str, c: str) -> Option<str> {
+    let va = error_tracking_opt_text(obj, a)
+    if va is .Some(_) { return va }
+    let vb = error_tracking_opt_text(obj, b)
+    if vb is .Some(_) { return vb }
+    error_tracking_opt_text(obj, c)
+}
+
+priv fn error_tracking_json_str(s: str) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(s)) ?? .Null
+}
+
+// One SDK frame -> encoded V2 frame object (see header mapping). Absent
+// optional fields are encoded as null; resolved_name null vs string is the
+// resolved/unresolved branch in error_tracking_v2_fingerprint.
+priv fn error_tracking_v2_frame(frame: std.json.Value) -> str {
+    let out = std.json.object()
+    if frame.is_str() {
+        out.push("source", error_tracking_json_str(frame.as_str() ?? ""))
+        out.push("module", std.json.Value.Null)
+        out.push("resolved_name", std.json.Value.Null)
+        out.push("mangled_name", error_tracking_json_str(""))
+        out.push("lang", error_tracking_json_str(""))
+        return out.finish().encode()
+    }
+    let junk = trend_field(trend_field(frame, "junk_drawer"), "raw_frame")
+    let source = error_tracking_opt_first(frame, "filename", "source", "file")
+    let source = if source is .Some(_) { source } else { error_tracking_opt_first(junk, "filename", "source", "file") }
+    let module = error_tracking_opt_text(frame, "module")
+    let resolved_name = error_tracking_opt_text(frame, "resolved_name")
+    let mangled = error_tracking_opt_first(frame, "mangled_name", "function", "name")
+    let mangled = if mangled is .Some(_) { mangled } else { error_tracking_opt_first(junk, "mangled_name", "function", "name") }
+    let lang = error_tracking_opt_first(frame, "lang", "language", "")
+    out.push("source", if source is .Some(s) { error_tracking_json_str(s) } else { std.json.Value.Null })
+    out.push("module", if module is .Some(s) { error_tracking_json_str(s) } else { std.json.Value.Null })
+    out.push("resolved_name", if resolved_name is .Some(s) { error_tracking_json_str(s) } else { std.json.Value.Null })
+    out.push("mangled_name", error_tracking_json_str(mangled ?? ""))
+    out.push("lang", error_tracking_json_str(lang ?? ""))
+    out.finish().encode()
+}
+
+// One exception -> encoded V2 exception object. A frames array (directly or
+// under .frames) is a Resolved stack; anything else is Raw/None.
+priv fn error_tracking_v2_exception(typ: str, message: str, stacktrace: std.json.Value) -> str {
+    let frames_node = if stacktrace.is_object() { trend_field(stacktrace, "frames") } else { stacktrace.clone() }
+    let resolved_stack = frames_node.is_array()
+    let rendered: Vec<str> = []
+    if resolved_stack {
+        for i in 0..frames_node.len() {
+            rendered.push(error_tracking_v2_frame(frames_node.at(i) ?? .Null))
+        }
+    }
+    let out = std.json.object()
+    out.push("exception_type", error_tracking_json_str(typ))
+    out.push("exception_message", error_tracking_json_str(message))
+    out.push("resolved_stack", std.json.Value.parse(if resolved_stack { "true" } else { "false" }) ?? .Null)
+    out.push("frames", std.json.Value.parse("[${std.text.join(rendered, ",")}]") ?? .Null)
+    out.finish().encode()
+}
+
+// Pure extraction: {type,message,frames,title,fingerprint,
+// fingerprint_version,legacy_fingerprint} for one event. type/message/
+// frames(display) come from the first $exception_list entry (flat-property
+// fallbacks as before); the V2 fingerprint hashes EVERY chain entry
+// (ChainSelection::All), while legacy_fingerprint keeps the pre-V2 bounded
+// hash over that first-entry display for the ingest fallback read.
 priv fn error_tracking_extract(ev: std.json.Value) -> std.json.Value {
     let props = trend_field(ev, "properties")
     let typ = ""
     let message = ""
     let frames = ""
     let list = trend_field(props, "$$exception_list")
-    if list.is_array() && list.len() > 0 {
+    let from_list = list.is_array() && list.len() > 0
+    if from_list {
         let exc = list.at(0) ?? .Null
         typ = error_tracking_first_text(exc, "type", "exception_type", "")
         message = error_tracking_first_text(exc, "value", "message", "exception_message")
@@ -163,19 +490,34 @@ priv fn error_tracking_extract(ev: std.json.Value) -> std.json.Value {
     }
     if frames.is_empty() { frames = error_tracking_frames_value(trend_field(props, "$$exception_stacktrace")) }
     if typ.is_empty() { typ = "Unknown" }
+    let exceptions = if from_list {
+        let rendered: Vec<str> = []
+        for idx in 0..list.len() {
+            let exc = list.at(idx) ?? .Null
+            rendered.push(error_tracking_v2_exception(
+                error_tracking_first_text(exc, "type", "exception_type", ""),
+                error_tracking_first_text(exc, "value", "message", "exception_message"),
+                trend_field(exc, "stacktrace")))
+        }
+        std.json.Value.parse("[${std.text.join(rendered, ",")}]") ?? .Null
+    } else {
+        std.json.Value.parse("[${error_tracking_v2_exception(typ, message, trend_field(props, "$$exception_stacktrace"))}]") ?? .Null
+    }
     let out = std.json.object()
     out.push("type", std.json.Value.parse(std.json.encode(typ.clone())) ?? .Null)
     out.push("message", std.json.Value.parse(std.json.encode(message.clone())) ?? .Null)
     out.push("frames", std.json.Value.parse(std.json.encode(frames.clone())) ?? .Null)
     out.push("title", std.json.Value.parse(std.json.encode(error_tracking_title(typ, message))) ?? .Null)
-    out.push("fingerprint", std.json.Value.parse(std.json.encode(error_tracking_fingerprint(typ, message, frames))) ?? .Null)
+    out.push("fingerprint", std.json.Value.parse(std.json.encode(error_tracking_v2_fingerprint(exceptions))) ?? .Null)
+    out.push("fingerprint_version", std.json.Value.parse("2") ?? .Null)
+    out.push("legacy_fingerprint", std.json.Value.parse(std.json.encode(error_tracking_fingerprint_legacy(typ, message, frames))) ?? .Null)
     out.finish()
 }
 
 // Serializer: raw error_issue row (jsonb) -> API shape. Upstream read shape
 // is {id,status,severity,name,description,first_seen,assignee}; bounded
-// extras (fingerprint,title,event_count,last_seen,snoozed_until,
-// occurrence_uuids) sit alongside it. Stored status "unresolved" is the
+// extras (fingerprint,fingerprint_version,title,event_count,last_seen,
+// snoozed_until,occurrence_uuids) sit alongside it. Stored status "unresolved" is the
 // bounded name for upstream "active" (both accepted on input).
 priv fn error_tracking_record(row: std.json.Value) -> std.json.Value {
     let title = trend_field(row, "title")
@@ -191,6 +533,7 @@ priv fn error_tracking_record(row: std.json.Value) -> std.json.Value {
     let out = std.json.object()
     out.push("id", trend_field(row, "id"))
     out.push("fingerprint", trend_field(row, "fingerprint"))
+    out.push("fingerprint_version", trend_field(row, "fingerprint_version"))
     out.push("status", trend_field(row, "status"))
     out.push("severity", trend_field(row, "severity"))
     out.push("name", title)
@@ -220,18 +563,105 @@ priv fn error_tracking_stored_status(raw: str) -> str {
     value
 }
 
-test "error tracking fingerprint is stable and whitespace-normalized" {
+priv fn error_tracking_test_msg_fp(msg: str) -> str {
+    error_tracking_v2_fingerprint(std.json.Value.parse("[{\"exception_type\":\"Error\",\"exception_message\":${std.json.encode(msg)},\"resolved_stack\":false,\"frames\":[]}]") ?? .Null)
+}
+
+priv fn error_tracking_test_chain_fp(wrapper_msg: str) -> str {
+    error_tracking_v2_fingerprint(std.json.Value.parse("[{\"exception_type\":\"WrapperError\",\"exception_message\":${std.json.encode(wrapper_msg)},\"resolved_stack\":false,\"frames\":[]},{\"exception_type\":\"RootError\",\"exception_message\":\"root cause\",\"resolved_stack\":false,\"frames\":[]}]") ?? .Null)
+}
+
+priv fn error_tracking_test_source_fp(source: str, module: str) -> str {
+    error_tracking_v2_fingerprint(std.json.Value.parse("[{\"exception_type\":\"Error\",\"exception_message\":\"boom\",\"resolved_stack\":true,\"frames\":[{\"source\":${std.json.encode(source)},\"module\":${std.json.encode(module)},\"mangled_name\":\"foo\",\"resolved_name\":\"foo\",\"lang\":\"javascript\"}]}]") ?? .Null)
+}
+
+priv fn error_tracking_test_frames_fp(frames_json: str) -> str {
+    error_tracking_v2_fingerprint(std.json.Value.parse("[{\"exception_type\":\"Error\",\"exception_message\":\"boom\",\"resolved_stack\":true,\"frames\":[${frames_json}]}]") ?? .Null)
+}
+
+test "legacy bounded fingerprint is stable and whitespace-normalized (fallback only)" {
     let frames = "src/app.ts|loadBilling\nsrc/api.ts|api.get"
-    let base = error_tracking_fingerprint("TypeError", "Cannot read   property\n 'x'", frames)
-    assert base == error_tracking_fingerprint("TypeError", "Cannot read property 'x'", frames)
-    assert base == error_tracking_fingerprint("  TypeError ", "Cannot read property 'x'", "http://h:1/src/app.ts?v=9| loadBilling \n./src/api.ts|api.get")
+    let base = error_tracking_fingerprint_legacy("TypeError", "Cannot read   property\n 'x'", frames)
+    assert base == error_tracking_fingerprint_legacy("TypeError", "Cannot read property 'x'", frames)
+    assert base == error_tracking_fingerprint_legacy("  TypeError ", "Cannot read property 'x'", "http://h:1/src/app.ts?v=9| loadBilling \n./src/api.ts|api.get")
     assert base.len() == 32
-    assert base != error_tracking_fingerprint("RangeError", "Cannot read property 'x'", frames)
-    assert base != error_tracking_fingerprint("TypeError", "other failure", frames)
-    assert base != error_tracking_fingerprint("TypeError", "Cannot read property 'x'", "src/other.ts|loadBilling")
+    assert base != error_tracking_fingerprint_legacy("RangeError", "Cannot read property 'x'", frames)
+    assert base != error_tracking_fingerprint_legacy("TypeError", "other failure", frames)
+    assert base != error_tracking_fingerprint_legacy("TypeError", "Cannot read property 'x'", "src/other.ts|loadBilling")
     let four = "src/app.ts|loadBilling\nsrc/api.ts|api.get\nsrc/c.ts|third\nsrc/d.ts|fourth differs"
     let three = "src/app.ts|loadBilling\nsrc/api.ts|api.get\nsrc/c.ts|third"
-    assert error_tracking_fingerprint("TypeError", "boom", four) == error_tracking_fingerprint("TypeError", "boom", three)
+    assert error_tracking_fingerprint_legacy("TypeError", "boom", four) == error_tracking_fingerprint_legacy("TypeError", "boom", three)
+}
+
+// Ported from rust/cymbal fingerprinting mod.rs tests
+// versions_match_the_research_implementation (lines 971-1021): the V2 value
+// below is the exact constant from that Rust test for this fixture (type
+// TypeError; resolved frames foo.js/bar + bar.js/app.module/baz; message
+// excluded because the stack is Resolved, mod.rs:433-440).
+test "cymbal v2 research fixture digest matches rust golden" {
+    let fixture = std.json.Value.parse(r#"[{"exception_type":"TypeError","exception_message":"Cannot read property 'foo' of undefined","resolved_stack":true,"frames":[{"source":"http://example.com/alpha/foo.js","mangled_name":"foo","resolved_name":"bar","lang":"javascript"},{"source":"http://example.com/bar.js","module":"app.module","mangled_name":"bar","resolved_name":"baz","lang":"javascript"}]}]"#) ?? .Null
+    assert error_tracking_v2_fingerprint(fixture) == "444724bab3c0330331620497546290eff34b8cfe5363dcf938fc92ab80baff082a3616472e02ffadcb657cd7bdb211fbd9e1dcb04f2aae33e77c5c54e4835820"
+}
+
+// Ported from v2_masks_dynamic_message_tokens (mod.rs:932-969): with no
+// stack, only the masked message is hashed alongside the type, so each pair
+// merges under V2.
+test "cymbal v2 masks dynamic message tokens" {
+    assert error_tracking_v2_mask_message("timeout after 30s (attempt 2)") == "timeout after #s (attempt #)"
+    assert error_tracking_v2_mask_message("timeout after 45.5s (attempt 7)") == "timeout after #s (attempt #)"
+    assert error_tracking_test_msg_fp("timeout after 30s (attempt 2)") == error_tracking_test_msg_fp("timeout after 45.5s (attempt 7)")
+    assert error_tracking_v2_mask_message("cannot read 'userName'") == "cannot read '*'"
+    assert error_tracking_test_msg_fp("cannot read 'userName'") == error_tracking_test_msg_fp("cannot read 'accountId'")
+    assert error_tracking_v2_mask_message("session 8cc63366-d88d-41d6-9c39-5c0824fcc036 expired") == "session * expired"
+    assert error_tracking_test_msg_fp("session 8cc63366-d88d-41d6-9c39-5c0824fcc036 expired") == error_tracking_test_msg_fp("session a4cd3a3c-8be6-4f3f-93af-7e94d24e78bb expired")
+    assert error_tracking_v2_mask_message("crash at 0xdeadBEEF1234 end") == "crash at * end"
+    assert error_tracking_v2_mask_message("id abcdef0123456789abcdef01 end") == "id * end"
+    assert error_tracking_v2_mask_message("say \"hi 42\" now") == "say '*' now"
+    assert error_tracking_v2_mask_message("unterminated 'quote 42") == "unterminated 'quote #"
+    assert error_tracking_v2_mask_message("0xdeadbeef").len() == 1
+    let long = error_tracking_v2_mask_message("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx9")
+    assert long.len() == 200
+}
+
+// Ported from v2_normalizes_volatile_source_paths (mod.rs:875-916) and
+// v2_does_not_mask_dotted_module_names_as_chunks (mod.rs:918-930).
+test "cymbal v2 normalizes volatile source paths" {
+    assert error_tracking_v2_apply_source("http://x.com/app.js?v=abc123") == "app.js"
+    assert error_tracking_v2_apply_source("chunk-PGUQKT6S.js") == "chunk-*.js"
+    assert error_tracking_v2_apply_source("/static/chunk-SURMLCAQ.js") == "chunk-*.js"
+    assert error_tracking_v2_apply_source("/data/app/8CC63366-D88D/bundle.js") == "bundle.js"
+    assert error_tracking_v2_apply_source("src/loadBilling.js") == "loadBilling.js"
+    assert error_tracking_v2_apply_source("chunk-abcdefgh.js") == "chunk-abcdefgh.js"
+    assert error_tracking_v2_apply_source("a\\b\\win.js?x=1") == "win.js"
+    assert error_tracking_test_source_fp("http://x.com/app.js?v=abc123", "") == error_tracking_test_source_fp("http://x.com/app.js?v=def456", "")
+    assert error_tracking_test_source_fp("chunk-PGUQKT6S.js", "") == error_tracking_test_source_fp("chunk-Z9XW4B2Q.js", "")
+    assert error_tracking_test_source_fp("/static/chunk-SURMLCAQ.js", "") == error_tracking_test_source_fp("/static/chunk-DJSITZHL.js", "")
+    assert error_tracking_test_source_fp("chunk-PGUQKT6S.js", "") != error_tracking_test_source_fp("chunk-Z9XW4B2Q.js", "other.module")
+    assert error_tracking_v2_apply_module("sqlalchemy2.orm?v=1") == "sqlalchemy2.orm"
+    assert error_tracking_test_source_fp("connection.py", "sqlalchemy2.orm") != error_tracking_test_source_fp("connection.py", "customlib2.orm")
+}
+
+// Ported from v2_is_stable_when_in_app_flag_flips (mod.rs:811-839),
+// v2_ignores_unresolved_line_drift (mod.rs:841-873), plus AllFrames
+// (mod.rs:154-155, 447-449): V2 hashes every frame, drops line/column, and
+// the message is excluded when the stack is Resolved.
+test "cymbal v2 frame selection is all frames and drops positions" {
+    let a = "{\"source\":\"connection.py\",\"mangled_name\":\"connect\",\"lang\":\"python\",\"line\":378,\"column\":379,\"in_app\":true}"
+    let b = "{\"source\":\"connection.py\",\"mangled_name\":\"connect\",\"lang\":\"python\",\"line\":698,\"column\":699,\"in_app\":false}"
+    assert error_tracking_test_frames_fp(a) == error_tracking_test_frames_fp(b)
+    let three = "${a},{\"source\":\"b.py\",\"mangled_name\":\"b\",\"lang\":\"python\"},{\"source\":\"c.py\",\"mangled_name\":\"c\",\"lang\":\"python\"}"
+    let four = "${three},{\"source\":\"d.py\",\"mangled_name\":\"d\",\"lang\":\"python\"}"
+    assert error_tracking_test_frames_fp(three) != error_tracking_test_frames_fp(four)
+    let msg1 = std.json.Value.parse(r#"[{"exception_type":"TypeError","exception_message":"first","resolved_stack":true,"frames":[{"source":"a.js","mangled_name":"x","resolved_name":"x","lang":"javascript"}]}]"#) ?? .Null
+    let msg2 = std.json.Value.parse(r#"[{"exception_type":"TypeError","exception_message":"second","resolved_stack":true,"frames":[{"source":"a.js","mangled_name":"x","resolved_name":"x","lang":"javascript"}]}]"#) ?? .Null
+    assert error_tracking_v2_fingerprint(msg1) == error_tracking_v2_fingerprint(msg2)
+}
+
+// Ported from v2_hashes_every_chain_entry (mod.rs:791-809): ChainSelection
+// is All, so every exception hashes; masked numbers in a wrapper merge.
+test "cymbal v2 hashes every chain entry" {
+    assert error_tracking_test_chain_fp("wrapped: attempt A") != error_tracking_test_chain_fp("wrapped: attempt B")
+    assert error_tracking_test_chain_fp("wrapped: attempt 12") == error_tracking_test_chain_fp("wrapped: attempt 47")
 }
 
 test "error tracking extraction handles exception_list and flat properties" {
@@ -241,17 +671,20 @@ test "error tracking extraction handles exception_list and flat properties" {
     assert field(got, "message") == "Non-OK response"
     assert field(got, "title") == "Error: Non-OK response"
     assert field(got, "frames") == "billing.tsx|<object>.loadBilling\napi.ts|api.get"
-    assert field(got, "fingerprint").len() == 32
+    assert field(got, "fingerprint").len() == 128
+    assert field(got, "legacy_fingerprint").len() == 32
+    assert trend_field(got, "fingerprint_version").as_u64() == .Some(2)
     let flat = std.json.Value.parse(r#"{"event":"$exception","properties":{"$exception_types":["TypeError"],"$exception_values":["bad  thing"],"$exception_stacktrace":"src/x.ts"}}"#) ?? .Null
     let got2 = error_tracking_extract(flat)
     assert field(got2, "type") == "TypeError" && field(got2, "title") == "TypeError: bad thing"
 }
 
 test "error tracking serializer shape" {
-    let row = std.json.Value.parse(r#"{"id":"abc","fingerprint":"fp1","status":"unresolved","severity":null,"title":"Error: boom","description":null,"exception_type":"Error","exception_message":"boom","event_count":3,"assignee_id":1,"snoozed_until":null,"occurrence_uuids":["u1"],"first_seen":"2024-01-01T00:00:00Z","last_seen":"2024-01-02T00:00:00Z"}"#) ?? .Null
+    let row = std.json.Value.parse(r#"{"id":"abc","fingerprint":"fp1","fingerprint_version":2,"status":"unresolved","severity":null,"title":"Error: boom","description":null,"exception_type":"Error","exception_message":"boom","event_count":3,"assignee_id":1,"snoozed_until":null,"occurrence_uuids":["u1"],"first_seen":"2024-01-01T00:00:00Z","last_seen":"2024-01-02T00:00:00Z"}"#) ?? .Null
     let rec = error_tracking_record(row)
     assert field(rec, "name") == "Error: boom" && field(rec, "title") == "Error: boom"
     assert field(rec, "status") == "unresolved" && field(rec, "fingerprint") == "fp1"
+    assert trend_field(rec, "fingerprint_version").as_u64() == .Some(2)
     assert trend_field(rec, "event_count").as_u64() == .Some(3)
     assert field(trend_field(rec, "assignee"), "type") == "user"
     assert trend_field(rec, "assignee_id").as_u64() == .Some(1)
@@ -260,12 +693,21 @@ test "error tracking serializer shape" {
     assert error_tracking_stored_status("active") == "unresolved"
 }
 
+// Fingerprint-version migration: existing rows keep their legacy bounded
+// hashes untouched and get fingerprint_version=1 from the ALTER ... DEFAULT
+// 1 above; every new row is inserted with version 2 (Cymbal V2 SHA-512).
+// error_tracking_ingest_batch first tries the V2 fingerprint, then falls
+// back to legacy_fingerprint (preferring a V2 row when both somehow exist),
+// bumping the matched row in place without rewriting its fingerprint — the
+// bounded analog of upstream's newest-already-used selection
+// (grouping/fingerprint.rs:170-176). No backfill/recompute of legacy rows.
 priv fn error_tracking_migrations() -> str {
     """
     CREATE TABLE IF NOT EXISTS dashhog.error_issue (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         team_id bigint NOT NULL REFERENCES dashhog.posthog_team ON DELETE CASCADE,
         fingerprint text NOT NULL,
+        fingerprint_version integer NOT NULL DEFAULT 2,
         title text NOT NULL,
         exception_type text NOT NULL DEFAULT '',
         exception_message text NOT NULL DEFAULT '',
@@ -284,6 +726,7 @@ priv fn error_tracking_migrations() -> str {
         updated_at timestamptz NOT NULL DEFAULT now(),
         UNIQUE (team_id, fingerprint)
     );
+    ALTER TABLE dashhog.error_issue ADD COLUMN IF NOT EXISTS fingerprint_version integer NOT NULL DEFAULT 1;
     CREATE INDEX IF NOT EXISTS error_issue_team_status
         ON dashhog.error_issue(team_id, status, last_seen DESC);
     CREATE INDEX IF NOT EXISTS error_issue_team_assignee
@@ -302,11 +745,12 @@ priv fn error_tracking_migrations() -> str {
             ts := coalesce(ts, now());
             ev_uuid := coalesce(nullif(item->>'uuid',''), gen_random_uuid()::text);
             SELECT * INTO cur FROM error_issue
-                WHERE team_id=tid AND fingerprint=item->>'fingerprint' FOR UPDATE;
+                WHERE team_id=tid AND fingerprint IN (item->>'fingerprint', item->>'legacy_fingerprint')
+                ORDER BY (fingerprint=item->>'fingerprint') DESC LIMIT 1 FOR UPDATE;
             IF NOT FOUND THEN
-                INSERT INTO error_issue(team_id,fingerprint,title,exception_type,exception_message,
+                INSERT INTO error_issue(team_id,fingerprint,fingerprint_version,title,exception_type,exception_message,
                     event_count,occurrence_uuids,first_seen,last_seen,status)
-                VALUES(tid,item->>'fingerprint',item->>'title',item->>'exception_type',
+                VALUES(tid,item->>'fingerprint',coalesce(nullif(item->>'fingerprint_version','')::integer,2),item->>'title',item->>'exception_type',
                     item->>'exception_message',1,jsonb_build_array(ev_uuid),ts,ts,'unresolved');
             ELSIF cur.occurrence_uuids @> jsonb_build_array(ev_uuid) THEN
                 UPDATE error_issue SET first_seen=least(first_seen,ts), last_seen=greatest(last_seen,ts),
@@ -400,6 +844,8 @@ priv fn error_tracking_ingest(pg: Postgres, team: str, events: str) needs { std.
         let got = error_tracking_extract(ev)
         let row = std.json.object()
         row.push("fingerprint", trend_field(got, "fingerprint"))
+        row.push("fingerprint_version", trend_field(got, "fingerprint_version"))
+        row.push("legacy_fingerprint", trend_field(got, "legacy_fingerprint"))
         row.push("title", trend_field(got, "title"))
         row.push("exception_type", trend_field(got, "type"))
         row.push("exception_message", trend_field(got, "message"))
