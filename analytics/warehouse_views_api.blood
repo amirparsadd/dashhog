@@ -1,0 +1,268 @@
+namespace dashhog
+
+// Warehouse view links: parity-v1 CRUD of stored DataWarehouseJoin rows.
+//
+// Upstream registration (products/data_warehouse/backend/routes.py:37-43 at
+// verify/posthog.rev):
+//   routers.projects.register(r"warehouse_view_links", view_link.ViewLinkViewSet,
+//                             "project_warehouse_view_links", ["team_id"])
+//   routers.projects.register(r"warehouse_view_link", view_link.ViewLinkViewSet,
+//                             "project_warehouse_view_link", ["team_id"])
+// `routers.projects` is rooted at /api/projects/{team_id}/ (see
+// posthog/api/routing.py), so both prefixes serve
+// /api/projects/{team_id}/warehouse_view_links/ and the singular alias
+// /api/projects/{team_id}/warehouse_view_link/, plus detail routes
+// /{id}/. Upstream tests address them via the legacy environments alias:
+// products/data_warehouse/backend/tests/api/test_view_link.py:35
+// (/api/environments/{team.id}/warehouse_view_links/). The DashHog scaffold
+// accepts /api/projects/1/ and /api/environments/1/ (server.team_id scopes
+// rows; the central gate in server.blood authenticates first).
+//
+// ViewSet: products/data_warehouse/backend/presentation/views/view_link.py
+// ViewLinkViewSet (TeamAndOrgViewSetMixin + AccessControlViewSetMixin +
+// ModelViewSet, scope_object="warehouse_view" at :280, ordering="-created_at"
+// at :286, list() excludes deleted rows at :298-306). Model:
+// products/data_tools/backend/models/join.py:35-48 (DataWarehouseJoin:
+// UUIDT id via UUIDTModel (posthog/models/utils.py:74-83), team FK,
+// source_table_name/source_table_key/joining_table_name/joining_table_key/
+// field_name CharField(400), configuration JSONField(default=dict, null=True),
+// CreatedMetaFields created_by/created_at (utils.py:40-45) and
+// DeletedMetaFields deleted/deleted_at (utils.py:55-61), db_table
+// posthog_datawarehousejoin). Serializer: ViewLinkSerializer
+// (view_link.py:110-140) fields id, deleted, created_by (UserBasicSerializer,
+// posthog/api/shared.py:75-91), created_at, source_table_name,
+// source_table_key, joining_table_name, joining_table_key, field_name,
+// configuration; id/created_by/created_at read-only.
+// DELETE hard-deletes (join.py:37 comment "The join API hard deletes";
+// test_view_link.py:247-258 asserts the row count drops to 0 and 204) —
+// unlike soft-delete-via-PATCH rows, no `deleted` filtering on retrieve.
+//
+// Intentional parity-v1 gaps (documented, never 503):
+// - create() upstream also validates both join keys against the HogQL
+//   database (tables exist, keys are table fields, field_name not already a
+//   field on the source table; view_link.py:63-98, 143-160) and
+//   to_representation rewrites table names via the HogQL database
+//   (view_link.py:131-139, e.g. stripe_table_1 -> stripe.table_1 in
+//   test_view_link.py reading_dot_notation). Those need a HogQL database
+//   this build does not construct here, so table names are stored/returned
+//   verbatim and only syntactic validation runs — including the upstream
+//   field_name-must-not-contain-"." rule (view_link.py:68-69,
+//   test_field_name_periods). Invalid-table/nonexistent-key creates that
+//   upstream rejects with 400 therefore succeed here (test_create_key_error
+//   diverges).
+// - The POST .../warehouse_view_links/validate/ action (view_link.py:308+)
+//   executes a sampled HogQL join; deferred: syntactically valid requests
+//   get the upstream QueryError 400 shape instead of executed results.
+// - Access-control object grants (warehouse_view scope) are inherited from
+//   the central gate only; per-object ACL filtering is deferred.
+// - DRF SearchFilter declares search_fields=["name"] (view_link.py:284) but
+//   the model has no name field; here ?search= substring-matches
+//   field_name/source_table_name/joining_table_name instead of erroring.
+// - Exact DRF per-field error bodies are replaced by a generic 400 detail.
+// - created_by.type is always "human" and hedgehog_config /
+//   role_at_organization are null (DashHog posthog_user has no such columns).
+
+priv fn whview_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _c in text.chars() { n += 1 }
+    n
+}
+
+priv fn whview_has(body: std.json.Value, key: str) -> bool {
+    body.get_view(key) is .Some(_)
+}
+
+priv fn whview_str_ok(body: std.json.Value, key: str, max_len: u64) -> bool {
+    if body.get_view(key) is .Some(v) {
+        if !v.is_str() { return false }
+        let value = field(body, key).trim()
+        if value.is_empty() { return false }
+        if whview_chars(value) > max_len { return false }
+        return true
+    }
+    false
+}
+
+// Syntactic serializer validation only (see gaps above). `full` mirrors DRF
+// required-field behaviour on create/PUT; PATCH validates only sent fields.
+// CharFields are max_length=400 (join.py:40-44) and trimmed (DRF default).
+priv fn whview_body_ok(body: std.json.Value, full: bool) -> bool {
+    for k in ["source_table_name", "source_table_key", "joining_table_name", "joining_table_key", "field_name"] {
+        if whview_has(body, k) {
+            if !whview_str_ok(body, k, 400) { return false }
+        } else if full { return false }
+    }
+    if body.get_view("deleted") is .Some(v) && v.as_bool() is .None { return false }
+    true
+}
+
+// ViewLinkSerializer.create (view_link.py:143-160) additionally rejects a
+// field_name containing "." via _validate_key_uniqueness (view_link.py:68-69).
+// Update paths do not re-run that check upstream.
+priv fn whview_create_ok(body: std.json.Value) -> bool {
+    if !whview_body_ok(body, true) { return false }
+    if field(body, "field_name").trim().contains(".") { return false }
+    true
+}
+
+priv fn whview_value(body: std.json.Value, key: str, fallback: str) -> str {
+    if whview_has(body, key) { field(body, key).trim().clone() } else { fallback.clone() }
+}
+
+priv fn whview_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+test "warehouse view link create validation mirrors upstream syntactic rules" {
+    let ok = std.json.Value.parse(r#"{"source_table_name":"events","source_table_key":"uuid","joining_table_name":"persons","joining_table_key":"id","field_name":"some_field","configuration":null}"#)?
+    assert whview_create_ok(ok)
+    let dotted = std.json.Value.parse(r#"{"source_table_name":"events","source_table_key":"uuid","joining_table_name":"persons","joining_table_key":"id","field_name":"some.field"}"#)?
+    assert !whview_create_ok(dotted)
+    let missing = std.json.Value.parse(r#"{"source_table_name":"events","joining_table_name":"persons","joining_table_key":"id","field_name":"some_field"}"#)?
+    assert !whview_create_ok(missing)
+    let blank = std.json.Value.parse(r#"{"source_table_name":"events","source_table_key":" ","joining_table_name":"persons","joining_table_key":"id","field_name":"some_field"}"#)?
+    assert !whview_create_ok(blank)
+    let bad_deleted = std.json.Value.parse(r#"{"source_table_name":"events","source_table_key":"uuid","joining_table_name":"persons","joining_table_key":"id","field_name":"some_field","deleted":"yes"}"#)?
+    assert !whview_create_ok(bad_deleted)
+    let config_only = std.json.Value.parse(r#"{"configuration":{"experiments_optimized":true}}"#)?
+    assert whview_body_ok(config_only, false)
+    assert !whview_body_ok(config_only, true)
+}
+
+// @migrate
+priv fn warehouse_views_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_datawarehousejoin (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            seq bigint GENERATED ALWAYS AS IDENTITY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            source_table_name varchar(400) NOT NULL,
+            source_table_key varchar(400) NOT NULL,
+            joining_table_name varchar(400) NOT NULL,
+            joining_table_key varchar(400) NOT NULL,
+            field_name varchar(400) NOT NULL,
+            configuration jsonb DEFAULT '{}'::jsonb,
+            deleted boolean NOT NULL DEFAULT false,
+            deleted_at timestamptz,
+            created_by_id bigint REFERENCES posthog_user ON DELETE SET NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(team_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS datawarehousejoin_team_created ON posthog_datawarehousejoin(team_id,created_at DESC,seq DESC);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn warehouse_views_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || (parts[4]!="warehouse_view_links" && parts[4]!="warehouse_view_link") { return .None }
+    let bad = pg_response(400, r#"{"detail":"Invalid request."}"#)
+    let not_found = pg_response(404, r#"{"detail":"Not found."}"#)
+    let method = req.method
+    let method_not_allowed = pg_response(405, "{\"detail\":\"Method \\\"${std.text.lower(method)}\\\" not allowed.\"}")
+    if parts.len()>6 { return not_found }
+    let pk = if parts.len()==6 { parts[5].clone() } else { "" }
+    let team = "${server.team_id}"
+    let created_ts = "to_char(j.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
+    let doc = """
+        jsonb_build_object('id',j.id::text,'deleted',coalesce(j.deleted,false),
+            'created_by',CASE WHEN u.id IS NULL THEN 'null'::jsonb ELSE jsonb_build_object('id',u.id,'uuid',u.uuid,'distinct_id',u.distinct_id,'type','human','first_name',u.first_name,'last_name',u.last_name,'email',u.email,'is_email_verified',u.is_email_verified,'hedgehog_config',null,'role_at_organization',null) END,
+            'created_at',$created_ts,'source_table_name',j.source_table_name,'source_table_key',j.source_table_key,
+            'joining_table_name',j.joining_table_name,'joining_table_key',j.joining_table_key,
+            'field_name',j.field_name,'configuration',j.configuration)
+    """
+    // POST .../warehouse_view_links/validate/ (view_link.py validate action):
+    // HogQL execution is deferred (see header); field validation only.
+    if pk=="validate" {
+        if method!="POST" { return method_not_allowed }
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() { return bad }
+        // ViewLinkValidationSerializer fields are CharField(max_length=255)
+        // required (view_link.py:175-186).
+        for k in ["joining_table_name", "joining_table_key", "source_table_name", "source_table_key"] {
+            if !whview_str_ok(body, k, 255) { return bad }
+        }
+        return pg_response(400, r#"{"attr":null,"code":"QueryError","detail":"Warehouse view link validation requires HogQL execution, which is not available in this build yet.","type":"query_error","hogql":null}"#)
+    }
+    if !pk.is_empty() && (try std.Uuid.parse(pk)) is .Err(_) { return not_found }
+    if method=="GET" && pk.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit==0 || limit>2147483647 || offset>2147483647 { return bad }
+        let search = pg_filter(req.query,"search")
+        if search.len()>400 { return bad }
+        // list() excludes deleted rows and orders by -created_at
+        // (view_link.py:286,298-306); seq breaks created_at ties.
+        let where = "WHERE j.team_id=$$1::bigint AND coalesce(j.deleted,false)=false AND ($$4::text='' OR j.field_name ILIKE '%'||$$4::text||'%' OR j.source_table_name ILIKE '%'||$$4::text||'%' OR j.joining_table_name ILIKE '%'||$$4::text||'%')"
+        let list_doc = """
+            jsonb_build_object('id',s.id::text,'deleted',coalesce(s.deleted,false),
+                'created_by',CASE WHEN u.id IS NULL THEN 'null'::jsonb ELSE jsonb_build_object('id',u.id,'uuid',u.uuid,'distinct_id',u.distinct_id,'type','human','first_name',u.first_name,'last_name',u.last_name,'email',u.email,'is_email_verified',u.is_email_verified,'hedgehog_config',null,'role_at_organization',null) END,
+                'created_at',to_char(s.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SSZ'),'source_table_name',s.source_table_name,'source_table_key',s.source_table_key,
+                'joining_table_name',s.joining_table_name,'joining_table_key',s.joining_table_key,
+                'field_name',s.field_name,'configuration',s.configuration)
+        """
+        let row = pg_query(server.pg, """
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_datawarehousejoin j $where),'next',null,'previous',null,
+                'results',coalesce(jsonb_agg($list_doc ORDER BY s.created_at DESC,s.seq DESC),'[]'))
+            FROM (SELECT j.*,row_number() OVER (ORDER BY j.created_at DESC,j.seq DESC) rn FROM dashhog.posthog_datawarehousejoin j $where) s
+            LEFT JOIN dashhog.posthog_user u ON u.id=s.created_by_id
+            WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+        """, [team.clone(),"$offset","$limit",search])?
+        return pg_response(200,row)
+    }
+    if method=="GET" && !pk.is_empty() {
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_datawarehousejoin j LEFT JOIN dashhog.posthog_user u ON u.id=j.created_by_id WHERE j.team_id=$$1 AND j.id=$$2::uuid", [team.clone(),pk])?
+        if row.is_empty() { return not_found }
+        return pg_response(200,row)
+    }
+    if method=="POST" && pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() || !whview_create_ok(body) { return bad }
+        // configuration: JSONField(default=dict, null=True) — omitted -> {},
+        // explicit null -> NULL, otherwise stored verbatim.
+        let config_text = if whview_has(body,"configuration") { trend_field(body,"configuration").encode() } else { "{}" }
+        let config_null = whview_has(body,"configuration") && trend_field(body,"configuration").is_null()
+        let deleted = trend_field(body,"deleted").as_bool() ?? false
+        let created_id = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_datawarehousejoin(team_id,source_table_name,source_table_key,joining_table_name,joining_table_key,field_name,configuration,deleted,created_by_id)
+            VALUES($$1::bigint,$$2,$$3,$$4,$$5,$$6,CASE WHEN $$8::boolean THEN NULL ELSE $$7::jsonb END,$$9::boolean,(SELECT id FROM dashhog.posthog_user WHERE id::text=$$10))
+            RETURNING id::text
+        """, [team.clone(),field(body,"source_table_name").trim().clone(),field(body,"source_table_key").trim().clone(),field(body,"joining_table_name").trim().clone(),field(body,"joining_table_key").trim().clone(),field(body,"field_name").trim().clone(),config_text,whview_bool_text(config_null),whview_bool_text(deleted),server.user_id.clone()])?
+        if created_id.is_empty() { return bad }
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_datawarehousejoin j LEFT JOIN dashhog.posthog_user u ON u.id=j.created_by_id WHERE j.team_id=$$1 AND j.id=$$2::uuid", [team.clone(),created_id])?
+        return pg_response(201,row)
+    }
+    if (method=="PATCH" || method=="PUT") && !pk.is_empty() {
+        let existing_raw = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_datawarehousejoin j LEFT JOIN dashhog.posthog_user u ON u.id=j.created_by_id WHERE j.team_id=$$1 AND j.id=$$2::uuid", [team.clone(),pk.clone()])?
+        if existing_raw.is_empty() { return not_found }
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() || !whview_body_ok(body, method=="PUT") { return bad }
+        let existing = std.json.Value.parse(existing_raw) ?? .Null
+        let config_text = if whview_has(body,"configuration") { trend_field(body,"configuration").encode() } else { trend_field(existing,"configuration").encode() }
+        let config_null = if whview_has(body,"configuration") { trend_field(body,"configuration").is_null() } else { trend_field(existing,"configuration").is_null() }
+        let deleted = if whview_has(body,"deleted") { trend_field(body,"deleted").as_bool() ?? false } else { trend_field(existing,"deleted").as_bool() ?? false }
+        let updated = pg_query(server.pg, """
+            UPDATE dashhog.posthog_datawarehousejoin
+            SET source_table_name=$$3,source_table_key=$$4,joining_table_name=$$5,joining_table_key=$$6,field_name=$$7,
+                configuration=CASE WHEN $$9::boolean THEN NULL ELSE $$8::jsonb END,deleted=$$10::boolean
+            WHERE team_id=$$1 AND id=$$2::uuid
+            RETURNING id::text
+        """, [team.clone(),pk.clone(),whview_value(body,"source_table_name",field(existing,"source_table_name")),whview_value(body,"source_table_key",field(existing,"source_table_key")),whview_value(body,"joining_table_name",field(existing,"joining_table_name")),whview_value(body,"joining_table_key",field(existing,"joining_table_key")),whview_value(body,"field_name",field(existing,"field_name")),config_text,whview_bool_text(config_null),whview_bool_text(deleted)])?
+        if updated.is_empty() { return not_found }
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_datawarehousejoin j LEFT JOIN dashhog.posthog_user u ON u.id=j.created_by_id WHERE j.team_id=$$1 AND j.id=$$2::uuid", [team.clone(),pk])?
+        if row.is_empty() { return not_found }
+        return pg_response(200,row)
+    }
+    if method=="DELETE" && !pk.is_empty() {
+        // Hard delete upstream (join.py:37; test_delete asserts row gone).
+        let row = pg_query(server.pg, "DELETE FROM dashhog.posthog_datawarehousejoin WHERE team_id=$$1 AND id=$$2::uuid RETURNING id::text", [team.clone(),pk])?
+        if row.is_empty() { return not_found }
+        return pg_response(204,"")
+    }
+    method_not_allowed
+}
