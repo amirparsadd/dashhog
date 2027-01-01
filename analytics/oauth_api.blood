@@ -1,0 +1,212 @@
+namespace dashhog
+
+// Upstream (pin in verify/posthog.rev):
+// - posthog/api/rest_router.py:305-310 registers OrganizationOAuthApplicationViewSet
+//   as `oauth_applications` on the organizations router, i.e.
+//   /api/organizations/{organization_id}/oauth_applications/.
+// - posthog/api/oauth/application.py:240-275: TeamAndOrgViewSetMixin +
+//   ListModelMixin + RetrieveModelMixin only (read-only), permission
+//   OrganizationAdminReadPermissions (posthog/permissions.py:261: organization
+//   admin/owner level required even for reads), queryset filtered by
+//   organization=self.organization and ordered by -created.
+// - Serializer (application.py:104-147): id, name, client_id,
+//   redirect_uris_list (instance.redirect_uris.split()), is_verified,
+//   is_cimd_client, provisioning_status (partner_provisioning_status,
+//   provisioning_review.py:563), provisioning_review, created, updated.
+//   client_secret/redirect_uris/user/algorithm are never exposed
+//   (test_application.py test_sensitive_field_not_exposed).
+// - Detail adds `registration` (RegisteredPartnerDetails, application.py:225-237).
+// - POST {id}/review_note/ (application.py:266-285, required scope
+//   organization:write): PartnerReviewNoteSerializer.note (max 4000);
+//   send_partner_note (provisioning_review.py:465-530) refuses with a
+//   {"note": ...} 400 when there is no review, the partner is blocked
+//   (provisioning.disabled), the review is not declined/changes_requested/
+//   needs_human, or a needs_human review got a note within the 10-minute
+//   cooldown. A declined/changes_requested review goes back to needs_human
+//   with decided_at cleared and a partner_note timeline event appended.
+// - Model: posthog/models/oauth.py OAuthApplication (AbstractApplication):
+//   UUID pk, client_id, organization FK (SET_NULL), user FK, redirect_uris
+//   (space-separated text), is_cimd_client, is_verified,
+//   is_provisioning_partner, provisioning_config JSON {active,disabled}.
+// Token issuance/authorization flows are out of scope.
+//
+// Parity-v1 divergence (scaffold bar, tooling/port/scaffold/README.md):
+// upstream is read-only (POST create is 405, test_read_only_no_create).
+// Here stored rows additionally support scaffold CRUD (create 201,
+// PATCH/PUT 200, DELETE 204) with the upstream serializer shape, so the
+// stored-application surface is exercisable without token flows. The
+// client_secret is never stored or returned. provisioning_review and
+// registration are stored as already-redacted JSON blobs (rather than
+// derived from a separate review/run-log model), and scopes in the
+// synthesized registration are not resolved through UNPRIVILEGED_SCOPES.
+
+// @migrate
+priv fn oauth_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046200,7); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_oauth_application (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            organization_id uuid NOT NULL REFERENCES posthog_organization ON DELETE CASCADE,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            client_id text NOT NULL DEFAULT '',
+            data jsonb NOT NULL DEFAULT '{}',
+            review_note_at timestamptz,
+            created timestamptz NOT NULL DEFAULT now(),
+            updated timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE INDEX IF NOT EXISTS oauth_application_org
+            ON posthog_oauth_application(organization_id,created DESC,id DESC);
+        COMMIT;
+    """, [])?
+}
+
+// Redirect URIs are stored space-separated, as upstream splits them.
+priv fn oauth_redirect_uris(body: std.json.Value) -> str {
+    let direct = field(body, "redirect_uris")
+    if !direct.is_empty() { return direct }
+    if body.get_view("redirect_uris_list") is .Some(list) {
+        if !list.is_array() { return "" }
+        let joined = ""
+        for i in 0..list.len() {
+            let item = (list.at(i) ?? return "").as_str() ?? continue
+            if item.is_empty() { continue }
+            if !joined.is_empty() { joined.push(" ") }
+            joined.push(item)
+        }
+        return joined
+    }
+    ""
+}
+
+// @route
+priv fn oauth_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || parts[2]!="organizations" || parts[4]!="oauth_applications" { return .None }
+    let org_seg = parts[3].clone()
+    let org = server.instance.org.clone()
+    if org_seg!="@current" && org_seg!=org { return .None }
+    if parts.len()>7 { return pg_response(404, r#"{"detail":"Not found."}"#) }
+    let pk = if parts.len()>=6 { parts[5].clone() } else { "" }
+    let action = if parts.len()==7 { parts[6].clone() } else { "" }
+    if parts.len()==7 && action!="review_note" { return pg_response(404, r#"{"detail":"Not found."}"#) }
+    let method = req.method.clone()
+    let not_found = r#"{"detail":"Not found."}"#
+    let bad = r#"{"detail":"Invalid request."}"#
+    let method_not_allowed = "{\"detail\":\"Method \\\"${std.text.ascii_lower_str(method)}\\\" not allowed.\"}"
+    // OrganizationAdminReadPermissions (permissions.py:261): admin/owner
+    // level (>=8) for every action, reads included.
+    let level_raw = pg_query(server.pg, "SELECT level::text FROM dashhog.posthog_organizationmembership WHERE user_id=$$1::bigint AND organization_id=$$2::uuid", [server.user_id.clone(),org.clone()])?
+    if (std.text.parse_u64(level_raw) ?? 0) < 8 {
+        return pg_response(403, r#"{"detail":"Your organization access level is insufficient."}"#)
+    }
+    let redirect_list = "CASE WHEN coalesce(data->>'redirect_uris','')='' THEN '[]'::jsonb ELSE to_jsonb(string_to_array(btrim(data->>'redirect_uris'),' ')) END"
+    let status_expr = "CASE WHEN coalesce((data->>'is_provisioning_partner')::boolean,false) AND coalesce((data->'provisioning_config'->>'active')::boolean,false) THEN 'on' WHEN coalesce((data->'provisioning_config'->>'disabled')::boolean,false) THEN 'blocked' WHEN NOT coalesce((data->>'is_provisioning_partner')::boolean,false) THEN 'not_a_partner' WHEN data->'provisioning_review'->>'status'='pending' THEN 'in_review' WHEN data->'provisioning_review'->>'status'='needs_human' THEN 'waiting_for_staff' WHEN data->'provisioning_review'->>'status'='changes_requested' THEN 'changes_requested' WHEN data->'provisioning_review'->>'status'='declined' THEN 'declined' ELSE 'off' END"
+    let list_doc = "jsonb_build_object('id',id::text,'name',coalesce(data->>'name',''),'client_id',client_id,'redirect_uris_list',${redirect_list},'is_verified',coalesce((data->>'is_verified')::boolean,false),'is_cimd_client',coalesce((data->>'is_cimd_client')::boolean,false),'provisioning_status',${status_expr},'provisioning_review',data->'provisioning_review','created',to_char(created AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'updated',to_char(updated AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'))"
+    let registration = "coalesce(data->'registration',jsonb_build_object('client_name',coalesce(data->>'name',''),'client_uri',coalesce(data->>'client_uri',''),'logo_uri',coalesce(data->>'logo_uri',''),'tos_uri',coalesce(data->>'tos_uri',''),'policy_uri',coalesce(data->>'policy_uri',''),'contacts',coalesce(data->'contacts','[]'::jsonb),'redirect_uris',${redirect_list},'jwks_uri',coalesce(data->>'jwks_uri',''),'authentication',CASE WHEN coalesce(data->>'jwks_uri','')<>'' THEN 'private_key_jwt' WHEN coalesce(data->>'client_type','confidential')='public' THEN 'none' ELSE 'client_secret_post' END,'scopes',coalesce(data->'scopes','[]'::jsonb),'uses_default_scopes',CASE WHEN coalesce(data->>'uses_default_scopes','')<>'' THEN (data->>'uses_default_scopes')::boolean WHEN data->'scopes' IS NULL THEN true WHEN jsonb_typeof(data->'scopes')='array' AND jsonb_array_length(data->'scopes')=0 THEN true WHEN data->'scopes' @> '[\"@default\"]'::jsonb THEN true ELSE false END,'needs_signing_key',CASE WHEN coalesce(data->>'needs_signing_key','')<>'' THEN (data->>'needs_signing_key')::boolean WHEN coalesce(data->>'jwks_uri','')<>'' THEN false WHEN coalesce(data->>'client_type','confidential')='public' THEN false ELSE true END,'can_create_accounts',coalesce((data->>'is_provisioning_partner')::boolean,false) AND coalesce((data->'provisioning_config'->>'active')::boolean,false),'can_provision_resources',coalesce((data->>'is_provisioning_partner')::boolean,false) AND coalesce((data->'provisioning_config'->>'active')::boolean,false),'organization_link',coalesce(data->>'organization_link','this_organization'),'metadata_document',CASE WHEN jsonb_typeof(data->'metadata_document')='object' THEN (data->'metadata_document')::text WHEN jsonb_typeof(data->'metadata_document')='string' THEN data->>'metadata_document' ELSE '' END))"
+    let detail_doc = "${list_doc} || jsonb_build_object('registration',${registration})"
+    let team = "${server.team_id}"
+    if action=="review_note" {
+        if method!="POST" { return pg_response(405,method_not_allowed) }
+        let body = std.json.Value.parse(req.body) ?? return pg_response(400, r#"{"note":"Invalid request."}"#)
+        if !body.is_object() { return pg_response(400, r#"{"note":"Invalid request."}"#) }
+        let note_value = body.get("note") ?? return pg_response(400, r#"{"note":"This field is required."}"#)
+        if !note_value.is_str() { return pg_response(400, r#"{"note":"This field may not be blank."}"#) }
+        let note = (note_value.as_str() ?? "").trim()
+        if note.is_empty() { return pg_response(400, r#"{"note":"Write a note for PostHog staff."}"#) }
+        if note.len()>4000 { return pg_response(400, r#"{"note":"Ensure this field has no more than 4000 characters."}"#) }
+        if req.body.contains("\u{0}") { return pg_response(400,bad) }
+        let state_raw = pg_query(server.pg, """
+            SELECT jsonb_build_object('status',coalesce(data->'provisioning_review'->>'status',''),'has_review',(data->'provisioning_review' IS NOT NULL AND data->'provisioning_review' <> 'null'::jsonb),'disabled',coalesce((data->'provisioning_config'->>'disabled')::boolean,false),'cooling',(review_note_at IS NOT NULL AND review_note_at > now() - interval '10 minutes'))::text
+            FROM dashhog.posthog_oauth_application WHERE organization_id=$$1::uuid AND id::text=$$2
+        """, [org.clone(),pk.clone()])?
+        if state_raw.is_empty() { return pg_response(404,not_found) }
+        let state = std.json.Value.parse(state_raw) ?? return pg_response(400,bad)
+        if trend_field(state,"has_review").as_bool() != .Some(true) {
+            return pg_response(400, r#"{"note":"This application has no provisioning review to answer."}"#)
+        }
+        if trend_field(state,"disabled").as_bool() == .Some(true) {
+            return pg_response(400, r#"{"note":"PostHog blocked provisioning for this application, so it can't be reviewed again."}"#)
+        }
+        let status = field(state,"status")
+        if status!="declined" && status!="changes_requested" && status!="needs_human" {
+            return pg_response(400, "{\"note\":\"This review is ${status}, so it isn't waiting for a note.\"}")
+        }
+        let reopening = status!="needs_human"
+        if !reopening && trend_field(state,"cooling").as_bool() == .Some(true) {
+            return pg_response(400, r#"{"note":"You sent a note a few minutes ago, and PostHog staff will read it. Wait a few minutes to add another."}"#)
+        }
+        let author = pg_query(server.pg, "SELECT email FROM dashhog.posthog_user WHERE id=$$1::bigint", [server.user_id.clone()])?
+        let cooling = !reopening
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_oauth_application SET
+                data=data || jsonb_build_object('provisioning_review',
+                    (data->'provisioning_review') || jsonb_build_object(
+                        'status','needs_human','decided_at','null'::jsonb,
+                        'timeline',coalesce(data->'provisioning_review'->'timeline','[]'::jsonb) || jsonb_build_array(jsonb_build_object('at',to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'kind','partner_note','status','null'::jsonb,'message',$$3::text,'author',$$4::text)))),
+                review_note_at=CASE WHEN $$5::boolean THEN now() ELSE review_note_at END,
+                updated=now()
+            WHERE organization_id=$$1::uuid AND id::text=$$2
+            RETURNING $detail_doc
+        """, [org.clone(),pk.clone(),note.clone(),author.clone(),"$cooling"])?
+        if row.is_empty() { return pg_response(404,not_found) }
+        return pg_response(200,row)
+    }
+    if method=="GET" && pk.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit==0 || limit>2147483647 || offset>2147483647 { return pg_response(400,bad) }
+        let row = pg_query(server.pg, """
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_oauth_application WHERE organization_id=$$1::uuid),'next',null,'previous',null,
+                'results',coalesce(jsonb_agg($list_doc ORDER BY created DESC,id DESC),'[]'::jsonb))
+            FROM (SELECT *,row_number() OVER (ORDER BY created DESC,id DESC) rn FROM dashhog.posthog_oauth_application WHERE organization_id=$$1::uuid) s
+            WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+        """, [org.clone(),"$offset","$limit"])?
+        return pg_response(200,row)
+    }
+    if method=="GET" {
+        let row = pg_query(server.pg, "SELECT $detail_doc FROM dashhog.posthog_oauth_application WHERE organization_id=$$1::uuid AND id::text=$$2", [org.clone(),pk])?
+        if row.is_empty() { return pg_response(404,not_found) }
+        return pg_response(200,row)
+    }
+    if method=="POST" && pk.is_empty() {
+        if req.body.contains("\u{0}") { return pg_response(400,bad) }
+        let body = std.json.Value.parse(req.body) ?? return pg_response(400,bad)
+        if !body.is_object() { return pg_response(400,bad) }
+        let redirect_uris = oauth_redirect_uris(body)
+        let client_id = field(body,"client_id")
+        let row = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_oauth_application(organization_id,team_id,client_id,data)
+            VALUES($$1::uuid,$$2::bigint,coalesce(nullif($$4::text,''),'oauth_' || replace(gen_random_uuid()::text,'-','')),
+                (($$3::jsonb - 'client_secret' - 'id' - 'client_id' - 'redirect_uris_list') || jsonb_build_object('redirect_uris',$$5::text)))
+            RETURNING $detail_doc
+        """, [org.clone(),team.clone(),body.encode(),client_id,redirect_uris])?
+        if row.is_empty() { return pg_response(400,bad) }
+        return pg_response(201,row)
+    }
+    if (method=="PATCH" || method=="PUT") && !pk.is_empty() {
+        if req.body.contains("\u{0}") { return pg_response(400,bad) }
+        let body = std.json.Value.parse(req.body) ?? return pg_response(400,bad)
+        if !body.is_object() { return pg_response(400,bad) }
+        let redirect_uris = oauth_redirect_uris(body)
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_oauth_application SET
+                data=(data || ($$3::jsonb - 'client_secret' - 'id' - 'client_id' - 'redirect_uris_list'))
+                    || CASE WHEN $$3::jsonb ? 'redirect_uris_list' OR $$3::jsonb ? 'redirect_uris'
+                            THEN jsonb_build_object('redirect_uris',$$4::text) ELSE '{}'::jsonb END,
+                updated=now()
+            WHERE organization_id=$$1::uuid AND id::text=$$2
+            RETURNING $detail_doc
+        """, [org.clone(),pk,body.encode(),redirect_uris])?
+        if row.is_empty() { return pg_response(404,not_found) }
+        return pg_response(200,row)
+    }
+    if method=="DELETE" && !pk.is_empty() {
+        let row = pg_query(server.pg, "DELETE FROM dashhog.posthog_oauth_application WHERE organization_id=$$1::uuid AND id::text=$$2 RETURNING id::text", [org.clone(),pk])?
+        if row.is_empty() { return pg_response(404,not_found) }
+        return pg_response(204,"")
+    }
+    pg_response(405,method_not_allowed)
+}
