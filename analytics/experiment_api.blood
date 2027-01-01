@@ -15,6 +15,11 @@ priv fn experiment_api(server: Server, req: Request) -> Option<PgResponse> needs
         if !metric.is_object() { return pg_response(400,"{}") }
         return experiment_results(server,exp,metric)?
     }
+    // Upstream action on both project and environment routers:
+    // GET/PATCH /api/projects/:id/experiments_config/ (project.py:2104-2112).
+    if parts.len()==5 && parts[4]=="experiments_config" {
+        return experiment_team_config_api(server,req)?
+    }
     if parts[4]!="experiments" { return .None }
     let id = if parts.len()>5 { parts[5].clone() } else { "" }
     let action = if parts.len()>6 { parts[6].clone() } else { "" }
@@ -210,9 +215,23 @@ priv fn team_config_migrations() -> str {
         cuped_enabled boolean NOT NULL DEFAULT false,
         cuped_lookback_days smallint CHECK (cuped_lookback_days IS NULL OR cuped_lookback_days BETWEEN 1 AND 30),
         sequential jsonb NOT NULL DEFAULT '{"sequential_testing_enabled":false,"sequential_tuning_parameter":null}',
+        experiment_recalculation_times jsonb,
+        default_experiment_confidence_level numeric(3,2),
+        default_experiment_stats_method text DEFAULT 'bayesian',
+        experiment_precomputation_enabled boolean NOT NULL DEFAULT false,
+        default_only_count_matured_users boolean NOT NULL DEFAULT false,
+        default_minimum_detectable_effect smallint CHECK (default_minimum_detectable_effect IS NULL OR default_minimum_detectable_effect BETWEEN 1 AND 100),
+        flag_cleanup_repository text,
         created_at timestamptz NOT NULL DEFAULT now(),
         updated_at timestamptz NOT NULL DEFAULT now()
     );
+    ALTER TABLE dashhog.experiment_team_config ADD COLUMN IF NOT EXISTS experiment_recalculation_times jsonb;
+    ALTER TABLE dashhog.experiment_team_config ADD COLUMN IF NOT EXISTS default_experiment_confidence_level numeric(3,2);
+    ALTER TABLE dashhog.experiment_team_config ADD COLUMN IF NOT EXISTS default_experiment_stats_method text DEFAULT 'bayesian';
+    ALTER TABLE dashhog.experiment_team_config ADD COLUMN IF NOT EXISTS experiment_precomputation_enabled boolean NOT NULL DEFAULT false;
+    ALTER TABLE dashhog.experiment_team_config ADD COLUMN IF NOT EXISTS default_only_count_matured_users boolean NOT NULL DEFAULT false;
+    ALTER TABLE dashhog.experiment_team_config ADD COLUMN IF NOT EXISTS default_minimum_detectable_effect smallint;
+    ALTER TABLE dashhog.experiment_team_config ADD COLUMN IF NOT EXISTS flag_cleanup_repository text;
     """
 }
 
@@ -228,6 +247,271 @@ priv fn pg_experiment_team_config(pg: Postgres, team_id: str) -> ExperimentTeamD
     """, [team_id.clone()])?
     if row.is_empty() { return experiment_hardcoded_team_defaults() }
     experiment_team_defaults_from_value(std.json.Value.parse(row) ?? fail std.Malformed { at: 0 })
+}
+
+// --- Team experiments-config endpoint ---------------------------------------
+// Upstream route (one route, two mounts): @action GET/PATCH
+// url_path="experiments_config" on TeamViewSet (team/viewsets.py:421-429) and
+// the project mirror (project.py:2104-2112, passthrough_team), both delegating
+// to handle_experiments_config (posthog/api/team/integration_config.py:377-395).
+// Frontend reads with api.get and writes with api.update (PATCH, partial JSON)
+// items from experimentsConfigLogic.ts:96,124; payloads are single-field
+// partials from DefaultCupedEnabled.tsx:23, DefaultCupedLookbackDays.tsx:50,57,
+// DefaultSequentialTestingEnabled.tsx:23 and DefaultSequentialTuningParameter.tsx:50,57.
+// POST is accepted here as a PATCH alias; upstream allows GET/PATCH only.
+// The serializer (integration_config.py:264-374) is the validation contract;
+// unknown keys are ignored (retired experiment_recalculation_time included,
+// test_project.py:1976-1986) and experiment_precomputation_enabled is
+// read-only, so a write naming it is dropped (test_project.py:1917-1929).
+// A rejected PATCH still seeds the row (integration_config.py:382-385).
+
+priv fn experiment_confidence_text(cents: u64) -> str {
+    let whole = cents / 100
+    let frac = cents % 100
+    if frac < 10 { "$whole.0$frac" } else { "$whole.$frac" }
+}
+
+// Seed-on-read row in the upstream serializer's field names/order
+// (integration_config.py:264-365, contracts.py:2122-2137). The model defaults
+// (team_experiments_config.py:49-158) seed nulls except precomputation and the
+// matured-users flag (false), stats method (bayesian) and the two CUPED /
+// sequential booleans (false, in the columns/jsonb above).
+priv fn pg_experiment_team_config_value(pg: Postgres, team_id: str) -> std.json.Value needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    let _ = pg_query(pg, "INSERT INTO dashhog.experiment_team_config(team_id) SELECT t.id FROM dashhog.posthog_team t WHERE t.uuid=$$1 ON CONFLICT (team_id) DO NOTHING", [team_id.clone()])?
+    let row = pg_query(pg, """
+        SELECT jsonb_build_object(
+            'experiment_recalculation_times',c.experiment_recalculation_times,
+            'default_experiment_confidence_level',c.default_experiment_confidence_level,
+            'default_experiment_stats_method',c.default_experiment_stats_method,
+            'experiment_precomputation_enabled',c.experiment_precomputation_enabled,
+            'default_only_count_matured_users',c.default_only_count_matured_users,
+            'default_cuped_enabled',c.cuped_enabled,
+            'default_cuped_lookback_days',c.cuped_lookback_days,
+            'default_minimum_detectable_effect',c.default_minimum_detectable_effect,
+            'default_sequential_testing_enabled',coalesce((c.sequential->>'sequential_testing_enabled')::boolean,false),
+            'default_sequential_tuning_parameter',c.sequential->'sequential_tuning_parameter',
+            'flag_cleanup_repository',c.flag_cleanup_repository)
+        FROM dashhog.experiment_team_config c JOIN dashhog.posthog_team t ON t.id=c.team_id WHERE t.uuid=$$1
+    """, [team_id.clone()])?
+    if row.is_empty() {
+        return std.json.Value.parse(r#"{"experiment_recalculation_times":null,"default_experiment_confidence_level":null,"default_experiment_stats_method":"bayesian","experiment_precomputation_enabled":false,"default_only_count_matured_users":false,"default_cuped_enabled":false,"default_cuped_lookback_days":null,"default_minimum_detectable_effect":null,"default_sequential_testing_enabled":false,"default_sequential_tuning_parameter":null,"flag_cleanup_repository":null}"#) ?? fail std.Malformed { at: 0 }
+    }
+    std.json.Value.parse(row) ?? fail std.Malformed { at: 0 }
+}
+
+// Serializer output shape: confidence is a DecimalField, so it serializes as
+// a two-decimal string ("0.90", test_project.py:2035); every other field is
+// its JSON value or null.
+priv fn experiment_team_config_body(value: std.json.Value) -> str {
+    let confidence_field = trend_field(value, "default_experiment_confidence_level")
+    let confidence_json = if confidence_field.is_null() { "null" }
+        else if confidence_field.as_str() is .Some(text) { std.json.encode(text.clone()) }
+        else if confidence_field.as_f64() is .Some(n) { std.json.encode(experiment_confidence_text(std.f64.round(n * 100.0).to_u64())) }
+        else { "null" }
+    let recalc = trend_field(value, "experiment_recalculation_times").encode()
+    let method = trend_field(value, "default_experiment_stats_method").encode()
+    let precomputed = std.json.encode(trend_field(value, "experiment_precomputation_enabled").as_bool() ?? false)
+    let matured = std.json.encode(trend_field(value, "default_only_count_matured_users").as_bool() ?? false)
+    let cuped = std.json.encode(trend_field(value, "default_cuped_enabled").as_bool() ?? false)
+    let lookback_field = trend_field(value, "default_cuped_lookback_days")
+    let lookback = if lookback_field.is_null() { "null" } else { lookback_field.encode() }
+    let mde_field = trend_field(value, "default_minimum_detectable_effect")
+    let mde = if mde_field.is_null() { "null" } else { mde_field.encode() }
+    let sequential = std.json.encode(trend_field(value, "default_sequential_testing_enabled").as_bool() ?? false)
+    let tuning_field = trend_field(value, "default_sequential_tuning_parameter")
+    let tuning = if tuning_field.is_null() { "null" } else { tuning_field.encode() }
+    let repo = trend_field(value, "flag_cleanup_repository").encode()
+    "{\"experiment_recalculation_times\":$recalc,\"default_experiment_confidence_level\":$confidence_json,\"default_experiment_stats_method\":$method,\"experiment_precomputation_enabled\":$precomputed,\"default_only_count_matured_users\":$matured,\"default_cuped_enabled\":$cuped,\"default_cuped_lookback_days\":$lookback,\"default_minimum_detectable_effect\":$mde,\"default_sequential_testing_enabled\":$sequential,\"default_sequential_tuning_parameter\":$tuning,\"flag_cleanup_repository\":$repo}"
+}
+
+// DRF IntegerField: a JSON number or numeric string, integral and in range.
+// Outer None is invalid; inner None is an explicit null (clearing the field).
+priv fn experiment_team_config_int(value: std.json.Value, low: u64, high: u64) -> Option<Option<u64>> {
+    if value.is_null() { return .Some(.None) }
+    let n = value.as_f64() ?? (std.num.parse_f64((value.as_str() ?? "").trim()) ?? return .None)
+    if !std.f64.is_finite(n) || n != std.f64.round(n) || n < low.to_f64() || n > high.to_f64() { return .None }
+    .Some(.Some(n.to_u64()))
+}
+
+// DRF DecimalField(max_digits=3, decimal_places=2, 0.01..0.99): returns cents.
+priv fn experiment_team_config_confidence(value: std.json.Value) -> Option<Option<u64>> {
+    if value.is_null() { return .Some(.None) }
+    let n = value.as_f64() ?? (std.num.parse_f64((value.as_str() ?? "").trim()) ?? return .None)
+    let scaled = n * 100.0
+    let cents = std.f64.round(scaled)
+    if !std.f64.is_finite(n) || std.f64.abs(scaled - cents) > 0.000001 || cents < 1.0 || cents > 99.0 { return .None }
+    .Some(.Some(cents.to_u64()))
+}
+
+// validate_recalculation_times (team_experiments_config.py:16-39): non-empty,
+// at most 2 (enums.py:9), on-the-hour HH:00:00, distinct hours at least 6
+// (enums.py:11) hours apart on the circular clock.
+priv fn experiment_recalculation_hour(entry: str) -> Option<u64> {
+    if entry.len() != 8 || entry[2..3] != ":" || entry[3..8] != "00:00" { return .None }
+    let hour = std.num.parse_u64(entry[0..2]) ?? return .None
+    if hour > 23 { return .None }
+    .Some(hour)
+}
+
+priv fn experiment_recalculation_times(value: std.json.Value) -> Option<Option<Vec<str>>> {
+    if value.is_null() { return .Some(.None) }
+    if !value.is_array() || value.len() == 0 || value.len() > 2 { return .None }
+    let times: Vec<str> = []
+    let hours: Vec<u64> = []
+    for i in 0..value.len() {
+        let entry = value.at(i) ?? return .None
+        let text = entry.as_str() ?? return .None
+        let hour = experiment_recalculation_hour(text) ?? return .None
+        if hours.contains(hour) { return .None }
+        for other in hours.clone() {
+            let gap = if hour >= other { hour - other } else { other - hour }
+            let circular = if gap > 12 { 24 - gap } else { gap }
+            if circular < 6 { return .None }
+        }
+        hours.push(hour)
+        times.push(text.clone())
+    }
+    .Some(.Some(times))
+}
+
+priv fn experiment_ascii_lower(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c >= 65 && c <= 90 { std.text.push_char(mut out, std.text.Char(c + 32)) } else { std.text.push_char(mut out, std.text.Char(c)) }
+    }
+    out
+}
+
+// _connected_cleanup_repository format half (facade/api.py:779-798): exactly
+// organization/repository, stored lowercased. The GitHub-installation check
+// needs an integration Blood does not have, so it is not reproduced here.
+priv fn experiment_team_config_repository(value: std.json.Value) -> Option<Option<str>> {
+    if value.is_null() { return .Some(.None) }
+    let raw = value.as_str() ?? return .None
+    let text = raw.trim()
+    if text.is_empty() { return .Some(.None) }
+    let chars: u64 = 0
+    for _c in text.chars() { chars += 1 }
+    if chars > 255 { return .None }
+    let parts = text.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
+    .Some(.Some(experiment_ascii_lower(text)))
+}
+
+priv fn experiment_team_config_error_message(field: str) -> str {
+    if field == "experiment_recalculation_times" { return "Recalculation times must be on the hour, in HH:00:00 format (UTC), at most 2 entries at least 6 hours apart." }
+    if field == "default_experiment_confidence_level" { return "Ensure this value is greater than or equal to 0.01 and less than or equal to 0.99." }
+    if field == "default_experiment_stats_method" { return "Must be one of: bayesian, frequentist." }
+    if field == "default_cuped_lookback_days" { return "Ensure this value is between 1 and 30." }
+    if field == "default_minimum_detectable_effect" { return "Ensure this value is between 1 and 100." }
+    if field == "default_sequential_tuning_parameter" { return "Ensure this value is between 1 and 1000000000." }
+    if field == "flag_cleanup_repository" { return "Repository must be in the format organization/repository." }
+    "Must be a boolean."
+}
+
+// Partial-update validation in serializer field order, so a rejected request
+// names its first invalid field (integration_config.py:367-374). Returns
+// (error field, normalized JSON holding only the fields to apply); the error
+// field is "" on success. Bounds reject here rather than clamp: the [1,30]
+// lookback clamp of experiment_cuped_lookback is read-side resolution only.
+priv fn experiment_team_config_validate(input: std.json.Value) -> (str, str) {
+    if !input.is_object() { return ("detail", "") }
+    let fields = ""
+    if input.get_view("experiment_recalculation_times") is .Some(_) {
+        let times = experiment_recalculation_times(trend_field(input, "experiment_recalculation_times")) ?? return ("experiment_recalculation_times", "")
+        if !fields.is_empty() { fields.push(",") }
+        let encoded = if times is .Some(list) { std.json.encode(list.clone()) } else { "null" }
+        fields.push("\"experiment_recalculation_times\":$encoded")
+    }
+    if input.get_view("default_experiment_confidence_level") is .Some(_) {
+        let cents = experiment_team_config_confidence(trend_field(input, "default_experiment_confidence_level")) ?? return ("default_experiment_confidence_level", "")
+        if !fields.is_empty() { fields.push(",") }
+        let encoded = if cents is .Some(c) { std.json.encode(experiment_confidence_text(c)) } else { "null" }
+        fields.push("\"default_experiment_confidence_level\":$encoded")
+    }
+    if input.get_view("default_experiment_stats_method") is .Some(_) {
+        let method = trend_field(input, "default_experiment_stats_method")
+        let encoded = if method.is_null() { "null" }
+            else if method.as_str() is .Some(m) && (m == "" || m == "bayesian" || m == "frequentist") { std.json.encode(m.clone()) }
+            else { return ("default_experiment_stats_method", "") }
+        if !fields.is_empty() { fields.push(",") }
+        fields.push("\"default_experiment_stats_method\":$encoded")
+    }
+    if input.get_view("default_only_count_matured_users") is .Some(_) {
+        let flag = trend_field(input, "default_only_count_matured_users").as_bool() ?? return ("default_only_count_matured_users", "")
+        if !fields.is_empty() { fields.push(",") }
+        fields.push("\"default_only_count_matured_users\":${std.json.encode(flag)}")
+    }
+    if input.get_view("default_cuped_enabled") is .Some(_) {
+        let flag = trend_field(input, "default_cuped_enabled").as_bool() ?? return ("default_cuped_enabled", "")
+        if !fields.is_empty() { fields.push(",") }
+        fields.push("\"default_cuped_enabled\":${std.json.encode(flag)}")
+    }
+    if input.get_view("default_cuped_lookback_days") is .Some(_) {
+        let days = experiment_team_config_int(trend_field(input, "default_cuped_lookback_days"), 1, 30) ?? return ("default_cuped_lookback_days", "")
+        if !fields.is_empty() { fields.push(",") }
+        let encoded = if days is .Some(n) { "$n" } else { "null" }
+        fields.push("\"default_cuped_lookback_days\":$encoded")
+    }
+    if input.get_view("default_minimum_detectable_effect") is .Some(_) {
+        let mde = experiment_team_config_int(trend_field(input, "default_minimum_detectable_effect"), 1, 100) ?? return ("default_minimum_detectable_effect", "")
+        if !fields.is_empty() { fields.push(",") }
+        let encoded = if mde is .Some(n) { "$n" } else { "null" }
+        fields.push("\"default_minimum_detectable_effect\":$encoded")
+    }
+    if input.get_view("default_sequential_testing_enabled") is .Some(_) {
+        let flag = trend_field(input, "default_sequential_testing_enabled").as_bool() ?? return ("default_sequential_testing_enabled", "")
+        if !fields.is_empty() { fields.push(",") }
+        fields.push("\"default_sequential_testing_enabled\":${std.json.encode(flag)}")
+    }
+    if input.get_view("default_sequential_tuning_parameter") is .Some(_) {
+        let tuning = experiment_team_config_int(trend_field(input, "default_sequential_tuning_parameter"), 1, 1000000000) ?? return ("default_sequential_tuning_parameter", "")
+        if !fields.is_empty() { fields.push(",") }
+        let encoded = if tuning is .Some(n) { "$n" } else { "null" }
+        fields.push("\"default_sequential_tuning_parameter\":$encoded")
+    }
+    if input.get_view("flag_cleanup_repository") is .Some(_) {
+        let repo = experiment_team_config_repository(trend_field(input, "flag_cleanup_repository")) ?? return ("flag_cleanup_repository", "")
+        if !fields.is_empty() { fields.push(",") }
+        let encoded = if repo is .Some(r) { std.json.encode(r.clone()) } else { "null" }
+        fields.push("\"flag_cleanup_repository\":$encoded")
+    }
+    ("", "{$fields}")
+}
+
+priv fn experiment_team_config_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    if req.method == "GET" {
+        let row = pg_experiment_team_config_value(server.pg, server.instance.team)?
+        return pg_response(200, experiment_team_config_body(row))
+    }
+    if req.method != "PATCH" && req.method != "POST" { return pg_response(405, r#"{"detail":"Method not allowed."}"#) }
+    // Seed before validating: upstream creates the row on a rejected PATCH too.
+    let _seed = pg_experiment_team_config_value(server.pg, server.instance.team)?
+    let data = if req.body.is_empty() { "{}" } else { req.body.clone() }
+    let input = std.json.Value.parse(data) ?? return pg_response(400, r#"{"detail":"Invalid JSON.","attr":null}"#)
+    if !input.is_object() || data.contains("\\u0000") { return pg_response(400, r#"{"detail":"Expected a JSON object.","attr":null}"#) }
+    let (error, normalized) = experiment_team_config_validate(input)
+    if !error.is_empty() {
+        let detail = std.json.encode(experiment_team_config_error_message(error))
+        let attr = std.json.encode(error.clone())
+        return pg_response(400, "{\"detail\":$detail,\"attr\":$attr}")
+    }
+    let _ = pg_query(server.pg, """
+        UPDATE dashhog.experiment_team_config c SET
+        experiment_recalculation_times=CASE WHEN $$2::jsonb ? 'experiment_recalculation_times' THEN $$2::jsonb->'experiment_recalculation_times' ELSE c.experiment_recalculation_times END,
+        default_experiment_confidence_level=CASE WHEN $$2::jsonb ? 'default_experiment_confidence_level' THEN ($$2::jsonb->>'default_experiment_confidence_level')::numeric ELSE c.default_experiment_confidence_level END,
+        default_experiment_stats_method=CASE WHEN $$2::jsonb ? 'default_experiment_stats_method' THEN $$2::jsonb->>'default_experiment_stats_method' ELSE c.default_experiment_stats_method END,
+        default_only_count_matured_users=CASE WHEN $$2::jsonb ? 'default_only_count_matured_users' THEN ($$2::jsonb->>'default_only_count_matured_users')::boolean ELSE c.default_only_count_matured_users END,
+        cuped_enabled=CASE WHEN $$2::jsonb ? 'default_cuped_enabled' THEN ($$2::jsonb->>'default_cuped_enabled')::boolean ELSE c.cuped_enabled END,
+        cuped_lookback_days=CASE WHEN $$2::jsonb ? 'default_cuped_lookback_days' THEN ($$2::jsonb->>'default_cuped_lookback_days')::smallint ELSE c.cuped_lookback_days END,
+        default_minimum_detectable_effect=CASE WHEN $$2::jsonb ? 'default_minimum_detectable_effect' THEN ($$2::jsonb->>'default_minimum_detectable_effect')::smallint ELSE c.default_minimum_detectable_effect END,
+        sequential=CASE WHEN $$2::jsonb ? 'default_sequential_testing_enabled' OR $$2::jsonb ? 'default_sequential_tuning_parameter' THEN jsonb_build_object('sequential_testing_enabled',CASE WHEN $$2::jsonb ? 'default_sequential_testing_enabled' THEN ($$2::jsonb->>'default_sequential_testing_enabled')::boolean ELSE coalesce((c.sequential->>'sequential_testing_enabled')::boolean,false) END,'sequential_tuning_parameter',CASE WHEN $$2::jsonb ? 'default_sequential_tuning_parameter' THEN $$2::jsonb->'default_sequential_tuning_parameter' ELSE coalesce(c.sequential->'sequential_tuning_parameter','null'::jsonb) END) ELSE c.sequential END,
+        flag_cleanup_repository=CASE WHEN $$2::jsonb ? 'flag_cleanup_repository' THEN $$2::jsonb->>'flag_cleanup_repository' ELSE c.flag_cleanup_repository END,
+        updated_at=now()
+        WHERE c.team_id=(SELECT t.id FROM dashhog.posthog_team t WHERE t.uuid=$$1)
+    """, [server.instance.team.clone(), normalized])?
+    let row = pg_experiment_team_config_value(server.pg, server.instance.team)?
+    pg_response(200, experiment_team_config_body(row))
 }
 
 priv fn experiment_variant_keys(doc: std.json.Value) -> Vec<str> {
@@ -1217,4 +1501,105 @@ test "PostHog experiment sequential team defaults apply only when the experiment
     let migrations = team_config_migrations()
     assert migrations.contains("experiment_team_config") && migrations.contains("cuped_enabled")
         && migrations.contains("cuped_lookback_days") && migrations.contains("sequential")
+}
+
+// posthog/api/test/test_project.py::test_experiments_config_action_available_on_projects
+// (1912-1915): a GET answers every serializer field, stats method included.
+test "PostHog experiments_config GET body matches the upstream serializer shape" {
+    let fresh = std.json.Value.parse(r#"{"experiment_recalculation_times":null,"default_experiment_confidence_level":null,"default_experiment_stats_method":"bayesian","experiment_precomputation_enabled":false,"default_only_count_matured_users":false,"default_cuped_enabled":false,"default_cuped_lookback_days":null,"default_minimum_detectable_effect":null,"default_sequential_testing_enabled":false,"default_sequential_tuning_parameter":null,"flag_cleanup_repository":null}"#)?
+    let body = experiment_team_config_body(fresh)
+    assert body.contains("\"default_experiment_stats_method\":\"bayesian\"")
+    assert body.contains("\"experiment_precomputation_enabled\":false")
+    assert body.contains("\"default_cuped_enabled\":false")
+    assert body.contains("\"default_cuped_lookback_days\":null")
+    assert body.contains("\"default_sequential_tuning_parameter\":null")
+    assert body.contains("\"experiment_recalculation_times\":null")
+    let stored = std.json.Value.parse(r#"{"experiment_recalculation_times":["02:00:00"],"default_experiment_confidence_level":0.9,"default_experiment_stats_method":"frequentist","experiment_precomputation_enabled":true,"default_only_count_matured_users":true,"default_cuped_enabled":true,"default_cuped_lookback_days":7,"default_minimum_detectable_effect":5,"default_sequential_testing_enabled":true,"default_sequential_tuning_parameter":5000,"flag_cleanup_repository":"acme/web"}"#)?
+    let stored_body = experiment_team_config_body(stored)
+    // DecimalField output: "0.90" (test_project.py:2035), not a JSON number.
+    assert stored_body.contains("\"default_experiment_confidence_level\":\"0.90\"")
+    assert stored_body.contains("\"default_cuped_lookback_days\":7")
+    assert stored_body.contains("\"default_sequential_tuning_parameter\":5000")
+    assert stored_body.contains("\"experiment_recalculation_times\":[\"02:00:00\"]")
+}
+
+// test_project.py::test_experiments_config_ignores_precomputation_toggle
+// (1917-1929): the read-only field is dropped from the write, not stored.
+test "PostHog experiments_config PATCH ignores the precomputation toggle" {
+    let (error, normalized) = experiment_team_config_validate(std.json.Value.parse(r#"{"experiment_precomputation_enabled":true,"default_cuped_enabled":true}"#)?)
+    assert error.is_empty()
+    assert normalized.contains("\"default_cuped_enabled\":true")
+    assert !normalized.contains("experiment_precomputation_enabled")
+}
+
+// test_project.py::test_experiments_config_recalculation_times_write_and_clear
+// (1965-1994) and ::test_experiments_config_rejects_invalid_recalculation_times
+// (1996-2014, cases 1998-2005).
+test "PostHog experiments_config recalculation times write, clear and reject" {
+    let (write_error, written) = experiment_team_config_validate(std.json.Value.parse(r#"{"experiment_recalculation_times":["14:00:00","02:00:00"]}"#)?)
+    assert write_error.is_empty() && written.contains("[\"14:00:00\",\"02:00:00\"]")
+    let (clear_error, cleared) = experiment_team_config_validate(std.json.Value.parse(r#"{"experiment_recalculation_times":null}"#)?)
+    assert clear_error.is_empty() && cleared.contains("\"experiment_recalculation_times\":null")
+    // The retired singular field is ignored, not rejected (1976-1986).
+    let (legacy_error, legacy) = experiment_team_config_validate(std.json.Value.parse(r#"{"experiment_recalculation_time":"08:00:00"}"#)?)
+    assert legacy_error.is_empty() && legacy == "{}"
+    for bad in [r#"["08:30:00"]"#, r#"["8am"]"#, r#"["24:00:00"]"#, r#"["02:00:00","10:00:00","18:00:00"]"#,
+                r#"["02:00:00","02:00:00"]"#, r#"["08:00:00","09:00:00"]"#, r#"["23:00:00","01:00:00"]"#, r#"[]"#] {
+        let (error, _) = experiment_team_config_validate(std.json.Value.parse("{\"experiment_recalculation_times\":$bad}")?)
+        assert error == "experiment_recalculation_times"
+    }
+}
+
+// test_project.py::test_experiments_config_confidence_level_must_be_between_zero_and_one
+// (2016-2035): 0 and 1 are outside the stored range, 0.9 serializes as "0.90".
+test "PostHog experiments_config confidence level bounds" {
+    for bad in ["0", "1", "1.5", "-0.5", "0.901"] {
+        let (error, _) = experiment_team_config_validate(std.json.Value.parse("{\"default_experiment_confidence_level\":$bad}")?)
+        assert error == "default_experiment_confidence_level"
+    }
+    let (ok_error, ok) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_experiment_confidence_level":0.9}"#)?)
+    assert ok_error.is_empty() && ok.contains("\"default_experiment_confidence_level\":\"0.90\"")
+    let (null_error, null_ok) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_experiment_confidence_level":null}"#)?)
+    assert null_error.is_empty() && null_ok.contains("\"default_experiment_confidence_level\":null")
+}
+
+// Serializer bounds (integration_config.py:314-354): lookback 1-30, MDE 1-100,
+// tuning 1-1e9 reject out-of-range writes (no clamping on the write path),
+// booleans must be JSON booleans, and null clears only the nullable fields.
+test "PostHog experiments_config CUPED and sequential defaults validate" {
+    let (lookback_error, _) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_cuped_lookback_days":31}"#)?)
+    assert lookback_error == "default_cuped_lookback_days"
+    let (lookback_zero_error, _) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_cuped_lookback_days":0}"#)?)
+    assert lookback_zero_error == "default_cuped_lookback_days"
+    let (lookback_ok_error, lookback_ok) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_cuped_lookback_days":30,"default_cuped_enabled":true}"#)?)
+    assert lookback_ok_error.is_empty() && lookback_ok.contains("\"default_cuped_lookback_days\":30")
+    let (lookback_null_error, lookback_null) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_cuped_lookback_days":null}"#)?)
+    assert lookback_null_error.is_empty() && lookback_null.contains("\"default_cuped_lookback_days\":null")
+    let (bool_error, _) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_cuped_enabled":"yes"}"#)?)
+    assert bool_error == "default_cuped_enabled"
+    let (bool_null_error, _) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_sequential_testing_enabled":null}"#)?)
+    assert bool_null_error == "default_sequential_testing_enabled"
+    let (tuning_error, _) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_sequential_tuning_parameter":0}"#)?)
+    assert tuning_error == "default_sequential_tuning_parameter"
+    let (tuning_high_error, _) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_sequential_tuning_parameter":1000000001}"#)?)
+    assert tuning_high_error == "default_sequential_tuning_parameter"
+    let (tuning_ok_error, tuning_ok) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_sequential_tuning_parameter":1000000000,"default_sequential_testing_enabled":true}"#)?)
+    assert tuning_ok_error.is_empty() && tuning_ok.contains("\"default_sequential_tuning_parameter\":1000000000")
+    let (mde_error, _) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_minimum_detectable_effect":101}"#)?)
+    assert mde_error == "default_minimum_detectable_effect"
+    let (method_error, _) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_experiment_stats_method":"bogus"}"#)?)
+    assert method_error == "default_experiment_stats_method"
+    let (method_ok_error, method_ok) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_experiment_stats_method":"frequentist"}"#)?)
+    assert method_ok_error.is_empty() && method_ok.contains("\"default_experiment_stats_method\":\"frequentist\"")
+    let (repo_error, _) = experiment_team_config_validate(std.json.Value.parse(r#"{"flag_cleanup_repository":"noslash"}"#)?)
+    assert repo_error == "flag_cleanup_repository"
+    let (repo_ok_error, repo_ok) = experiment_team_config_validate(std.json.Value.parse(r#"{"flag_cleanup_repository":"Acme/Web"}"#)?)
+    assert repo_ok_error.is_empty() && repo_ok.contains("\"flag_cleanup_repository\":\"acme/web\"")
+    // First invalid field in serializer order wins (integration_config.py:367-374).
+    let (first_error, _) = experiment_team_config_validate(std.json.Value.parse(r#"{"default_cuped_lookback_days":31,"experiment_recalculation_times":[]}"#)?)
+    assert first_error == "experiment_recalculation_times"
+    // Store shape keeps the reader's keys: cuped columns plus sequential jsonb.
+    let migrations = team_config_migrations()
+    assert migrations.contains("default_experiment_stats_method") && migrations.contains("experiment_recalculation_times")
+        && migrations.contains("ADD COLUMN IF NOT EXISTS")
 }
