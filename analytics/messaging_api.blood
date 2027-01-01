@@ -1,0 +1,451 @@
+namespace dashhog
+
+// Messaging templates parity-v1 CRUD.
+// Upstream (pin in verify/posthog.rev):
+// - Route registration: products/messaging/backend/routes.py:41
+//   routers.projects.register(r"messaging_templates", MessageTemplatesViewSet,
+//   "project_messaging_templates", ["team_id"]) -> /api/projects/{team_id}/messaging_templates/
+//   (projects router also serves the environments alias; tests use both paths).
+// - ViewSet: products/messaging/backend/presentation/views/message_templates.py:1554
+//   MessageTemplatesViewSet(ModelViewSet + TeamAndOrgViewSetMixin + ForbidDestroyModel).
+//   List filters/pagination at :1620, retrieve :1641, create (201) :1644, update :1670.
+//   Sub-actions design (PATCH :1741), send (POST :1807) and make_transactional
+//   (POST :1840) are real upstream routes but OUT of scope here (sending/webhooks):
+//   they return 405 and are recorded as gaps in verify/messaging.py.
+// - Hard DELETE is forbidden (posthog/api/forbid_destroy_model.py: destroy -> 405);
+//   removal is soft-delete via PATCH {"deleted": true}.
+// - Serializer: MessageTemplateSerializer (message_templates.py, class after
+//   EmailTemplateSerializer); fields id/name/description/tags/created_at/updated_at/
+//   content/created_by/type/message_category/deleted/sensitive/
+//   click_tracking_enabled/transactional_hog_flow_id/draft_content/has_draft.
+//   name required max_length=400; type in {"email","push",""}; tags max 10 items,
+//   each tagified (strip+lowercase, posthog/models/tag.py:11) max 255 chars after
+//   tagify; content.templating must be "liquid"; email content needs a subject
+//   unless the type is not email and no subject key is sent; push content needs
+//   title+body for push templates; message_category must be a UUID of the team
+//   (existence check deferred: messaging_categories is a sibling vertical).
+// - Model: products/messaging/backend/models/message_template.py MessageTemplate
+//   (UUIDTModel id, team FK, name, description, content JSON, draft_content JSON,
+//   type default "email", deleted soft-delete flag, sensitive,
+//   click_tracking_enabled nullable, transactional_hog_flow_id nullable).
+// - List semantics: products/messaging/backend/services/message_templates.py
+//   team_templates(): team-scoped, deleted=False, order_by("-created_at","-pk"),
+//   filters transactional/created_by/tags/search (name, description or tag).
+//   basic=true swaps in MessageTemplateBasicSerializer (no content/draft_content).
+// - Update semantics (facade/templates.py + services update_template/save_draft):
+//   content is replaced wholesale and clears draft_content; a draft_content-only
+//   update saves only the draft; a tags-only update writes no row save (updated_at
+//   unchanged); flipping sensitive without sending click_tracking_enabled resets
+//   it to null.
+// Divergences (parity-v1): design/send/make_transactional actions -> 405; email
+// sender integrationId existence and category existence are not enforced;
+// created_by.type is always "human" and role_at_organization/hedgehog_config are
+// null (DashHog posthog_user has no such columns); tags are stored on the row
+// (upstream: shared project Tag rows); OPTIONS/HEAD metadata -> 405; exact DRF
+// per-field error text is replaced by a generic 400 detail body.
+
+// @migrate
+priv fn messaging_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_messagetemplate (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            name varchar(400) NOT NULL,
+            description text NOT NULL DEFAULT '',
+            content jsonb NOT NULL DEFAULT '{}',
+            draft_content jsonb,
+            type varchar(24) NOT NULL DEFAULT 'email',
+            message_category uuid,
+            created_by_id bigint REFERENCES posthog_user ON DELETE SET NULL,
+            deleted boolean NOT NULL DEFAULT false,
+            transactional_hog_flow_id uuid,
+            sensitive boolean NOT NULL DEFAULT false,
+            click_tracking_enabled boolean,
+            tags jsonb NOT NULL DEFAULT '[]',
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE INDEX IF NOT EXISTS posthog_messagetemplate_team_idx
+            ON posthog_messagetemplate(team_id, created_at DESC, id DESC);
+        COMMIT;
+    """, [])?
+}
+
+priv fn messaging_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _c in text.chars() { n += 1 }
+    n
+}
+
+priv fn messaging_has(body: std.json.Value, key: str) -> bool {
+    body.get_view(key) is .Some(_)
+}
+
+// True when the only writable field sent is `keep` (read-only fields are ignored,
+// matching DRF validated_data key checks in MessageTemplatesViewSet.update).
+priv fn messaging_only(body: std.json.Value, keep: str) -> bool {
+    for k in ["name", "description", "tags", "content", "type", "message_category", "deleted", "sensitive", "click_tracking_enabled", "draft_content"] {
+        if k != keep && messaging_has(body, k) { return false }
+    }
+    true
+}
+
+// Validated tags normalized the way set_tags_on_object stores them: tagify
+// (strip + lowercase), deduplicated and sorted. None means invalid input.
+priv fn messaging_tags_json(body: std.json.Value) -> Option<str> {
+    let raw = trend_field(body, "tags")
+    if !raw.is_array() || raw.len() > 10 { return .None }
+    let tags: Vec<str> = []
+    for i in 0..raw.len() {
+        let item = raw.at(i) ?? return .None
+        let text = item.as_str() ?? return .None
+        let tag = std.text.lower(text.trim())
+        if messaging_chars(tag) > 255 { return .None }
+        if !tags.contains(tag) { tags.push(tag) }
+    }
+    tags.sort()
+    .Some(std.json.encode(tags))
+}
+
+// Content shape checks from MessageTemplateSerializer.validate, minus the
+// sender-integration and design-rendering checks. `draft` skips the
+// subject/title requirements, which only apply to published content.
+priv fn messaging_content_ok(content: std.json.Value, template_type: str, draft: bool) -> bool {
+    if !content.is_object() { return false }
+    if messaging_has(content, "templating") {
+        let t = trend_field(content, "templating")
+        if !t.is_str() || field(content, "templating") != "liquid" { return false }
+    }
+    let email = trend_field(content, "email")
+    if !email.is_null() {
+        if !email.is_object() { return false }
+        for k in ["subject", "text", "preheader", "html", "replyTo"] {
+            if messaging_has(email, k) && !trend_field(email, k).is_str() { return false }
+        }
+        if !draft {
+            let subject = trend_field(email, "subject")
+            let needed = template_type == "email" || messaging_has(email, "subject")
+            if needed && (!subject.is_str() || field(email, "subject").trim().is_empty()) { return false }
+        }
+    }
+    let push = trend_field(content, "push")
+    if !push.is_null() {
+        if !push.is_object() { return false }
+        for k in ["title", "body", "image", "link"] {
+            if messaging_has(push, k) && !trend_field(push, k).is_str() { return false }
+        }
+        if messaging_has(push, "channels") {
+            let channels = trend_field(push, "channels")
+            if !channels.is_array() { return false }
+            for i in 0..channels.len() {
+                let channel = channels.at(i) ?? return false
+                if !channel.is_number() { return false }
+            }
+        }
+        if !draft && template_type == "push" {
+            for k in ["title", "body"] {
+                let present = push.get_view(k)
+                if present is .None || field(push, k).trim().is_empty() { return false }
+            }
+        }
+    }
+    true
+}
+
+// SQL expression normalizing a bound jsonb content parameter: templating is
+// always "liquid" on read (serializer default), a null push key is dropped,
+// and a legacy email "from" (non-object, or an object without integrationId)
+// is stripped, mirroring _without_legacy_sender at read time.
+priv fn messaging_norm_content(param: str) -> str {
+    let c = "$param::jsonb"
+    "CASE WHEN jsonb_typeof($c)<>'object' THEN '{}'::jsonb ELSE jsonb_build_object('templating','liquid')||($c-'templating'-'push')||CASE WHEN $c->'push' IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('push',$c->'push') END||CASE WHEN $c->'email' IS NULL THEN '{}'::jsonb WHEN jsonb_typeof($c->'email')='object' AND NOT (jsonb_typeof($c#>'{email,from}')='object' AND coalesce($c#>>'{email,from,integrationId}','')<>'') THEN jsonb_build_object('email',($c->'email')-'from') ELSE jsonb_build_object('email',$c->'email') END END"
+}
+
+priv fn messaging_norm_draft(param: str) -> str {
+    let norm = messaging_norm_content(param)
+    "CASE WHEN nullif($param::jsonb,'null') IS NULL THEN NULL ELSE $norm END"
+}
+
+priv fn messaging_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+// @route
+priv fn messaging_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len() < 5 || parts[1] != "api" || (parts[2] != "projects" && parts[2] != "environments") || parts[3] != "1" || parts[4] != "messaging_templates" { return .None }
+    let missing = pg_response(404, r#"{"detail":"Not found."}"#)
+    let bad = pg_response(400, r#"{"detail":"Invalid request."}"#)
+    let method = req.method
+    let method_not_allowed = pg_response(405, "{\"detail\":\"Method \\\"${std.text.lower(method)}\\\" not allowed.\"}")
+    if parts.len() > 7 { return missing }
+    if parts.len() == 7 { return method_not_allowed }
+    let pk = if parts.len() == 6 { parts[5].clone() } else { "" }
+    let uuid = if pk.is_empty() { "" } else {
+        let parsed = std.Uuid.parse(pk) ?? return missing
+        parsed.text()
+    }
+    // DELETE is forbidden upstream (ForbidDestroyModel); soft-delete via PATCH.
+    if method == "DELETE" && !uuid.is_empty() { return method_not_allowed }
+    let team = "${server.team_id}"
+    let doc = """
+        jsonb_build_object('id',t.id,'name',t.name,'description',t.description,'tags',t.tags,
+            'created_at',to_char(t.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SSZ'),
+            'updated_at',to_char(t.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SSZ'),
+            'content',t.content,
+            'created_by',CASE WHEN u.id IS NULL THEN 'null'::jsonb ELSE jsonb_build_object('id',u.id,'uuid',u.uuid,'distinct_id',u.distinct_id,'type','human','first_name',u.first_name,'last_name',u.last_name,'email',u.email,'is_email_verified',u.is_email_verified,'hedgehog_config',null,'role_at_organization',null) END,
+            'type',t.type,'message_category',t.message_category,'deleted',t.deleted,'sensitive',t.sensitive,
+            'click_tracking_enabled',t.click_tracking_enabled,'transactional_hog_flow_id',t.transactional_hog_flow_id,
+            'draft_content',t.draft_content,'has_draft',t.draft_content IS NOT NULL)
+    """
+    let parse_body = std.json.Value.parse(req.body) ?? .Null
+    if (method == "POST" || method == "PUT" || method == "PATCH") && (!parse_body.is_object() || req.body.contains("\u{0}")) {
+        if parts.len() == 6 && method == "POST" { return method_not_allowed }
+        return bad
+    }
+    let body = parse_body
+
+    if method == "GET" && uuid.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query, "limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query, "offset")) ?? 0
+        if limit == 0 || limit > 2147483647 || offset > 2147483647 { return bad }
+        let transactional_raw = std.text.lower(pg_filter(req.query, "transactional"))
+        let transactional = if transactional_raw.is_empty() { "all" }
+            else if transactional_raw == "true" || transactional_raw == "1" { "true" }
+            else if transactional_raw == "false" || transactional_raw == "0" { "false" }
+            else { return bad }
+        let basic_raw = std.text.lower(pg_filter(req.query, "basic"))
+        let basic = if basic_raw == "true" || basic_raw == "1" { true }
+            else if basic_raw.is_empty() || basic_raw == "false" || basic_raw == "0" { false }
+            else { return bad }
+        let search = pg_filter(req.query, "search")
+        if messaging_chars(search) > 400 { return bad }
+        let created_by = pg_filter(req.query, "created_by")
+        if !created_by.is_empty() && (std.text.parse_u64(created_by) ?? 0) == 0 && created_by != "0" { return bad }
+        let tag_filter: Vec<str> = []
+        for pair in req.query.split("&") {
+            if pair.starts_with("tags=") {
+                let value = ""
+                std.enc.push_percent_decode(mut value, pair[5..].clone().replace("+", " ")) ?? return bad
+                if !value.is_empty() {
+                    let tag = std.text.lower(value.trim())
+                    if !tag_filter.contains(tag) { tag_filter.push(tag) }
+                }
+            }
+        }
+        if tag_filter.len() > 500 { return bad }
+        let url = "/api/${parts[2]}/${server.team_id}/messaging_templates/?"
+        for pair in req.query.split("&") {
+            if !pair.is_empty() && !pair.starts_with("offset=") && !pair.starts_with("limit=") { url.push("$pair&") }
+        }
+        url.push("limit=$limit&offset=")
+        let row = pg_query(server.pg, """
+            WITH matched AS (
+                SELECT t.* FROM dashhog.posthog_messagetemplate t
+                WHERE t.team_id=$$1::bigint AND NOT t.deleted
+                  AND ($$2='all' OR ($$2='true' AND t.transactional_hog_flow_id IS NOT NULL) OR ($$2='false' AND t.transactional_hog_flow_id IS NULL))
+                  AND ($$4='' OR t.created_by_id=$$4::bigint)
+                  AND ($$5='' OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(t.tags) e WHERE e=ANY(string_to_array($$5,','))))
+                  AND ($$3='' OR strpos(lower(t.name),lower($$3))>0 OR strpos(lower(t.description),lower($$3))>0
+                      OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(t.tags) e WHERE strpos(lower(e),lower($$3))>0))
+            ), page AS (
+                SELECT * FROM matched ORDER BY created_at DESC, id DESC LIMIT $$7::bigint OFFSET $$8::bigint
+            )
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM matched),
+                'next',CASE WHEN (SELECT count(*) FROM matched)>$$7::bigint+$$8::bigint THEN $$9||($$7::bigint+$$8::bigint)::text END,
+                'previous',CASE WHEN $$8::bigint>0 THEN $$9||greatest($$8::bigint-$$7::bigint,0)::text END,
+                'results',coalesce((SELECT jsonb_agg(CASE WHEN $$6::boolean THEN ($doc)-'content'-'draft_content' ELSE ($doc) END ORDER BY t.created_at DESC, t.id DESC)
+                    FROM page t LEFT JOIN dashhog.posthog_user u ON u.id=t.created_by_id),'[]'))
+        """, [team.clone(), transactional, search, created_by, std.text.join(tag_filter, ","), messaging_bool_text(basic), "$limit", "$offset", url])?
+        return pg_response(200, row)
+    }
+
+    if method == "GET" && !uuid.is_empty() {
+        let row = pg_query(server.pg, """
+            SELECT $doc FROM dashhog.posthog_messagetemplate t
+            LEFT JOIN dashhog.posthog_user u ON u.id=t.created_by_id
+            WHERE t.team_id=$$1::bigint AND t.id=$$2::uuid AND NOT t.deleted
+        """, [team.clone(), uuid.clone()])?
+        if row.is_empty() { return missing }
+        return pg_response(200, row)
+    }
+
+    if method == "POST" && uuid.is_empty() {
+        let name = if messaging_has(body, "name") { field(body, "name").trim() } else { "" }
+        if name.is_empty() || messaging_chars(name) > 400 || !trend_field(body, "name").is_str() { return bad }
+        let description = if messaging_has(body, "description") {
+            if !trend_field(body, "description").is_str() { return bad }
+            field(body, "description").trim()
+        } else { "" }
+        let template_type = if messaging_has(body, "type") {
+            if !trend_field(body, "type").is_str() { return bad }
+            let value = field(body, "type")
+            if messaging_chars(value) > 24 || (value != "" && value != "email" && value != "push") { return bad }
+            value
+        } else { "email" }
+        let tags_json = if messaging_has(body, "tags") { messaging_tags_json(body) ?? return bad } else { "[]" }
+        let category = if messaging_has(body, "message_category") {
+            let value = trend_field(body, "message_category")
+            if value.is_null() { "" }
+            else if !value.is_str() { return bad }
+            else if field(body, "message_category") == "" { "" }
+            else { (std.Uuid.parse(field(body, "message_category")) ?? return bad).text() }
+        } else { "" }
+        let deleted = if messaging_has(body, "deleted") { trend_field(body, "deleted").as_bool() ?? return bad } else { false }
+        let sensitive = if messaging_has(body, "sensitive") { trend_field(body, "sensitive").as_bool() ?? return bad } else { false }
+        let click = if messaging_has(body, "click_tracking_enabled") {
+            let value = trend_field(body, "click_tracking_enabled")
+            if value.is_null() { "null" } else { messaging_bool_text(value.as_bool() ?? return bad) }
+        } else { "null" }
+        let content_json = if messaging_has(body, "content") {
+            let content = trend_field(body, "content")
+            if content.is_null() || !messaging_content_ok(content, template_type, false) { return bad }
+            content.encode()
+        } else { "{}" }
+        let draft_json = if messaging_has(body, "draft_content") {
+            let draft = trend_field(body, "draft_content")
+            if draft.is_null() { "null" }
+            else if !messaging_content_ok(draft, template_type, true) { return bad }
+            else { draft.encode() }
+        } else { "null" }
+        let content_norm = messaging_norm_content("$$4")
+        let draft_norm = messaging_norm_draft("$$5")
+        let created_id = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_messagetemplate(team_id,name,description,content,draft_content,type,message_category,created_by_id,deleted,sensitive,click_tracking_enabled,tags)
+            VALUES($$1::bigint,$$2,$$3,$content_norm,$draft_norm,$$6,nullif($$7,'')::uuid,(SELECT id FROM dashhog.posthog_user WHERE id::text=$$8),$$9::boolean,$$10::boolean,nullif($$11,'null')::boolean,$$12::jsonb)
+            RETURNING id::text
+        """, [team.clone(), name, description, content_json, draft_json, template_type, category, server.user_id.clone(), messaging_bool_text(deleted), messaging_bool_text(sensitive), click, tags_json])?
+        if created_id.is_empty() { return bad }
+        let row = pg_query(server.pg, """
+            SELECT $doc FROM dashhog.posthog_messagetemplate t
+            LEFT JOIN dashhog.posthog_user u ON u.id=t.created_by_id
+            WHERE t.team_id=$$1::bigint AND t.id=$$2::uuid
+        """, [team.clone(), created_id])?
+        return pg_response(201, row)
+    }
+
+    if (method == "PATCH" || method == "PUT") && !uuid.is_empty() {
+        let existing_raw = pg_query(server.pg, """
+            SELECT jsonb_build_object('type',type,'sensitive',sensitive)::text FROM dashhog.posthog_messagetemplate
+            WHERE team_id=$$1::bigint AND id=$$2::uuid AND NOT deleted
+        """, [team.clone(), uuid.clone()])?
+        if existing_raw.is_empty() { return missing }
+        let existing = std.json.Value.parse(existing_raw) ?? .Null
+        let stored_type = field(existing, "type")
+        let stored_sensitive = trend_field(existing, "sensitive").as_bool() ?? false
+        let has_name = messaging_has(body, "name")
+        let name = if has_name { field(body, "name").trim() } else { "" }
+        if has_name && (name.is_empty() || messaging_chars(name) > 400 || !trend_field(body, "name").is_str()) { return bad }
+        if method == "PUT" && !has_name { return bad }
+        let has_description = messaging_has(body, "description")
+        let description = if has_description {
+            if !trend_field(body, "description").is_str() { return bad }
+            field(body, "description").trim()
+        } else { "" }
+        let has_type = messaging_has(body, "type")
+        let template_type = if has_type {
+            if !trend_field(body, "type").is_str() { return bad }
+            let value = field(body, "type")
+            if messaging_chars(value) > 24 || (value != "" && value != "email" && value != "push") { return bad }
+            value
+        } else { stored_type.clone() }
+        let has_tags = messaging_has(body, "tags")
+        let tags_json = if has_tags { messaging_tags_json(body) ?? return bad } else { "[]" }
+        let has_category = messaging_has(body, "message_category")
+        let category = if has_category {
+            let value = trend_field(body, "message_category")
+            if value.is_null() { "" }
+            else if !value.is_str() { return bad }
+            else if field(body, "message_category") == "" { "" }
+            else { (std.Uuid.parse(field(body, "message_category")) ?? return bad).text() }
+        } else { "" }
+        let has_deleted = messaging_has(body, "deleted")
+        let deleted = if has_deleted { trend_field(body, "deleted").as_bool() ?? return bad } else { false }
+        let has_sensitive = messaging_has(body, "sensitive")
+        let sensitive = if has_sensitive { trend_field(body, "sensitive").as_bool() ?? return bad } else { stored_sensitive }
+        let has_click = messaging_has(body, "click_tracking_enabled")
+        let click = if has_click {
+            let value = trend_field(body, "click_tracking_enabled")
+            if value.is_null() { "null" } else { messaging_bool_text(value.as_bool() ?? return bad) }
+        } else { "null" }
+        let has_content = messaging_has(body, "content")
+        let content_json = if has_content {
+            let content = trend_field(body, "content")
+            if content.is_null() || !messaging_content_ok(content, template_type, false) { return bad }
+            content.encode()
+        } else { "{}" }
+        let has_draft = messaging_has(body, "draft_content")
+        let draft_json = if has_draft {
+            let draft = trend_field(body, "draft_content")
+            if draft.is_null() { "null" }
+            else if !messaging_content_ok(draft, template_type, true) { return bad }
+            else { draft.encode() }
+        } else { "null" }
+        let tags_only = has_tags && messaging_only(body, "tags")
+        let content_norm = messaging_norm_content("$$18")
+        let draft_norm = messaging_norm_draft("$$20")
+        let updated = pg_query(server.pg, """
+            UPDATE dashhog.posthog_messagetemplate SET
+                name=CASE WHEN $$3::boolean THEN $$4 ELSE name END,
+                description=CASE WHEN $$5::boolean THEN $$6 ELSE description END,
+                type=CASE WHEN $$7::boolean THEN $$8 ELSE type END,
+                message_category=CASE WHEN $$9::boolean THEN nullif($$10,'')::uuid ELSE message_category END,
+                deleted=CASE WHEN $$11::boolean THEN $$12::boolean ELSE deleted END,
+                sensitive=CASE WHEN $$13::boolean THEN $$14::boolean ELSE sensitive END,
+                click_tracking_enabled=CASE WHEN $$15::boolean THEN nullif($$16,'null')::boolean WHEN $$13::boolean AND $$14::boolean IS DISTINCT FROM sensitive THEN NULL ELSE click_tracking_enabled END,
+                content=CASE WHEN $$17::boolean THEN $content_norm ELSE content END,
+                draft_content=CASE WHEN $$17::boolean THEN NULL WHEN $$19::boolean THEN $draft_norm ELSE draft_content END,
+                tags=CASE WHEN $$21::boolean THEN $$22::jsonb ELSE tags END,
+                updated_at=CASE WHEN $$23::boolean THEN updated_at ELSE now() END
+            WHERE team_id=$$1::bigint AND id=$$2::uuid AND NOT deleted
+            RETURNING id::text
+        """, [team.clone(), uuid.clone(), messaging_bool_text(has_name), name.clone(), messaging_bool_text(has_description), description,
+              messaging_bool_text(has_type), template_type.clone(), messaging_bool_text(has_category), category,
+              messaging_bool_text(has_deleted), messaging_bool_text(deleted), messaging_bool_text(has_sensitive), messaging_bool_text(sensitive),
+              messaging_bool_text(has_click), click, messaging_bool_text(has_content), content_json,
+              messaging_bool_text(has_draft), draft_json, messaging_bool_text(has_tags), tags_json, messaging_bool_text(tags_only)])?
+        if updated.is_empty() { return missing }
+        let row = pg_query(server.pg, """
+            SELECT $doc FROM dashhog.posthog_messagetemplate t
+            LEFT JOIN dashhog.posthog_user u ON u.id=t.created_by_id
+            WHERE t.team_id=$$1::bigint AND t.id=$$2::uuid
+        """, [team.clone(), uuid.clone()])?
+        return pg_response(200, row)
+    }
+
+    method_not_allowed
+}
+
+test "messaging content validation mirrors serializer subject and templating rules" {
+    let email_ok = std.json.Value.parse(r#"{"templating":"liquid","email":{"subject":"Hi","text":"Body"}}"#)?
+    assert messaging_content_ok(email_ok, "email", false)
+    let no_subject = std.json.Value.parse(r#"{"email":{"html":"<p>Hi</p>"}}"#)?
+    assert !messaging_content_ok(no_subject, "email", false)
+    assert messaging_content_ok(no_subject, "email", true)
+    assert messaging_content_ok(no_subject, "push", false)
+    let hog = std.json.Value.parse(r#"{"templating":"hog","email":{"subject":"Hi"}}"#)?
+    assert !messaging_content_ok(hog, "email", false)
+    let push_missing = std.json.Value.parse(r#"{"push":{"title":"T"}}"#)?
+    assert !messaging_content_ok(push_missing, "push", false)
+    assert messaging_content_ok(push_missing, "push", true)
+    let push_ok = std.json.Value.parse(r#"{"push":{"title":"T","body":"B"}}"#)?
+    assert messaging_content_ok(push_ok, "push", false)
+}
+
+test "messaging tags are tagified, sorted and capped" {
+    let body = std.json.Value.parse(r#"{"tags":["Onboarding","growth","ONBOARDING"]}"#)?
+    assert messaging_tags_json(body) == .Some(r#"["growth","onboarding"]"#)
+    let too_many = std.json.Value.parse(r#"{"tags":["a","b","c","d","e","f","g","h","i","j","k"]}"#)?
+    assert messaging_tags_json(too_many) is .None
+    let non_string = std.json.Value.parse(r#"{"tags":[1]}"#)?
+    assert messaging_tags_json(non_string) is .None
+    let tags_only = std.json.Value.parse(r#"{"tags":["growth"]}"#)?
+    assert messaging_only(tags_only, "tags")
+    let with_name = std.json.Value.parse(r#"{"tags":["growth"],"name":"x"}"#)?
+    assert !messaging_only(with_name, "tags")
+    assert messaging_only(with_name, "name") == false
+}
