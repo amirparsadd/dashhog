@@ -54,12 +54,12 @@ def run(stack, binary):
         ]}}]
 
     first, second, third = str(uuid4()), str(uuid4()), str(uuid4())
-    capture(first, exc_value('Cannot read property  x', '../src/billing.tsx'),
+    capture(first, exc_value('Cannot read property x', '../src/billing.tsx'),
             '2024-01-01T00:00:00Z')
-    # Same fingerprint: whitespace and query-string differences normalize away.
+    # Same V2 fingerprint: path prefix and query-string differences normalize away (Cymbal V2).
     capture(second, [{'type': 'TypeError', 'value': 'Cannot read property x', 'stacktrace': {'frames': [
-        {'source': 'src/billing.tsx', 'function': ' loadBilling '},
-        {'source': './src/api.ts', 'function': 'api.get'},
+        {'source': 'src/billing.tsx', 'resolved_name': 'loadBilling'},
+        {'source': './src/api.ts', 'resolved_name': 'api.get'},
     ]}}], '2024-01-02T00:00:00Z')
     capture(third, exc_value('Different failure', '../src/other.tsx'), '2024-01-01T12:00:00Z')
     app.request('/batch/', {'api_key': app.token, 'batch': [{
@@ -69,7 +69,7 @@ def run(stack, binary):
 
     listed = app.request(base)
     check(listed['count'] == 2, f'grouped issues: {listed}')
-    check(all(len(row['fingerprint']) == 32 for row in listed['results']), f'fingerprints: {listed}')
+    check(all(len(row['fingerprint']) == 128 for row in listed['results']), f'fingerprints: {listed}')
     check(app.request(base + '?status=unresolved')['count'] == 2, 'status=unresolved filter')
     check(app.request(base + '?status=active')['count'] == 2, 'status=active alias filter')
     check(app.request(base + '?search=Different')['count'] == 1, 'search filter')
