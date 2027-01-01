@@ -1,0 +1,287 @@
+namespace dashhog
+
+// Wizard sessions, parity-v1 (stored-row CRUD/upsert only).
+// Upstream (verify/posthog.rev):
+// - products/wizard/backend/routes.py:14 registers `wizard/sessions`
+//   (projects router) -> /api/projects/{project_id}/wizard/sessions/
+// - products/wizard/backend/presentation/sessions/views.py:136-145
+//   WizardSessionViewSet: GET list/retrieve/latest/stream + POST create
+//   (upsert by session_id), methods limited to get/post/head/options,
+//   lookup_field="session_id" (string, not a numeric pk).
+// - views.py:173-200 list/retrieve; views.py:228-249 latest (204 when
+//   empty); views.py:253-293 create upsert (201 create / 200 update,
+//   403 on foreign-owned session); views.py:316-342 stream (SSE).
+// - products/wizard/backend/presentation/sessions/serializers.py:20-46
+//   list defaults limit=50 max=200; :49-58 workflow_id required for
+//   latest/stream; :61-100 pending_input incl. sensitive redaction.
+// - products/wizard/backend/facade/contracts.py:49-80 WizardSessionDTO /
+//   UpsertWizardSessionRequest field shape.
+// - products/wizard/backend/logic/sessions/lifecycle.py:101-130 upsert
+//   field replacement with event_plan/handoff_text preservation;
+//   :92-98 ownership check; :149-173 latest/list ordering
+//   (-started_at, -created_at).
+// - products/wizard/backend/models.py:27-74 WizardSession model
+//   (unique team+session_id).
+// - products/wizard/backend/logic/sessions/staleness.py:9-14 is_stale
+//   (false for completed/error, else updated_at older than 10 minutes;
+//   products/wizard/backend/logic/sessions/config.py:3).
+//
+// INTENTIONALLY OUT OF SCOPE for v1 (documented gaps):
+// - Session execution/streaming: the SSE `stream` action and Redis
+//   pubsub publish/subscribe, feature-flag killswitch
+//   (views.py:202-211,316-342), and the on-completed event-definition
+//   sync task (lifecycle.py:65-72,133-141) are NOT implemented. The
+//   `stream` path validates workflow_id then returns 204, matching
+//   upstream's WSGI branch (views.py:331-332).
+// - wizard/runs, wizard/scans, wizard/discovery, wizard/installs,
+//   wizard/registry, wizard/tool_catalog and run artifacts/tasks:
+//   runs (routes.py:19-36) dispatch Temporal workflows and own
+//   status/app-selection transitions, so they are not the trivial
+//   stored-row pattern and are deferred whole.
+// - Personal-key scope enforcement (e.g. completed upserts also
+//   requiring event_definition:write, views.py:147-154) and
+//   session-vs-OAuth authenticator restrictions: central auth in
+//   server.blood is inherited unchanged, as upstream inherits its own.
+// - List next/previous URLs are null (upstream facade pagination
+//   builds them); ordering/count/results match.
+
+priv fn wizard_session_is_stale_phase(phase: str) -> bool {
+    phase == "idle" || phase == "running"
+}
+
+priv fn wizard_rfc3339_valid(value: str) -> bool {
+    if value.is_empty() { return false }
+    (try std.time.parse_rfc3339(value)) is .Ok(_)
+}
+
+priv fn wizard_pagination_value(raw: str, fallback: u64) -> Option<u64> {
+    if raw.is_empty() { return .Some(fallback) }
+    // DRF IntegerField also accepts float strings such as "1.0"
+    // (upstream test_list_returns_sessions_ordered_by_started_at_desc).
+    if raw.trim().contains(".") {
+        let f = std.num.parse_f64(raw.trim()) ?? return .None
+        if !std.f64.is_finite(f) || f != std.f64.trunc(f) || f < 0.0 || f >= 9223372036854775808.0 { return .None }
+        return .Some(f.to_u64())
+    }
+    let parsed: Option<u64> = try std.text.parse_u64(raw.trim())
+    if parsed is .Some(_) { return parsed }
+    .None
+}
+
+priv fn wizard_session_tasks_json(tasks: std.json.Value) -> Option<str> {
+    if !tasks.is_array() { return .None }
+    let rendered: Vec<str> = []
+    for i in 0..tasks.len() {
+        let task = tasks.at(i) ?? return .None
+        if !task.is_object() { return .None }
+        let id_value = trend_field(task, "id")
+        let id = if id_value.is_str() { id_value.as_str() ?? "" } else if id_value.is_number() { id_value.encode() } else { return .None }
+        let title_value = trend_field(task, "title")
+        if !title_value.is_str() { return .None }
+        let title = (title_value.as_str() ?? "").trim().clone()
+        if id.trim().is_empty() || title.is_empty() { return .None }
+        let status = field(task, "status")
+        if status != "pending" && status != "in_progress" && status != "completed" && status != "failed" && status != "canceled" { return .None }
+        let row = std.json.object()
+        row.push("id", std.json.Value.parse(std.json.encode(id.trim().clone())) ?? .Null)
+        row.push("title", std.json.Value.parse(std.json.encode(title)) ?? .Null)
+        row.push("status", std.json.Value.parse(std.json.encode(status)) ?? .Null)
+        rendered.push(row.finish().encode())
+    }
+    .Some("[${std.text.join(rendered, ",")}]")
+}
+
+// PendingInputSerializer (serializers.py:61-100): validate first, then
+// redact prompts entirely for sensitive questions.
+priv fn wizard_pending_input_json(body: std.json.Value) -> Option<str> {
+    let pending = trend_field(body, "pending_input")
+    if pending.is_null() { return .Some("null") }
+    if !pending.is_object() { return .None }
+    let id_value = trend_field(pending, "id")
+    if !id_value.is_str() { return .None }
+    let id = (id_value.as_str() ?? "").trim().clone()
+    if id.is_empty() || id.len() > 255 { return .None }
+    if pending.get_view("asked_at") is .Some(_) && !trend_field(pending, "asked_at").is_null() {
+        let asked = trend_field(pending, "asked_at")
+        if !asked.is_str() || !wizard_rfc3339_valid(asked.as_str() ?? "") { return .None }
+    }
+    if pending.get_view("question_count") is .Some(_) && !trend_field(pending, "question_count").is_null() {
+        let count_value = trend_field(pending, "question_count")
+        let count = count_value.as_u64() ?? (std.text.parse_u64(field(pending, "question_count")) ?? return .None)
+        if count < 1 || count > 100 { return .None }
+    }
+    let sensitive = false
+    if pending.get_view("sensitive") is .Some(_) && !trend_field(pending, "sensitive").is_null() {
+        sensitive = trend_field(pending, "sensitive").as_bool() ?? return .None
+    }
+    if pending.get_view("prompts") is .Some(_) && !trend_field(pending, "prompts").is_null() {
+        let prompts = trend_field(pending, "prompts")
+        if !prompts.is_array() || prompts.len() > 10 { return .None }
+        for i in 0..prompts.len() {
+            let prompt = prompts.at(i) ?? return .None
+            if !prompt.is_str() || (prompt.as_str() ?? "").len() > 2000 { return .None }
+        }
+    }
+    if !sensitive { return .Some(pending.encode()) }
+    let output = std.json.object()
+    if pending is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "prompts" { output.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    .Some(output.finish().encode())
+}
+
+// @migrate
+priv fn wizard_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046206,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_wizardsession (
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            created_by_id bigint REFERENCES posthog_user ON DELETE SET NULL,
+            session_id varchar(255) NOT NULL,
+            workflow_id varchar(255) NOT NULL,
+            skill_id varchar(255) NOT NULL,
+            started_at timestamptz NOT NULL,
+            run_phase varchar(50) NOT NULL,
+            tasks jsonb NOT NULL DEFAULT '[]',
+            event_plan jsonb,
+            error jsonb,
+            pending_input jsonb,
+            handoff_text text,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(team_id,session_id)
+        );
+        CREATE INDEX IF NOT EXISTS wizard_session_team_latest ON posthog_wizardsession(team_id,workflow_id,skill_id,started_at DESC,created_at DESC);
+        CREATE INDEX IF NOT EXISTS wizard_session_team_wf_start ON posthog_wizardsession(team_id,workflow_id,started_at DESC);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn wizard_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<6 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="wizard" || parts[5]!="sessions" { return .None }
+    if parts.len()>7 { return pg_response(404, r#"{"detail":"Not found."}"#) }
+    let pk = if parts.len()==7 { parts[6].clone() } else { "" }
+    let method = req.method
+    let method_not_allowed = pg_response(405, r#"{"detail":"Method not allowed."}"#)
+    let team = "${server.team_id}"
+    let doc = "jsonb_build_object('session_id',s.session_id,'team_id',s.team_id,'workflow_id',s.workflow_id,'skill_id',s.skill_id,'started_at',to_char(s.started_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'run_phase',s.run_phase,'tasks',s.tasks,'event_plan',s.event_plan,'error',s.error,'pending_input',s.pending_input,'handoff_text',s.handoff_text,'created_by',CASE WHEN u.id IS NULL THEN NULL ELSE jsonb_build_object('id',u.id,'first_name',u.first_name,'email',u.email) END,'created_at',to_char(s.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'updated_at',to_char(s.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'is_stale',(s.run_phase NOT IN ('completed','error') AND s.updated_at<now()-interval '10 minutes'))"
+
+    // @action(detail=False, methods=["get"], url_path="latest") views.py:228.
+    // lookup_value_regex (views.py:145) excludes latest/stream from retrieve.
+    if pk=="latest" {
+        if method!="GET" { return method_not_allowed }
+        let workflow_id = pg_filter(req.query, "workflow_id")
+        if workflow_id.is_empty() { return pg_response(400, r#"{"workflow_id":["This field is required."]}"#) }
+        let skill_id = pg_filter(req.query, "skill_id")
+        let row = pg_query(server.pg, """
+            SELECT $doc FROM dashhog.posthog_wizardsession s
+            LEFT JOIN dashhog.posthog_user u ON u.id=s.created_by_id
+            WHERE s.team_id=$$1::bigint AND s.workflow_id=$$2::text AND ($$3::text='' OR s.skill_id=$$3::text)
+            ORDER BY s.started_at DESC, s.created_at DESC, s.id DESC LIMIT 1
+        """, [team.clone(), workflow_id, skill_id])?
+        if row.is_empty() { return pg_response(204, "") }
+        return pg_response(200, row)
+    }
+
+    // SSE stream action (views.py:316-342): execution/streaming is out of
+    // scope for v1; return the WSGI-branch 204 after validating the query.
+    if pk=="stream" {
+        if method!="GET" { return method_not_allowed }
+        if pg_filter(req.query, "workflow_id").is_empty() { return pg_response(400, r#"{"workflow_id":["This field is required."]}"#) }
+        return pg_response(204, "")
+    }
+
+    if pk.is_empty() {
+        if method=="GET" {
+            let limit = wizard_pagination_value(pg_filter(req.query, "limit"), 50) ?? return pg_response(400, r#"{"detail":"Invalid pagination."}"#)
+            let offset = wizard_pagination_value(pg_filter(req.query, "offset"), 0) ?? return pg_response(400, r#"{"detail":"Invalid pagination."}"#)
+            if limit==0 || limit>200 || offset>2147483647 { return pg_response(400, r#"{"detail":"Invalid pagination."}"#) }
+            let workflow_id = pg_filter(req.query, "workflow_id")
+            let skill_id = pg_filter(req.query, "skill_id")
+            let row = pg_query(server.pg, """
+                SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_wizardsession w WHERE w.team_id=$$1::bigint AND ($$2::text='' OR w.workflow_id=$$2::text) AND ($$3::text='' OR w.skill_id=$$3::text)),'next',null,'previous',null,
+                    'results',coalesce((SELECT jsonb_agg(page_doc ORDER BY started_sort DESC, created_sort DESC, id_sort DESC) FROM (SELECT $doc AS page_doc, s.started_at AS started_sort, s.created_at AS created_sort, s.id AS id_sort FROM dashhog.posthog_wizardsession s LEFT JOIN dashhog.posthog_user u ON u.id=s.created_by_id WHERE s.team_id=$$1::bigint AND ($$2::text='' OR s.workflow_id=$$2::text) AND ($$3::text='' OR s.skill_id=$$3::text) ORDER BY s.started_at DESC, s.created_at DESC, s.id DESC LIMIT $$5::bigint OFFSET $$4::bigint) p),'[]'::jsonb))::text
+            """, [team.clone(), workflow_id, skill_id, "$offset", "$limit"])?
+            return pg_response(200, row)
+        }
+        if method=="POST" {
+            let body = std.json.Value.parse(req.body) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+            if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            let session_id = field(body, "session_id").trim().clone()
+            let workflow_id = field(body, "workflow_id").trim().clone()
+            let skill_id = field(body, "skill_id").trim().clone()
+            let started_at = field(body, "started_at")
+            let run_phase = field(body, "run_phase")
+            if session_id.is_empty() || session_id.len()>255 || workflow_id.is_empty() || workflow_id.len()>255 || skill_id.is_empty() || skill_id.len()>255 { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            if !wizard_rfc3339_valid(started_at) { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            if run_phase!="idle" && run_phase!="running" && run_phase!="completed" && run_phase!="error" { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            let tasks_json = wizard_session_tasks_json(trend_field(body, "tasks")) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+            let pending_json = wizard_pending_input_json(body) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+            let event_plan = trend_field(body, "event_plan")
+            if !event_plan.is_null() && !event_plan.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            let error_value = trend_field(body, "error")
+            if !error_value.is_null() && !error_value.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            let handoff_text = ""
+            if body.get_view("handoff_text") is .Some(_) && !trend_field(body, "handoff_text").is_null() {
+                let handoff_value = trend_field(body, "handoff_text")
+                if !handoff_value.is_str() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+                handoff_text = handoff_value.as_str() ?? ""
+                if handoff_text.len()>65536 { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            }
+            let caller = if (std.text.parse_u64(server.user_id) ?? 0)!=0 { server.user_id.clone() } else { "" }
+            let existing_owner = pg_query(server.pg, "SELECT coalesce(created_by_id::text,'') FROM dashhog.posthog_wizardsession WHERE team_id=$$1::bigint AND session_id=$$2::text", [team.clone(), session_id.clone()])?
+            let created = existing_owner.is_empty() && pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_wizardsession WHERE team_id=$$1::bigint AND session_id=$$2::text", [team.clone(), session_id.clone()])?.is_empty()
+            if !created && !existing_owner.is_empty() && existing_owner!=caller { return pg_response(403, r#"{"detail":"This wizard session belongs to a different user."}"#) }
+            let inserted = pg_query(server.pg, """
+                INSERT INTO dashhog.posthog_wizardsession(team_id,session_id,workflow_id,skill_id,started_at,run_phase,tasks,event_plan,error,pending_input,handoff_text,created_by_id)
+                VALUES($$1::bigint,$$2::text,$$3::text,$$4::text,$$5::timestamptz,$$6::text,$$7::jsonb,$$8::jsonb,$$9::jsonb,$$10::jsonb,CASE WHEN $$11::text='' THEN NULL ELSE $$11::text END,CASE WHEN $$12::text='' OR NOT EXISTS(SELECT 1 FROM dashhog.posthog_user WHERE id=$$12::bigint) THEN NULL ELSE $$12::bigint END)
+                ON CONFLICT (team_id,session_id) DO UPDATE SET
+                    workflow_id=EXCLUDED.workflow_id, skill_id=EXCLUDED.skill_id, started_at=EXCLUDED.started_at,
+                    run_phase=EXCLUDED.run_phase, tasks=EXCLUDED.tasks,
+                    event_plan=CASE WHEN EXCLUDED.run_phase='completed' AND EXCLUDED.event_plan IS NULL THEN posthog_wizardsession.event_plan ELSE EXCLUDED.event_plan END,
+                    error=EXCLUDED.error, pending_input=EXCLUDED.pending_input,
+                    handoff_text=CASE WHEN coalesce(EXCLUDED.handoff_text,'')='' THEN posthog_wizardsession.handoff_text ELSE EXCLUDED.handoff_text END,
+                    updated_at=now()
+                RETURNING id::text
+            """, [team.clone(), session_id.clone(), workflow_id.clone(), skill_id.clone(), started_at.clone(), run_phase.clone(), tasks_json, event_plan.encode(), error_value.encode(), pending_json, handoff_text.clone(), caller.clone()])?
+            if inserted.is_empty() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_wizardsession s LEFT JOIN dashhog.posthog_user u ON u.id=s.created_by_id WHERE s.team_id=$$1::bigint AND s.session_id=$$2::text", [team.clone(), session_id.clone()])?
+            if row.is_empty() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            return pg_response(if created { 201 } else { 200 }, row)
+        }
+        return method_not_allowed
+    }
+
+    // Retrieve by string session_id (views.py:192-200).
+    if method!="GET" { return method_not_allowed }
+    let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_wizardsession s LEFT JOIN dashhog.posthog_user u ON u.id=s.created_by_id WHERE s.team_id=$$1::bigint AND s.session_id=$$2::text", [team.clone(), pk.clone()])?
+    if row.is_empty() { return pg_response(404, r#"{"detail":"Not found."}"#) }
+    pg_response(200, row)
+}
+
+test "wizard session helpers validate phases, pagination, tasks and pending input" {
+    assert wizard_session_is_stale_phase("running")
+    assert !wizard_session_is_stale_phase("completed")
+    assert wizard_rfc3339_valid("2026-05-19T10:00:00Z")
+    assert !wizard_rfc3339_valid("not-a-date")
+    assert wizard_pagination_value("1.0", 50) == .Some(1)
+    assert wizard_pagination_value("invalid", 50) is .None
+    assert wizard_pagination_value("", 50) == .Some(50)
+    let good = std.json.Value.parse(r#"[{"id":"1","title":" Install ","status":"in_progress","extra":1}]"#)?
+    assert wizard_session_tasks_json(good) == .Some(r#"[{"id":"1","title":"Install","status":"in_progress"}]"#)
+    let bad = std.json.Value.parse(r#"[{"id":"1","title":"x","status":"pizza"}]"#)?
+    assert wizard_session_tasks_json(bad) is .None
+    let sensitive = std.json.Value.parse(r#"{"session_id":"s","pending_input":{"id":"ask-1","sensitive":true,"prompts":["secret"]}}"#)?
+    let stored = wizard_pending_input_json(sensitive) ?? ""
+    assert !stored.contains("prompts") && stored.contains("ask-1")
+    let malformed = std.json.Value.parse(r#"{"pending_input":{"id":"ask-1","prompts":["x","x","x","x","x","x","x","x","x","x","x"]}}"#)?
+    assert wizard_pending_input_json(malformed) is .None
+}
