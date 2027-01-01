@@ -26,21 +26,47 @@ namespace dashhog
 // AlertConfiguration+Threshold into threshold_kind/threshold_value with a
 // single bound (above=upper, below=lower, strict, mirroring comparator
 // lines 71-78); target_type also allows dashboard (upstream alerts sit on
-// insights only); channels is a validated jsonb list of delivery channel
-// names stored for later delivery wiring. Detector configs, percentage /
-// relative conditions, test-delivery, destinations, snooze, checks
-// history and the scheduled evaluator (Celery/Temporal upstream) are out
-// of scope: alert_evaluate/alert_evaluate_value/alert_evaluate_values are
-// the pure decision, dashhog.alert_due / alert_frequency_minutes are the
-// due-row predicates, and neither is
-// wired to a scheduler here. Email/Slack/webhook delivery is NOT
-// implemented; channels are only persisted.
+// insights only, evaluated here as ANY tile breaching); channels is a
+// validated jsonb list of either legacy channel names ("email"/"slack"/
+// "webhook") or webhook objects {"type":"webhook","url":...} (upstream
+// destinations are HogFunction internal destinations, see
+// products/alerts/backend/logic/destinations.py:296,403 — the URL is a
+// credential and is never written to evaluation rows). Detector configs,
+// percentage / relative conditions, test-delivery, destinations, snooze
+// and the Celery/Temporal scheduler are out of scope.
+//
+// Evaluation (in-process, bounded): alert_evaluate_due selects up to 25
+// due enabled rows via dashhog.alert_due, loads each target insight's
+// stored query (or, for a dashboard, each tile insight's query) from PG,
+// runs it through run_insight, extracts the anchor value per series —
+// the last point, mirroring anchor_last_point in upstream trends.py
+// _to_series (lines 307-311), skipping trailing nulls, with
+// aggregated_value/count fallbacks for non-time-series shapes — and
+// breaches if ANY series' anchor strictly crosses the bound
+// (comparator.py evaluate_threshold). Every evaluated alert gets one
+// dashhog.alert_evaluation row and a last_evaluated_at stamp, including
+// execution failures (recorded breached=false with detail.error, so a
+// broken target cannot spin every tick; upstream retries instead).
+// Delivery is webhook-only: on breach, each {"type":"webhook","url"}
+// channel gets a plain-HTTP POST (std.sys.Net has no TLS, so https://
+// webhook URLs are validated but never delivered — documented
+// limitation). Legacy "webhook" strings carry no URL and are skipped.
+// Email/Slack delivery is out of scope.
 //
 // Wiring needed (reported, not made in this file per scope):
 //   server.blood scoped_route:  let alerts = alerts_api(server, req) ?? return reply(fd, 503, "{}")?
 //                               if alerts is .Some(res) { return reply(fd, res.status, res.body)? }
 //   server.blood serve():       alerts_migrate(pg)?
 //   (or postgres_migrations.blood: ${alerts_migrations()})
+//   server.blood serve() loop, exact call site (the blocking accept
+//   loop at server.blood lines 312-313 has no periodic tick today):
+//       loop {
+//           let _ = (try alerts_evaluate_due(server.clone())).ok()   // <-- add first
+//           let fd = std.sys.Net.accept(listener)?
+//       }
+//   That runs one bounded pass per accepted connection; an idle server
+//   never ticks. A true timer needs the accept loop restructured around
+//   std.sys.Poll with a timeout — orchestrator's call, not made here.
 
 priv fn alert_valid_frequency(freq: str) -> bool {
     // posthog/schema_enums.py:165-172.
@@ -86,14 +112,22 @@ priv fn alert_valid_name(name: str) -> bool {
 }
 
 priv fn alert_valid_channels(channels: std.json.Value) -> bool {
-    // Bounded delivery-channel vocabulary persisted on the row. Delivery
-    // itself (email/Slack/webhook) is out of scope for this slice.
+    // Bounded delivery-channel vocabulary persisted on the row: legacy
+    // names, or webhook objects {"type":"webhook","url":...}. Only the
+    // webhook-object form is delivered today (see alert_webhook_urls);
+    // https URLs validate but are skipped at delivery (plain HTTP only).
     if !channels.is_array() || channels.len()>10 { return false }
     for i in 0..channels.len() {
         let item = channels.at(i) ?? return false
-        if !item.is_str() { return false }
-        let name = item.as_str() ?? ""
-        if name!="email" && name!="slack" && name!="webhook" { return false }
+        if item.is_str() {
+            let name = item.as_str() ?? ""
+            if name!="email" && name!="slack" && name!="webhook" { return false }
+        } else if item.is_object() {
+            if trend_text(item,"type")!="webhook" { return false }
+            let url = field(item,"url")
+            if url.is_empty() || url.len()>2048 || url.contains(" ") || url.contains("\u{0}") { return false }
+            if !url.starts_with("http://") && !url.starts_with("https://") { return false }
+        } else { return false }
     }
     true
 }
@@ -129,6 +163,191 @@ priv fn alert_evaluate_values(kind: str, threshold: f64, values: std.json.Value)
         if alert_evaluate_value(kind,threshold,value) { return true }
     }
     false
+}
+
+// Anchor value of one result series: the last numeric point (upstream
+// trends.py _to_series lines 307-311 anchors on the last point for
+// ongoing-interval checks), skipping trailing nulls. Non-time-series
+// shapes fall back to aggregated_value, then count; a bare array series
+// (e.g. a HogQL row) anchors on its last numeric element.
+priv fn alert_series_latest(item: std.json.Value) -> Option<f64> {
+    let data = if item.is_array() { item.clone() } else { trend_field(item,"data") }
+    if data.is_array() && data.len()>0 {
+        let found = for rev in 0..data.len() {
+            let value = (data.at(data.len()-1-rev) ?? .Null).as_f64() ?? continue
+            break Option.Some(value)
+        } else { Option.None }
+        if found is .Some(_) { return found }
+    }
+    if item.is_object() {
+        let aggregated = trend_field(item,"aggregated_value").as_f64() ?? trend_field(item,"count").as_f64() ?? return item.as_f64()
+        return .Some(aggregated)
+    }
+    item.as_f64()
+}
+
+// Per-series anchor values of a run_insight result envelope
+// {"results":[...]}, as a JSON array of numbers (possibly empty).
+priv fn alert_latest_values(result: std.json.Value) -> std.json.Value {
+    let values: Vec<f64> = []
+    let rows = trend_field(result,"results")
+    if rows.is_array() {
+        for i in 0..rows.len() {
+            let value = alert_series_latest(rows.at(i) ?? .Null) ?? continue
+            values.push(value)
+        }
+    } else {
+        let value = alert_series_latest(result) ?? return std.json.Value.parse("[]") ?? .Null
+        values.push(value)
+    }
+    std.json.Value.parse(std.json.encode(values)) ?? .Null
+}
+
+// Breach decision over a canned/run insight result: ANY series anchor
+// strictly crossing the bound (comparator.py evaluate_threshold;
+// trends.py lines 307-311 for the anchor point).
+priv fn alert_breaches_from_result(kind: str, threshold: f64, result: std.json.Value) -> bool {
+    alert_evaluate_values(kind,threshold,alert_latest_values(result))
+}
+
+// A due row (alert_record plus team scoping fields) is evaluable only
+// when every field the evaluator needs is present and valid. The SQL
+// alert_due predicate already gates enabled+cadence; this is the
+// in-process shape gate for rows that reach the loop.
+priv fn alert_row_evaluable(row: std.json.Value) -> bool {
+    let threshold = trend_field(row,"threshold_value").as_f64() ?? return false
+    let frequency = field(row,"frequency")
+    let frequency = if frequency.is_empty() { field(row,"calculation_interval") } else { frequency }
+    trend_field(row,"enabled").as_bool() == .Some(true)
+        && alert_positive_id(trend_field(row,"id"))>0
+        && alert_positive_id(trend_field(row,"team_id"))>0
+        && alert_positive_id(trend_field(row,"target_id"))>0
+        && alert_valid_target_type(field(row,"target_type"))
+        && alert_valid_threshold_kind(field(row,"threshold_kind"))
+        && alert_valid_frequency(frequency)
+        && alert_finite_threshold(threshold)
+}
+
+priv struct AlertWebhookTarget {
+    priv host: str
+    priv port: str
+    priv path: str
+}
+
+// Parse a plain-http webhook URL. https:// (and anything else) returns
+// None: std.sys.Net speaks cleartext only, so https delivery is skipped
+// rather than attempted. Hostnames/IPv4 only (no IPv6 literals, no
+// userinfo), port defaults to 80.
+priv fn alert_webhook_target(url: str) -> Option<AlertWebhookTarget> {
+    if url.len()>2048 || !url.starts_with("http://") { return .None }
+    if url.contains(" ") || url.contains("\r") || url.contains("\n") || url.contains("\t") || url.contains("\u{0}") { return .None }
+    let rest = url[7..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash].clone()
+    if authority.is_empty() || authority.contains("@") || authority.contains("[") { return .None }
+    let path = if slash<rest.len() { rest[slash..].clone() } else { "/" }
+    let parts = authority.split(":")
+    if parts.len()>2 || parts[0].is_empty() { return .None }
+    let port = if parts.len()==2 {
+        let n = std.text.parse_u64(parts[1]) ?? return .None
+        if n==0 || n>65535 { return .None }
+        "$n"
+    } else { "80" }
+    .Some(AlertWebhookTarget { host: parts[0].clone(), port, path })
+}
+
+// Deliverable webhook URLs from a channels value: only
+// {"type":"webhook","url":...} objects carry an address. Legacy
+// "webhook" strings and email/slack entries are skipped.
+priv fn alert_webhook_urls(channels: std.json.Value) -> Vec<str> {
+    let urls: Vec<str> = []
+    if !channels.is_array() { return urls }
+    for i in 0..channels.len() {
+        let item = channels.at(i) ?? .Null
+        if item.is_object() && trend_text(item,"type")=="webhook" {
+            let url = field(item,"url")
+            if !url.is_empty() { urls.push(url) }
+        }
+    }
+    urls
+}
+
+test "alert anchor extraction takes the last point per series like upstream trends" {
+    // trends.py _to_series (lines 307-311): anchor on the last point.
+    // A spike that already fell back ([200,3]) does NOT breach "above".
+    let fell = std.json.Value.parse(r#"{"results":[{"label":"a","data":[200,3]}]}"#) ?? .Null
+    assert alert_latest_values(fell).len() == 1
+    assert (alert_latest_values(fell).at(0) ?? .Null).as_f64() == .Some(3.0)
+    assert !alert_breaches_from_result("above",100.0,fell)
+    let rising = std.json.Value.parse(r#"{"results":[{"label":"a","data":[1,2,150]},{"label":"b","data":[5,null,null]}]}"#) ?? .Null
+    assert alert_latest_values(rising).len() == 2
+    assert (alert_latest_values(rising).at(0) ?? .Null).as_f64() == .Some(150.0)
+    assert (alert_latest_values(rising).at(1) ?? .Null).as_f64() == .Some(5.0)
+    assert alert_breaches_from_result("above",100.0,rising)
+    // Trailing nulls are skipped to the last numeric point.
+    let trailing = std.json.Value.parse(r#"{"results":[{"data":[7,null]}]}"#) ?? .Null
+    assert alert_breaches_from_result("below",10.0,trailing)
+    assert !alert_breaches_from_result("below",7.0,trailing)
+}
+
+test "alert anchor extraction falls back to aggregated count and bare rows" {
+    let aggregated = std.json.Value.parse(r#"{"results":[{"aggregated_value":42}]}"#) ?? .Null
+    assert alert_latest_values(aggregated).len() == 1
+    assert alert_breaches_from_result("above",40.0,aggregated)
+    let counted = std.json.Value.parse(r#"{"results":[{"count":9,"data":null}]}"#) ?? .Null
+    assert alert_breaches_from_result("above",8.0,counted)
+    // HogQL-style row arrays anchor on the last numeric element.
+    let rows = std.json.Value.parse(r#"{"results":[[1,2],[3]]}"#) ?? .Null
+    assert alert_latest_values(rows).len() == 2
+    assert alert_breaches_from_result("below",3.0,rows)
+    let bare = std.json.Value.parse(r#"[{"count":4,"data":[1,1]}]"#) ?? .Null
+    assert !alert_breaches_from_result("above",100.0,bare)
+    assert alert_latest_values(std.json.Value.parse(r#"{"results":[]}"#) ?? .Null).len() == 0
+    assert alert_latest_values(std.json.Value.Null).len() == 0
+    assert !alert_breaches_from_result("above",0.0,std.json.Value.Null)
+}
+
+test "alert due rows are evaluable only when enabled and well-formed" {
+    let good = std.json.Value.parse(r#"{"id":7,"team_id":3,"target_id":9,"target_type":"insight","threshold_kind":"below","threshold_value":100,"frequency":"daily","enabled":true}"#) ?? .Null
+    assert alert_row_evaluable(good)
+    let disabled = std.json.Value.parse(r#"{"id":7,"team_id":3,"target_id":9,"target_type":"insight","threshold_kind":"below","threshold_value":100,"frequency":"daily","enabled":false}"#) ?? .Null
+    assert !alert_row_evaluable(disabled)
+    let no_team = std.json.Value.parse(r#"{"id":7,"target_id":9,"target_type":"insight","threshold_kind":"below","threshold_value":100,"frequency":"daily","enabled":true}"#) ?? .Null
+    assert !alert_row_evaluable(no_team)
+    let bad_kind = std.json.Value.parse(r#"{"id":7,"team_id":3,"target_id":9,"target_type":"insight","threshold_kind":"sideways","threshold_value":100,"frequency":"daily","enabled":true}"#) ?? .Null
+    assert !alert_row_evaluable(bad_kind)
+    let interval_only = std.json.Value.parse(r#"{"id":7,"team_id":3,"target_id":9,"target_type":"dashboard","threshold_kind":"above","threshold_value":0,"calculation_interval":"hourly","enabled":true}"#) ?? .Null
+    assert alert_row_evaluable(interval_only)
+}
+
+test "alert webhook targets parse plain http and reject https and malformed urls" {
+    let plain = alert_webhook_target("http://example.com/hook?x=1") ?? fail std.Malformed { at: 0 }
+    assert plain.host=="example.com" && plain.port=="80" && plain.path=="/hook?x=1"
+    let ported = alert_webhook_target("http://127.0.0.1:8080/a") ?? fail std.Malformed { at: 0 }
+    assert ported.host=="127.0.0.1" && ported.port=="8080" && ported.path=="/a"
+    let root = alert_webhook_target("http://example.com") ?? fail std.Malformed { at: 0 }
+    assert root.path=="/"
+    // https is a documented non-delivery: std.sys.Net is plain HTTP only.
+    assert alert_webhook_target("https://example.com/hook") is .None
+    assert alert_webhook_target("http://user@example.com/hook") is .None
+    assert alert_webhook_target("http://") is .None
+    assert alert_webhook_target("http://example.com:0/hook") is .None
+    assert alert_webhook_target("http://example.com:99999/hook") is .None
+    assert alert_webhook_target("http://exa mple.com/hook") is .None
+    assert alert_webhook_target("ftp://example.com/hook") is .None
+}
+
+test "alert webhook urls come only from webhook channel objects" {
+    let channels = std.json.Value.parse(r#"["email","webhook",{"type":"webhook","url":"http://h/x"},{"type":"slack","url":"http://h/y"},{"type":"webhook"},{"url":"http://h/z"}]"#) ?? .Null
+    let urls = alert_webhook_urls(channels)
+    assert urls.len() == 1 && urls[0]=="http://h/x"
+    assert alert_webhook_urls(std.json.Value.parse("[]") ?? .Null).len() == 0
+    assert alert_webhook_urls(std.json.Value.Null).len() == 0
+    // Object channels validate; bad object shapes still reject.
+    assert alert_valid_channels(std.json.Value.parse(r#"[{"type":"webhook","url":"https://h/x"}]"#) ?? .Null)
+    assert !alert_valid_channels(std.json.Value.parse(r#"[{"type":"sms","url":"http://h/x"}]"#) ?? .Null)
+    assert !alert_valid_channels(std.json.Value.parse(r#"[{"type":"webhook","url":""}]"#) ?? .Null)
+    assert !alert_valid_channels(std.json.Value.parse(r#"[{"type":"webhook"}]"#) ?? .Null)
 }
 
 test "alert frequencies mirror upstream AlertCalculationInterval and cadence minutes" {
@@ -251,6 +470,17 @@ priv fn alerts_migrations() -> str {
             WHEN 'monthly' THEN interval '1 month'
             ELSE interval '1 day' END <= as_of)
     $$due$$;
+    CREATE TABLE IF NOT EXISTS dashhog.alert_evaluation (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        alert_id bigint NOT NULL REFERENCES dashhog.alert(id) ON DELETE CASCADE,
+        team_id bigint NOT NULL REFERENCES dashhog.posthog_team(id) ON DELETE CASCADE,
+        evaluated_at timestamptz NOT NULL DEFAULT now(),
+        breached boolean NOT NULL DEFAULT false,
+        latest_value double precision,
+        series_values jsonb NOT NULL DEFAULT '[]'::jsonb,
+        detail jsonb NOT NULL DEFAULT '{}'::jsonb
+    );
+    CREATE INDEX IF NOT EXISTS alert_evaluation_alert ON dashhog.alert_evaluation(alert_id,evaluated_at DESC);
     """
 }
 
@@ -437,4 +667,192 @@ priv fn alerts_api(server: Server, req: Request) -> Option<PgResponse> needs { s
     let row = alert_fetch_record(server.pg,team,id)?
     if row.is_empty() { return missing }
     pg_response(200,row)
+}
+
+// --- Bounded in-process evaluation -------------------------------------
+// One pass evaluates at most 25 due alerts (dashhog.alert_due). Per
+// alert: run the stored target query through run_insight under the
+// alert's own team scope, anchor each series on its last point
+// (trends.py _to_series lines 307-311), breach if ANY anchor strictly
+// crosses the bound (comparator.py evaluate_threshold), record one
+// alert_evaluation row, stamp last_evaluated_at, and on breach POST
+// JSON to each webhook-object channel over plain HTTP. Delivery/send
+// failures never fail the pass; https webhook URLs are skipped (no TLS
+// in std.sys.Net). Email/Slack are out of scope.
+priv fn alert_evaluate_batch() -> u64 { 25 }
+
+priv fn alert_webhook_post(url: str, body: str) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll } {
+    let target = alert_webhook_target(url) ?? return false
+    let host = target.host
+    let port = target.port
+    let addr = std.sys.SocketAddr.parse("$host:$port") ?? {
+        let ips = std.sys.Dns.resolve(host) ?? return false
+        let ip = ""
+        for candidate in ips {
+            if !candidate.contains(":") { ip = candidate.clone(); break }
+        }
+        std.sys.SocketAddr.parse("$ip:$port") ?? return false
+    }
+    let fd = (try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3, nsec: 0 }))).ok() ?? return false
+    defer std.sys.Net.close_quiet(move fd)
+    let n = body.len()
+    if (try std.sys.Net.send(fd, "POST ${target.path} HTTP/1.0\r\nHost: $host:$port\r\nContent-Type: application/json\r\nContent-Length: $n\r\nConnection: close\r\n\r\n")).ok() is .None { return false }
+    if (try std.sys.Net.send(fd, body)).ok() is .None { return false }
+    let poll = (try std.sys.Poll.open()).ok() ?? return false
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    if (try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).ok() is .None { return false }
+    let ready: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let waited = (try std.sys.Poll.wait(mut poll, mut ready, .Some(5_000_000_000))).ok() ?? return false
+        if waited == 0 { return false }
+        if ((try std.sys.Net.recv_upto(fd, mut buf, 65536)).ok() ?? return false) == 0 { break }
+        if buf.len() > 65536 { break }
+    }
+    let end = std.bytes.find(buf.view_of(), 0, buf.len(), "\r\n\r\n")
+    let head = (try std.text.from_utf8_slice(buf.view_range(0, end))).ok() ?? return false
+    let head = std.text.ascii_lower_str(head)
+    head.starts_with("http/1.1 2") || head.starts_with("http/1.0 2")
+}
+
+// Stored queries to run for an alert target: the insight's own query
+// node, or every tile insight's query node for a dashboard (upstream
+// alerts sit on insights; dashboard targets are the local extension).
+priv fn alert_target_queries(scoped: Server, typ: str, team: str, target: str) -> Vec<str> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let queries: Vec<str> = []
+    if typ=="dashboard" {
+        let raw = pg_query(scoped.pg,"""
+            SELECT coalesce(jsonb_agg(i.query ORDER BY t.id),'[]'::jsonb)
+            FROM dashhog.posthog_dashboardtile t
+            JOIN dashhog.posthog_insight i ON i.team_id=t.team_id AND i.id=t.insight_id
+            WHERE t.team_id=$$1 AND t.dashboard_id=$$2 AND t.insight_id IS NOT NULL
+              AND t.deleted IS NOT TRUE AND NOT i.deleted
+        """,[team.clone(),target.clone()])?
+        if raw.is_empty() { return queries }
+        let tiles = std.json.Value.parse(raw) ?? return queries
+        for i in 0..tiles.len() {
+            let query = tiles.at(i) ?? .Null
+            if !query.is_null() { queries.push(query.encode()) }
+        }
+        return queries
+    }
+    let raw = pg_query(scoped.pg,"SELECT query FROM dashhog.posthog_insight WHERE team_id=$$1 AND id=$$2 AND NOT deleted",[team.clone(),target.clone()])?
+    if !raw.is_empty() && raw!="null" { queries.push(raw) }
+    queries
+}
+
+priv fn alert_evaluate_one(server: Server, row: std.json.Value) -> u64 needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let id = alert_positive_id(trend_field(row,"id"))
+    let team = alert_positive_id(trend_field(row,"team_id"))
+    let target_id = alert_positive_id(trend_field(row,"target_id"))
+    let typ = field(row,"target_type")
+    let kind = field(row,"threshold_kind")
+    let threshold = trend_field(row,"threshold_value").as_f64() ?? return 0
+    let scoped = server.clone()
+    scoped.team_id = team
+    let team_uuid = field(row,"team_uuid")
+    if !team_uuid.is_empty() { scoped.instance.team = team_uuid.clone() }
+    let tz = field(row,"timezone")
+    scoped.tz = if tz.is_empty() { "UTC" } else { tz }
+    let week_start = field(row,"week_start_day")
+    scoped.week_start = if week_start.is_empty() { "0" } else { week_start }
+    scoped.key_hash = ""
+    let queries = alert_target_queries(scoped,typ,"$team","$target_id")?
+    let values: Vec<f64> = []
+    let failed = queries.is_empty()
+    for query in queries {
+        let raw = (try run_insight(scoped,"{\"query\":$query}")).ok() ?? ""
+        if raw.is_empty() { failed = true; break }
+        let result = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+        let anchors = alert_latest_values(result)
+        for i in 0..anchors.len() {
+            let value = (anchors.at(i) ?? .Null).as_f64() ?? continue
+            values.push(value)
+        }
+    }
+    let breached = false
+    let anchor: f64 = 0.0
+    let have_anchor = false
+    for value in values.clone() {
+        if !have_anchor { anchor = value; have_anchor = true }
+        if alert_evaluate_value(kind,threshold,value) {
+            if !breached { anchor = value }
+            breached = true
+        }
+    }
+    let attempts: u64 = 0
+    let delivered: u64 = 0
+    if breached && !failed {
+        let payload = std.json.object()
+        payload.push("alert_id",trend_field(row,"id"))
+        payload.push("team_id",trend_field(row,"team_id"))
+        payload.push("name",trend_field(row,"name"))
+        payload.push("target_type",trend_field(row,"target_type"))
+        payload.push("target_id",trend_field(row,"target_id"))
+        payload.push("threshold_kind",trend_field(row,"threshold_kind"))
+        payload.push("threshold_value",trend_field(row,"threshold_value"))
+        payload.push("value",std.json.Value.parse("$anchor") ?? .Null)
+        payload.push("breached",std.json.Value.parse("true") ?? .Null)
+        let body = payload.finish().encode()
+        for url in alert_webhook_urls(trend_field(row,"channels")) {
+            attempts += 1
+            if alert_webhook_post(url,body) { delivered += 1 }
+        }
+    }
+    let detail = std.json.object()
+    detail.push("error",std.json.Value.parse(if failed { "true" } else { "false" }) ?? .Null)
+    detail.push("webhook_attempts",std.json.Value.parse("$attempts") ?? .Null)
+    detail.push("deliveries",std.json.Value.parse("$delivered") ?? .Null)
+    detail.push("series_count",std.json.Value.parse("${values.len()}") ?? .Null)
+    let latest = if have_anchor { "$anchor" } else { "" }
+    let _ = pg_query(server.pg,"""
+        WITH ins AS (
+            INSERT INTO dashhog.alert_evaluation(alert_id,team_id,breached,latest_value,series_values,detail)
+            VALUES($$1::bigint,$$2::bigint,$$3::boolean,nullif($$4,'')::double precision,$$5::jsonb,$$6::jsonb)
+            RETURNING id
+        )
+        UPDATE dashhog.alert SET last_evaluated_at=now(),updated_at=now()
+        WHERE team_id=$$2::bigint AND id=$$1::bigint
+    """,["$id","$team",if breached { "true" } else { "false" },latest.clone(),std.json.encode(values.clone()),detail.finish().encode()])?
+    1
+}
+
+// Evaluate up to alert_evaluate_batch() due alerts; returns how many
+// were evaluated (recorded). PG failures abort the pass (the caller
+// in the serve loop treats that as "try again next tick"); per-alert
+// insight/delivery failures are contained in alert_evaluate_one.
+priv fn alert_evaluate_due(server: Server) -> u64 needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let raw = pg_query(server.pg,"""
+        SELECT coalesce(jsonb_agg(dashhog.alert_record(a) || jsonb_build_object(
+            'team_id',a.team_id,'team_uuid',t.uuid,'timezone',t.timezone,'week_start_day',t.week_start_day::text)
+            ORDER BY a.last_evaluated_at NULLS FIRST,a.id),'[]'::jsonb)
+        FROM (SELECT * FROM dashhog.alert a WHERE dashhog.alert_due(a,now())
+              ORDER BY a.last_evaluated_at NULLS FIRST,a.id LIMIT $$1::bigint) a
+        JOIN dashhog.posthog_team t ON t.id=a.team_id
+    """,["${alert_evaluate_batch()}"])?
+    if raw.is_empty() { return 0 }
+    let due = std.json.Value.parse(raw) ?? fail std.Malformed { at: 0 }
+    let counted: u64 = 0
+    for i in 0..due.len() {
+        let row = due.at(i) ?? .Null
+        if !alert_row_evaluable(row) { continue }
+        counted += alert_evaluate_one(server,row)?
+    }
+    counted
+}
+
+// Serve-loop entry point (see wiring note at top of file): one bounded
+// due-evaluation pass. Not called from server.blood yet — the
+// orchestrator adds `(try alerts_evaluate_due(server.clone())).ok()`
+// at the top of the serve() accept loop.
+priv fn alerts_evaluate_due(server: Server) -> u64 needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    alert_evaluate_due(server)?
+}
+
+test "alert evaluation migration records evaluated rows and due batch shape" {
+    let migration = alerts_migrations()
+    assert migration.contains("alert_evaluation")
+    assert migration.contains("dashhog.alert_due(a,now())") || migration.contains("alert_due")
+    assert migration.contains("series_values")
+    assert alert_evaluate_batch() == 25
 }

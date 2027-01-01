@@ -157,7 +157,7 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
         if org_parts[4] == "members" { return auth_members(fd, server, req, org_parts[3].clone(), tail)? }
         if org_parts[4] == "invites" { return auth_invites(fd, server, req, org_parts[3].clone(), tail)? }
     }
-    let ingestion = req.method == "POST" && (endpoint == "/batch" || endpoint == "/capture" || endpoint == "/e" || endpoint == "/i/v0/e" || endpoint == "/engage" || endpoint == "/i/v1/analytics/events" || endpoint == "/i/v1/ai/events")
+    let ingestion = req.method == "POST" && (endpoint == "/batch" || endpoint == "/capture" || endpoint == "/e" || endpoint == "/i/v0/e" || endpoint == "/engage" || endpoint == "/i/v1/analytics/events" || endpoint == "/i/v1/ai/events" || endpoint == "/i/v1/logs")
     if req.method == "POST" && (endpoint == "/flags" || endpoint == "/decide") {
         let request = std.json.Value.parse(req.body) ?? return reply(fd, 400, "{}")?
         if !std.crypto.ct_eq(token_of(request), server.token) { return reply(fd, 401, "{}")? }
@@ -222,6 +222,10 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
         if alerts is .Some(res) { return reply_pg(fd, res)? }
         let log_entries = logs_api(server, req)
         if log_entries is .Some(res) { return reply_pg(fd, res)? }
+        // Builder verticals register via // @route markers in their own
+        // files; tooling/port/gen_routes.py regenerates this chain.
+        let generated = generated_routes(server, req) ?? return reply(fd, 503, "{}")?
+        if generated is .Some(res) { return reply_pg(fd, res)? }
     }
     if req.method == "GET" {
         if path == "/_health" { return reply(fd, 200, "{\"status\":\"ok\"}")? }
@@ -252,7 +256,9 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
         if ingestion {
             let events = ""
             let result = "{\"status\":1}"
-            let status = if endpoint.starts_with("/i/v1/") {
+            let status = if endpoint == "/i/v1/logs" {
+                capture_otlp_logs(req, server.token, mut events, mut result)
+            } else if endpoint.starts_with("/i/v1/") {
                 capture_v1(req, server.token, endpoint == "/i/v1/ai/events", mut events, mut result)
             } else { capture(req.body, server.token, endpoint == "/engage", mut events) }
             if status != 200 { return reply(fd, status, "{\"status\":0}")? }
@@ -297,6 +303,7 @@ priv fn serve() needs { std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Net, st
     annotation_migrate(pg)?
     tag_definition_migrate(pg)?
     cookieless_migrate(pg)?
+    generated_migrations(pg)?
     let db = clickhouse_config()?
     let _ = sql(db, "CREATE TABLE IF NOT EXISTS events (team_id UUID, payload String) ENGINE = MergeTree ORDER BY team_id")?
     identity_migrate(db)?
@@ -310,6 +317,7 @@ priv fn serve() needs { std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Net, st
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.eprintln("DashHog listening on http://$bind:$port")
     loop {
+        let _ = (try alerts_evaluate_due(server)).ok()
         let fd = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move fd)
         let req = request(fd, port) ?? {
@@ -325,7 +333,7 @@ priv fn serve() needs { std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Net, st
 priv fn route(fd: std.os.Fd, base: Server, req: Request) needs { std.sys.Env, std.sys.Dns, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
     let path = req.path
     let endpoint = if path.ends_with("/") { path[0..path.len()-1] } else { path }
-    let sdk = req.method == "POST" && (endpoint == "/batch" || endpoint == "/capture" || endpoint == "/e" || endpoint == "/i/v0/e" || endpoint == "/engage" || endpoint == "/flags" || endpoint == "/decide" || endpoint == "/i/v1/analytics/events" || endpoint == "/i/v1/ai/events")
+    let sdk = req.method == "POST" && (endpoint == "/batch" || endpoint == "/capture" || endpoint == "/e" || endpoint == "/i/v0/e" || endpoint == "/engage" || endpoint == "/flags" || endpoint == "/decide" || endpoint == "/i/v1/analytics/events" || endpoint == "/i/v1/ai/events" || endpoint == "/i/v1/logs")
     let surveys = req.method == "GET" && endpoint == "/api/surveys"
     if sdk || surveys {
         let v1 = endpoint.starts_with("/i/v1/")

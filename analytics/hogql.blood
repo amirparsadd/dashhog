@@ -712,6 +712,38 @@ priv fn hog_from_sub_prescan(mut p: HogParser) -> bool {
     true
 }
 
+priv fn hog_cast_type(mut p: HogParser) -> Option<str> {
+    let raw = hog_name(hog_peek(p)) ?? return .None
+    p.pos += 1
+    let lower = std.text.ascii_lower_str(raw)
+    if lower == "nullable" {
+        if !hog_eat(mut p,"(") { return .None }
+        let inner = hog_cast_type(mut p) ?? return .None
+        if !hog_eat(mut p,")") { return .None }
+        return .Some("Nullable($inner)")
+    }
+    let base = if lower == "string" { "String" }
+        else if lower == "int" || lower == "int64" { "Int64" }
+        else if lower == "int32" { "Int32" }
+        else if lower == "uint64" { "UInt64" }
+        else if lower == "float32" { "Float32" }
+        else if lower == "float64" { "Float64" }
+        else if lower == "bool" || lower == "boolean" { "Bool" }
+        else if lower == "date" { "Date" }
+        else if lower == "datetime" { "DateTime" }
+        else if lower == "datetime64" {
+            if hog_eat(mut p,"(") {
+                let precision = hog_unsigned(mut p) ?? return .None
+                if precision > 9 || !hog_eat(mut p,")") { return .None }
+                return .Some("DateTime64($precision)")
+            }
+            "DateTime64(6)"
+        }
+        else if lower == "uuid" { "UUID" }
+        else { return .None }
+    .Some(base.clone())
+}
+
 priv fn hog_primary(mut p: HogParser, depth: u64) -> Option<str> {
     if depth > 12 { return .None }
     let raw = hog_peek(p)
@@ -763,6 +795,35 @@ priv fn hog_primary(mut p: HogParser, depth: u64) -> Option<str> {
         return .Some("$n")
     }
     let name = hog_name(raw) ?? return .None
+    if std.text.eq_ignore_ascii_case(name,"case") {
+        let operand = ""
+        if !std.text.eq_ignore_ascii_case(hog_peek(p),"when") {
+            operand = hog_expr(mut p,depth+1) ?? return .None
+        }
+        let branches: Vec<str> = []
+        while hog_eat(mut p,"when") {
+            let cond = if operand.is_empty() { hog_predicate(mut p,depth+1) ?? return .None } else {
+                let value = hog_expr(mut p,depth+1) ?? return .None
+                "($operand = $value)"
+            }
+            if !hog_eat(mut p,"then") { return .None }
+            let result = hog_expr(mut p,depth+1) ?? return .None
+            branches.push("$cond,$result")
+        }
+        if branches.is_empty() { return .None }
+        let fallback = if hog_eat(mut p,"else") { hog_expr(mut p,depth+1) ?? return .None } else { "NULL" }
+        if !hog_eat(mut p,"end") { return .None }
+        return .Some("multiIf(${std.text.join(branches, ",")},$fallback)")
+    }
+    if std.text.eq_ignore_ascii_case(name,"cast") && hog_peek(p) == "(" {
+        p.pos += 1
+        let inner = hog_expr(mut p,depth+1) ?? return .None
+        if !hog_eat(mut p,"as") { return .None }
+        let type_name = hog_cast_type(mut p) ?? return .None
+        if !hog_eat(mut p,")") { return .None }
+        let target = sql_text(type_name)
+        return .Some("CAST($inner,$target)")
+    }
     // FROM-subquery scope: outer refs resolve by inner output alias only,
     // bare (`cnt`) or through the subquery alias (`c.cnt`); qualified refs
     // through any other name (events.x, the inner events alias) reject,
@@ -1574,6 +1635,21 @@ test "HogQL rejects joins and subqueries outside the bounded subset" {
         let obj = std.json.object()
         obj.push("query",.Str {value:unsupported.clone()})
         assert hog_plan(obj.finish(),"demo",1,0,"UTC","0") is .None
+    }
+}
+
+test "HogQL CASE and CAST emit fixed templates and reject bad types" {
+    let query = std.json.Value.parse(r#"{"query":"select case when event = 'x' then 1 else 0 end as c, cast(count() as string) as s from events"}"#)?
+    let plan = hog_plan(query, "demo", 1, 0, "UTC", "0") ?? fail std.Malformed { at: 0 }
+    assert plan.sql.contains("multiIf(JSONExtractString(payload,unhex('6576656e74')) = unhex('78'),1,0)")
+    assert plan.sql.contains("CAST(count(),unhex('537472696e67'))")
+    let simple = std.json.Value.parse(r#"{"query":"select case event when 'x' then 1 when 'y' then 2 end as c from events"}"#)?
+    let simple_plan = hog_plan(simple, "demo", 1, 0, "UTC", "0") ?? fail std.Malformed { at: 0 }
+    assert simple_plan.sql.contains("multiIf((JSONExtractString(payload,unhex('6576656e74')) = unhex('78')),1,(JSONExtractString(payload,unhex('6576656e74')) = unhex('79')),2,NULL)")
+    for bad in ["select cast(event as bogus) from events", "select case when true then 1 from events", "select cast(event as Nullable(DateTime64(99))) from events"] {
+        let obj = std.json.object()
+        obj.push("query", .Str { value: bad.clone() })
+        assert hog_plan(obj.finish(), "demo", 1, 0, "UTC", "0") is .None
     }
 }
 

@@ -90,6 +90,470 @@ priv fn capture_v1(req: Request, token: str, ai: bool, mut events: str, mut resp
     200
 }
 
+// --- OTLP logs ingestion: POST /i/v1/logs (OTLP/JSON) -> $log events ---
+//
+// Upstream inventory (verify/posthog.rev 91bf421c...):
+// - Route: rust/capture-logs/src/main.rs:214-218 mounts `/v1/logs` and
+//   `/i/v1/logs` to service.rs `export_logs_http`. Auth is the capture-logs
+//   Authorizer over `Authorization: Bearer <project token>` (authorizer.rs
+//   `authorize`, falling back to a `token` query param), validated with
+//   capture::token::validate_token (authorizer.rs:24). Body may be protobuf
+//   or OTLP/JSON; JSON is parsed as ExportLogsServiceRequest
+//   (service.rs:275 parse_otel_message, :563-571 decode-or-JSON), where
+//   `timeUnixNano` int64s arrive as JSON strings (coerce_unix_nano_descendants).
+// - Shape (OTLP/JSON): resourceLogs[].resource.attributes[], scopeLogs[]
+//   .scope{name,version}, logRecords[] with timeUnixNano, observedTimeUnixNano,
+//   severityNumber, severityText, body (AnyValue), attributes[] (key/value
+//   AnyValue), traceId, spanId, flags, eventName. Producer example:
+//   nodejs/src/logs/internal-logs-producer.ts:297-330 toOtlpBody /
+//   products/logs/backend/internal_logs_producer.py:311-324 _encode_otlp_log_record
+//   (severityText upper-case, timeUnixNano as string, body {stringValue}).
+// - Record mapping (rust/capture-logs/src/log_record.rs KafkaLogRow::new):
+//   body stringValue as-is, other AnyValue types JSON-encoded (:111-121);
+//   severity_number > 0 wins over text/body, text normalised unknown->info
+//   (:124-136, :321-339 bands trace=1 debug=5 info=9 warn=13 error=17 fatal=21,
+//   number->text :340-366); service_name = resource attribute "service.name"
+//   (:160); instrumentation_scope = "name@version" (:157-160); trace/span ids
+//   zero-padded when absent/short (:164-168, :352-372); timeUnixNano 0 -> now
+//   (:170-176); timestamps more than 24h past/future clamp to now and stash
+//   the original in attribute "posthog.original_timestamp" (:184-273,
+//   ORIGINAL_TIMESTAMP_ATTRIBUTE :237); attributes/resource_attributes values
+//   are any_value_to_string = JSON text (:449-455). The row goes to the
+//   dedicated logs table (products/logs/backend/schema.sql:3), NOT events:
+//   KafkaLogRow (log_record.rs:22-45) has no distinct_id/person field at all.
+// - Upstream per-record failure: KafkaLogRow::new Err rejects the WHOLE
+//   request with 400 (service.rs:595-608). DashHog diverges per the task:
+//   malformed records are dropped individually and counted in the OTLP
+//   partialSuccess response (below); the batch otherwise continues.
+// - distinct_id: upstream ingestion never assigns one. The read side links a
+//   log to a person only when a log *attribute* holds the person's id:
+//   products/logs/backend/models.py:30-56 DEFAULT_LOGS_DISTINCT_ID_ATTRIBUTE_KEY
+//   = "posthogDistinctId", conventions DISTINCT_ID_ATTRIBUTE_KEY_CONVENTIONS
+//   = [distinct.id, distinct_id, distinctId, distinctID, posthogDistinctId,
+//   posthogDistinctID, posthog_distinct_id, posthog.distinct.id,
+//   posthog.distinct_id] (models.py:40-56), resolved configured-first
+//   (models.py:114). DashHog events need a distinct_id column value, so we
+//   reuse exactly that key order over the record attributes; when no key
+//   matches we synthesise a deterministic per-service anonymous id
+//   ("anon_logs_" + sha256(service.name[/service.instance.id])) and set
+//   $process_person_profile=false so no person is created for log lines
+//   (DashHog-only fallback; upstream creates no person either).
+// - DashHog reader contract (logs.blood): event "$log" with properties
+//   $log_body, $log_severity/severity_number, trace_id, span_id,
+//   service_name, resource_attributes{...}, instrumentation_scope,
+//   event_name, observed_timestamp; remaining flat properties surface as
+//   log `attributes` and reserved keys are stripped (logs.blood:38-59,
+//   log_reserved_key :687-691). There is no upstream attribute prefixing to
+//   mirror (attributes and resource_attributes are separate maps in
+//   schema.sql / log-record-avro.ts:78-94): record attributes stay flat,
+//   resource attributes nest under `resource_attributes`. Values are stored
+//   as native JSON (not capture-logs' JSON-encoded strings) because the
+//   reader JSONExtractString()s flat properties, which unquotes strings.
+// - Auth/response adaptation: same Bearer + valid_capture_token prologue as
+//   capture_v1 above (:7-14), minus the v1 SDK-info headers (OTLP exporters
+//   do not send them). Unknown project tokens are acknowledged with 200 {}
+//   and nothing persisted, mirroring capture_v1's key != token lane (:62)
+//   and capture-logs' unknown-token drop (authorizer.rs). Success body is
+//   OTLP partialSuccess only when records were dropped (rejectedLogRecords
+//   as a JSON string, per protojson int64); otherwise {} like upstream
+//   export_success_response (service.rs:548-558). Protobuf bodies get 415:
+//   this lane is JSON-only. Body-JSON severity sniffing upstream
+//   (try_extract_severity, log_record.rs:398-414) is not reproduced; the
+//   events reader does not do it either, so number bands > severityText
+//   (normalised via logs.blood) > "info" is the whole precedence here.
+
+priv fn otlp_field(obj: std.json.Value, camel: str, snake: str) -> std.json.Value {
+    let value = obj.get(camel) ?? .Null
+    if !value.is_null() { return value.clone() }
+    obj.get(snake) ?? .Null
+}
+
+priv fn otlp_any_value(value: std.json.Value) -> std.json.Value {
+    if !value.is_object() { return value.clone() }
+    let text = value.get("stringValue") ?? .Null
+    if text.is_str() { return text.clone() }
+    if !text.is_null() { return .Str { value: text.encode() } }
+    let flag = value.get("boolValue") ?? .Null
+    if flag.is_bool() { return flag.clone() }
+    for key in ["intValue", "doubleValue"] {
+        let number = value.get(key) ?? .Null
+        if number.is_number() { return number.clone() }
+        if number.is_str() {
+            let raw = number.as_str() ?? ""
+            if otlp_int64(number) is .Some(n) {
+                return std.json.Value.parse("${std.text.show(n)}") ?? .Null
+            }
+            if (try std.num.parse_f64(raw)) is .Ok(_) {
+                return std.json.Value.parse(raw) ?? .Null
+            }
+            return .Str { value: raw.clone() }
+        }
+        if !number.is_null() { return .Null }
+    }
+    let array = value.get("arrayValue") ?? .Null
+    if array.is_object() {
+        let parts: Vec<str> = []
+        let raw_items = array.get("values") ?? .Null
+        if raw_items.is_array() {
+            for i in 0..raw_items.len() { parts.push(otlp_any_value(raw_items.at(i) ?? .Null).encode()) }
+        }
+        return std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? .Null
+    }
+    let kvlist = value.get("kvlistValue") ?? .Null
+    if kvlist.is_object() {
+        let object = std.json.object()
+        let entries = kvlist.get("values") ?? .Null
+        if entries.is_array() {
+            for i in 0..entries.len() {
+                let entry = entries.at(i) ?? .Null
+                if entry.is_object() {
+                    let key = field(entry, "key")
+                    if !key.is_empty() { object.push(key, otlp_any_value(entry.get("value") ?? .Null)) }
+                }
+            }
+        }
+        return object.finish()
+    }
+    let bytes = value.get("bytesValue") ?? .Null
+    if bytes.is_str() { return bytes.clone() }
+    .Null
+}
+
+// Strict int64 for protojson fields that arrive as numbers or numeric
+// strings (timeUnixNano is a string in OTLP/JSON; see header). None -> drop
+// the record (upstream fails the row, log_record.rs:170-176 try_into).
+priv fn otlp_int64(value: std.json.Value) -> Option<i64> {
+    if value.as_i64() is .Some(n) { return .Some(n) }
+    if value.as_u64() is .Some(n) {
+        if n <= 9223372036854775807 { return .Some(n.to_i64()) }
+        return .None
+    }
+    if value.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) && f == std.f64.trunc(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+            return .Some(f.to_i64())
+        }
+        return .None
+    }
+    if value.is_str() {
+        let raw = (value.as_str() ?? "").trim()
+        let digits = if raw.starts_with("-") { raw[1..].clone() } else { raw.clone() }
+        let shape_ok = !digits.is_empty()
+        let nonzero = false
+        for c in digits.chars() {
+            if c < 48 || c > 57 { shape_ok = false }
+            if c != 48 { nonzero = true }
+        }
+        if shape_ok {
+            let n = std.num.parse_i64(raw) ?? 0
+            if n != 0 || !nonzero { return .Some(n) }
+            return .None
+        }
+        if (try std.num.parse_f64(raw)) is .Ok(f) && std.f64.is_finite(f) && f == std.f64.trunc(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+            return .Some(f.to_i64())
+        }
+    }
+    .None
+}
+
+priv fn otlp_rfc3339(ns: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+// OTLP attributes[] -> one flat object of native values. None when the
+// field is present but not an array (record-level malformation); entries
+// without a string key are skipped, later duplicates win (upstream
+// HashMap collect, log_record.rs:145-158 / :380-395).
+priv fn otlp_attrs_object(value: std.json.Value) -> Option<std.json.Value> {
+    if value.is_null() { return .Some(std.json.Value.parse("{}") ?? .Null) }
+    if !value.is_array() { return .None }
+    let object = std.json.object()
+    for i in 0..value.len() {
+        let entry = value.at(i) ?? .Null
+        if !entry.is_object() { continue }
+        let key = field(entry, "key")
+        if key.is_empty() { continue }
+        object.push(key, otlp_any_value(entry.get("value") ?? .Null))
+    }
+    .Some(object.finish())
+}
+
+priv fn otlp_scope_text(scope: std.json.Value) -> str {
+    if !scope.is_object() { return "" }
+    let name = field(scope, "name")
+    let version = field(scope, "version")
+    if name.is_empty() { return version }
+    if version.is_empty() { return name }
+    "$name@$version"
+}
+
+priv fn otlp_attr_text(attrs: std.json.Value, key: str) -> str {
+    let value = attrs.get(key) ?? .Null
+    if value.is_str() { return value.as_str() ?? "" }
+    if value.is_number() || value.is_bool() { return value.encode() }
+    ""
+}
+
+// models.py:40-56 conventions, configured default (posthogDistinctId) first.
+priv fn otlp_distinct_id(attrs: std.json.Value) -> str {
+    for key in ["posthogDistinctId", "distinct.id", "distinct_id", "distinctId", "distinctID", "posthogDistinctID", "posthog_distinct_id", "posthog.distinct.id", "posthog.distinct_id"] {
+        let raw = otlp_attr_text(attrs, key).trim().clone()
+        if raw.is_empty() { continue }
+        if raw.len() <= 200 { return raw }
+        let truncated = ""
+        let count: u64 = 0
+        for c in raw.chars() {
+            if count == 200 { break }
+            std.text.push_char(mut truncated, c)
+            count += 1
+        }
+        return truncated
+    }
+    ""
+}
+
+priv fn otlp_synthetic_distinct_id(resource_attrs: std.json.Value) -> str {
+    let service = otlp_attr_text(resource_attrs, "service.name").trim().clone()
+    let instance = otlp_attr_text(resource_attrs, "service.instance.id").trim().clone()
+    let seed = if instance.is_empty() { service } else if service.is_empty() { instance } else { "$service/$instance" }
+    "anon_logs_${std.enc.hex_32(std.crypto.sha256(seed))}"
+}
+
+// Keys already emitted as reserved $log properties (logs.blood
+// log_reserved_key :687-691) or carrying the timestamp-override stash:
+// a record attribute with one of these names would shadow the mapped
+// field in the flat event, so it is not copied across.
+priv fn otlp_reserved_attr(key: str) -> bool {
+    if key.starts_with("$$") { return true }
+    let reserved: Vec<str> = ["$$log_body", "body", "message", "$$message", "log_body", "$$log", "$$log_severity", "severity_text", "severity_level", "level", "severity", "$$severity", "log_level", "$$log_level", "level_text", "severity_number", "$$log_severity_number", "severityNumber", "trace_id", "$$trace_id", "traceId", "span_id", "$$span_id", "spanId", "service_name", "$$service_name", "service", "service.name", "$$log_service_name", "resource_attributes", "observed_timestamp", "$$log_observed_timestamp", "instrumentation_scope", "event_name", "$$log_event_name", "posthog.original_timestamp"]
+    reserved.contains(key)
+}
+
+// One OTLP logRecord -> one $log Captured event, or None when the record
+// is malformed and must be dropped (see header for the drop list).
+// resource_attrs is the already-flattened resource object for its
+// resourceLogs entry; now_ns is receipt time (observed_timestamp and the
+// 24h clamp window, log_record.rs:184-273).
+priv fn otlp_log_event(record: std.json.Value, resource_attrs: std.json.Value, scope: str, uuid: str, now_ns: i64) -> Option<Captured> {
+    if !record.is_object() { return .None }
+    let attrs = otlp_attrs_object(record.get("attributes") ?? .Null) ?? return .None
+    let body_raw = record.get("body") ?? .Null
+    if body_raw.is_array() { return .None }
+    let body_value = if body_raw.is_null() { std.json.Value.Null } else { otlp_any_value(body_raw) }
+    let body = if body_value.is_str() { body_value.as_str() ?? "" } else if body_value.is_null() { "" } else { body_value.encode() }
+    let severity_raw = otlp_field(record, "severityNumber", "severity_number")
+    let severity_explicit = if severity_raw.is_null() { 0 } else { otlp_int64(severity_raw) ?? return .None }
+    let severity_text = (if severity_explicit > 0 {
+        log_severity_from_number(severity_explicit)
+    } else {
+        let mapped = log_severity_normalize(field(record, "severityText"))
+        let mapped = if mapped.is_empty() { log_severity_normalize(field(record, "severity_text")) } else { mapped }
+        if mapped == "trace" || mapped == "debug" || mapped == "info" || mapped == "warn" || mapped == "error" || mapped == "fatal" { mapped } else { "info" }
+    }).clone()
+    let severity_number = if severity_explicit > 0 { severity_explicit } else { log_severity_number_of(severity_text).to_i64() }
+    let trace_raw = otlp_field(record, "traceId", "trace_id")
+    if !trace_raw.is_null() && !trace_raw.is_str() { return .None }
+    let span_raw = otlp_field(record, "spanId", "span_id")
+    if !span_raw.is_null() && !span_raw.is_str() { return .None }
+    let trace_id = if trace_raw.is_str() { (trace_raw.as_str() ?? "").trim().clone() } else { "" }
+    let span_id = if span_raw.is_str() { (span_raw.as_str() ?? "").trim().clone() } else { "" }
+    let event_name = field(record, "eventName")
+    let event_name = if event_name.is_empty() { field(record, "event_name") } else { event_name }
+    let time_raw = otlp_field(record, "timeUnixNano", "time_unix_nano")
+    let parsed_ns = if time_raw.is_null() { 0 } else { otlp_int64(time_raw) ?? return .None }
+    let earliest = std.i64.saturating_sub(now_ns, 86_400_000_000_000)
+    let latest = std.i64.saturating_add(now_ns, 86_400_000_000_000)
+    let overridden = parsed_ns != 0 && (parsed_ns < earliest || parsed_ns > latest)
+    let stamp_ns = if parsed_ns == 0 || overridden { now_ns } else { parsed_ns }
+    let service_name = otlp_attr_text(resource_attrs, "service.name")
+    let distinct_id = otlp_distinct_id(attrs)
+    let synthetic = distinct_id.is_empty()
+    let distinct_id = if synthetic { otlp_synthetic_distinct_id(resource_attrs) } else { distinct_id }
+    let props = std.json.object()
+    props.push("$$log_body", .Str { value: body.clone() })
+    props.push("$$log_severity", .Str { value: severity_text.clone() })
+    props.push("severity_number", std.json.Value.parse("${std.text.show(severity_number)}") ?? .Null)
+    if !trace_id.is_empty() { props.push("trace_id", .Str { value: trace_id }) }
+    if !span_id.is_empty() { props.push("span_id", .Str { value: span_id }) }
+    if !service_name.trim().is_empty() { props.push("service_name", .Str { value: service_name.trim().clone() }) }
+    if resource_attrs is .Object { keys, values } {
+        if keys.len() != 0 {
+            let nested = std.json.object()
+            for i in 0..keys.len() { nested.push(keys[i].clone(), values[i].clone()) }
+            props.push("resource_attributes", nested.finish())
+        }
+    }
+    if !scope.is_empty() { props.push("instrumentation_scope", .Str { value: scope.clone() }) }
+    if !event_name.is_empty() { props.push("event_name", .Str { value: event_name }) }
+    props.push("observed_timestamp", .Str { value: otlp_rfc3339(now_ns) })
+    if attrs is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if otlp_reserved_attr(keys[i]) { continue }
+            props.push(keys[i].clone(), values[i].clone())
+        }
+    }
+    if overridden { props.push("posthog.original_timestamp", .Str { value: otlp_rfc3339(parsed_ns) }) }
+    if synthetic { props.push("$$process_person_profile", .Bool { value: false }) }
+    .Some(Captured { uuid: uuid.clone(), timestamp: otlp_rfc3339(stamp_ns), properties: props.finish(), event: "$$log", distinct_id })
+}
+
+priv fn otlp_logs_count(body: std.json.Value) -> u64 {
+    let total: u64 = 0
+    let resources = otlp_field(body, "resourceLogs", "resource_logs")
+    if !resources.is_array() { return 0 }
+    for r in 0..resources.len() {
+        let scopes = otlp_field(resources.at(r) ?? .Null, "scopeLogs", "scope_logs")
+        if !scopes.is_array() { continue }
+        for s in 0..scopes.len() {
+            let records = otlp_field(scopes.at(s) ?? .Null, "logRecords", "log_records")
+            if records.is_array() { total += records.len() }
+        }
+    }
+    total
+}
+
+// Pure batch translator: uuids are minted by the caller (one per record in
+// wire order, dropped records consume theirs). Returns the staged NDJSON
+// events payload plus (accepted, dropped) counts. A resource whose
+// attributes are malformed drops every record under it (counted); a
+// missing/non-array scopeLogs or logRecords contributes nothing. When the
+// caller supplies fewer uuids than records, the rest are dropped.
+priv fn otlp_logs_translate(body: std.json.Value, now_ns: i64, uuids: Vec<str>) -> (str, u64, u64) {
+    let staged = ""
+    let accepted: u64 = 0
+    let dropped: u64 = 0
+    let cursor: u64 = 0
+    let resources = otlp_field(body, "resourceLogs", "resource_logs")
+    if !resources.is_array() { return (staged, accepted, dropped) }
+    for r in 0..resources.len() {
+        let resource_entry = resources.at(r) ?? .Null
+        if !resource_entry.is_object() { dropped += 1; continue }
+        let resource = resource_entry.get("resource") ?? .Null
+        let resource_attrs = if resource.is_object() { otlp_attrs_object(resource.get("attributes") ?? .Null) } else { Option.Some(std.json.Value.parse("{}") ?? .Null) }
+        let scopes = otlp_field(resource_entry, "scopeLogs", "scope_logs")
+        if !scopes.is_array() { continue }
+        for s in 0..scopes.len() {
+            let scope_entry = scopes.at(s) ?? .Null
+            if !scope_entry.is_object() { dropped += 1; continue }
+            let scope_text = otlp_scope_text(scope_entry.get("scope") ?? .Null)
+            let records = otlp_field(scope_entry, "logRecords", "log_records")
+            if !records.is_array() { continue }
+            for i in 0..records.len() {
+                if cursor >= uuids.len() || uuids[cursor].is_empty() || resource_attrs is .None { cursor += 1; dropped += 1; continue }
+                let attrs_obj = resource_attrs ?? .Null
+                let event = otlp_log_event(records.at(i) ?? .Null, attrs_obj, scope_text, uuids[cursor], now_ns)
+                cursor += 1
+                if event is .Some(captured) {
+                    staged.push(std.json.encode(captured))
+                    staged.push("\n")
+                    accepted += 1
+                } else {
+                    dropped += 1
+                }
+            }
+        }
+    }
+    (staged, accepted, dropped)
+}
+
+// POST /i/v1/logs (OTLP/JSON). Mirrors capture_v1's token prologue and
+// unknown-token acknowledgement; drops are per-record (see header).
+priv fn capture_otlp_logs(req: Request, token: str, mut events: str, mut response: str) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let auth = req.headers.get("authorization") ?? return 401
+    if !auth.starts_with("Bearer ") { return 400 }
+    let key = auth[7..]
+    if !valid_capture_token(key) { return 401 }
+    let content = req.headers.get("content-type") ?? return 400
+    if content.split(";")[0].trim() != "application/json" { return 415 }
+    let encoding = req.headers.get("content-encoding") ?? "identity"
+    if encoding != "identity" && encoding != "gzip" { return 415 }
+    let body = std.json.Value.parse(req.body) ?? return 400
+    if !body.is_object() { return 400 }
+    let resources = otlp_field(body, "resourceLogs", "resource_logs")
+    if !resources.is_array() { return 400 }
+    if key != token {
+        response = "{}"
+        return 200
+    }
+    let total = otlp_logs_count(body)
+    let uuids: Vec<str> = []
+    for _ in 0..total {
+        uuids.push((std.Uuid.v7() ?? return 500).text())
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let (staged, accepted, dropped) = otlp_logs_translate(body, now_ns, uuids)
+    let _ = accepted
+    events.push(staged)
+    if dropped == 0 {
+        response = "{}"
+    } else {
+        let detail = "$dropped log record(s) dropped as malformed; batch otherwise accepted"
+        response = "{\"partialSuccess\":{\"rejectedLogRecords\":\"$dropped\",\"errorMessage\":${std.json.encode(detail)}}}"
+    }
+    200
+}
+
+test "OTLP logs map severity bands, attributes and identity like upstream" {
+    let now_ns = 1578744000000000000
+    let body = std.json.Value.parse("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"api\"}},{\"key\":\"service.instance.id\",\"value\":{\"stringValue\":\"i-1\"}},{\"key\":\"host.name\",\"value\":{\"stringValue\":\"h1\"}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"my.scope\",\"version\":\"1.2\"},\"logRecords\":[{\"timeUnixNano\":\"1578744000000000000\",\"severityNumber\":17,\"severityText\":\"ERROR\",\"body\":{\"stringValue\":\"boom failed\"},\"attributes\":[{\"key\":\"posthogDistinctId\",\"value\":{\"stringValue\":\"user-42\"}},{\"key\":\"http.status\",\"value\":{\"intValue\":\"500\"}},{\"key\":\"retry\",\"value\":{\"boolValue\":true}},{\"key\":\"trace_id\",\"value\":{\"stringValue\":\"shadowed\"}}],\"traceId\":\"abc123\",\"spanId\":\"def456\",\"eventName\":\"startup\"},{\"timeUnixNano\":1578744001000000000,\"severityNumber\":0,\"severityText\":\"WARNING\",\"body\":{\"stringValue\":\"careful\"},\"attributes\":[]}]}]}]}")?
+    let uuids: Vec<str> = ["00000000-0000-7000-8000-000000000001", "00000000-0000-7000-8000-000000000002"]
+    let (staged, accepted, dropped) = otlp_logs_translate(body, now_ns, uuids)
+    assert accepted == 2 && dropped == 0
+    let lines: Vec<str> = []
+    for line in staged.lines() { if !line.is_empty() { lines.push(line.clone()) } }
+    assert lines.len() == 2
+    let first = std.json.Value.parse(lines[0])?
+    assert field(first, "event") == "$$log"
+    assert field(first, "distinct_id") == "user-42"
+    assert field(first, "timestamp") == "2020-01-11T12:00:00Z"
+    let props = first.get("properties") ?? .Null
+    assert field(props, "$$log_body") == "boom failed"
+    assert field(props, "$$log_severity") == "error"
+    assert trend_field(props, "severity_number").as_i64() == .Some(17)
+    assert field(props, "trace_id") == "abc123"
+    assert field(props, "span_id") == "def456"
+    assert field(props, "service_name") == "api"
+    assert field(props, "event_name") == "startup"
+    assert field(props, "instrumentation_scope") == "my.scope@1.2"
+    assert field(props, "observed_timestamp") == "2020-01-11T12:00:00Z"
+    assert field(props, "http.status") == ""
+    assert trend_field(props, "http.status").as_i64() == .Some(500)
+    assert trend_field(props, "retry").as_bool() == .Some(true)
+    assert trend_field(trend_field(props, "resource_attributes"), "host.name").as_str() == .Some("h1")
+    assert trend_field(props, "posthog.original_timestamp").is_null()
+    let second = std.json.Value.parse(lines[1])?
+    assert field(second, "distinct_id").starts_with("anon_logs_")
+    let second_props = second.get("properties") ?? .Null
+    assert field(second_props, "$$log_severity") == "warn"
+    assert trend_field(second_props, "severity_number").as_i64() == .Some(13)
+    assert trend_field(second_props, "$$process_person_profile").as_bool() == .Some(false)
+    assert otlp_logs_translate(std.json.Value.parse("{\"resourceLogs\":[]}")?, now_ns, []) == ("", 0, 0)
+}
+
+test "OTLP logs severity number bands follow the OTel ladder" {
+    let empty = std.json.Value.parse("{}")?
+    let cases: Vec<(i64, str)> = [(1, "trace"), (4, "trace"), (5, "debug"), (8, "debug"), (9, "info"), (12, "info"), (13, "warn"), (16, "warn"), (17, "error"), (20, "error"), (21, "fatal"), (24, "fatal"), (25, "fatal")]
+    for (number, expected) in cases {
+        let record = std.json.Value.parse("{\"severityNumber\":$number,\"body\":{\"stringValue\":\"x\"}}")?
+        let event = otlp_log_event(record, empty, "", "00000000-0000-7000-8000-000000000001", 1578744000000000000) ?? fail std.Malformed { at: 0 }
+        let props = event.properties
+        assert field(props, "$$log_severity") == expected
+        assert trend_field(props, "severity_number").as_i64() == .Some(number)
+    }
+}
+
+test "OTLP logs drop malformed records per-record and clamp stale timestamps" {
+    let now_ns = 1578744000000000000
+    let body = std.json.Value.parse("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"api\"}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"s\"},\"logRecords\":[{\"timeUnixNano\":\"not-a-number\",\"body\":{\"stringValue\":\"bad ts\"}},{\"timeUnixNano\":\"1578744000000000000\",\"severityNumber\":\"high\",\"body\":{\"stringValue\":\"bad sev\"}},{\"timeUnixNano\":\"1578000000000000000\",\"severityText\":\"info\",\"body\":{\"stringValue\":\"stale\"}},42]}]}]}")?
+    let (staged, accepted, dropped) = otlp_logs_translate(body, now_ns, ["00000000-0000-7000-8000-000000000001", "00000000-0000-7000-8000-000000000002", "00000000-0000-7000-8000-000000000003", "00000000-0000-7000-8000-000000000004"])
+    assert accepted == 1 && dropped == 3
+    let event = std.json.Value.parse(staged.trim())?
+    assert field(event, "timestamp") == "2020-01-11T12:00:00Z"
+    let props = event.get("properties") ?? .Null
+    assert field(props, "$$log_body") == "stale"
+    assert field(props, "posthog.original_timestamp") == "2020-01-02T21:20:00Z"
+    assert otlp_log_event(std.json.Value.parse(r#"{"attributes":{"k":"v"}}"#)?, std.json.Value.parse("{}")?, "", "u", now_ns) is .None
+    assert otlp_log_event(std.json.Value.parse(r#"{"traceId":123}"#)?, std.json.Value.parse("{}")?, "", "u", now_ns) is .None
+}
 
 // rust/capture/src/v1/analytics/constants.rs ILLEGAL_DISTINCT_IDS
 priv fn illegal_distinct_id(id: str) -> bool {

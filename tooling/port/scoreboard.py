@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Regenerate docs/parity-scoreboard.md from the upstream route inventory
+and the resources actually dispatched in analytics/*.blood.
+
+Upstream registrations are extracted from `router.register("prefix", ...)`
+calls in the pinned PostHog tree (.reference/posthog). A registration counts
+as implemented when any path segment of its prefix is dispatched by a
+DashHog Blood handler (resource guard literals such as `parts[4]=="x"`,
+`endpoint=="/x"`, or `/api/projects/1/x` literals). The match is a heuristic
+segment match, deliberately conservative to implement and easy to audit:
+when in doubt, open the cited Blood file.
+
+Run from the repo root:  python3 tooling/port/scoreboard.py [--check]
+"""
+
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+UPSTREAM = ROOT / ".reference" / "posthog"
+OUT = ROOT / "docs" / "parity-scoreboard.md"
+
+REGISTER_RE = re.compile(r"""\.register\(\s*['\"]([^'\"]+)['\"]""")
+SEG_PATTERNS = [
+    re.compile(r"""parts\[4\]\s*(?:==|!=)\s*"([^"]+)\""""),
+    re.compile(r"""endpoint\s*==\s*"/([^"/]+)\""""),
+    re.compile(r""""/api/(?:projects|environments|organizations)/[^"]*?/([a-z_][a-z0-9_]*)\""""),
+    re.compile(r"""path\s*==\s*"/api/([^"/]+)\""""),
+    re.compile(r"""starts_with\("/api/(?:projects|environments)/1/([a-z_][a-z0-9_]*)\""""),
+]
+
+
+def area_of(path: Path) -> str:
+    rel = path.relative_to(UPSTREAM)
+    parts = rel.parts
+    if parts[0] == "products" and len(parts) > 1:
+        return f"products/{parts[1]}"
+    if parts[0] == "posthog":
+        return "posthog/core"
+    if parts[0] == "ee":
+        return "ee"
+    return parts[0]
+
+
+GIT_REGISTER_RE = re.compile(
+    r"""([A-Za-z_][\w.]*)\.register\(\s*r?['\"]([^'\"]+)['\"]"""
+)
+
+
+def registrations():
+    """Extract router registrations at the pinned rev via git grep.
+
+    The .reference/posthog checkout is sparse (fixtures only), so the full
+    tree at verify/posthog.rev is searched without checking it out.
+    Registrations often put the prefix on the line after `.register(`,
+    so grep context lines are joined back into logical lines first.
+    """
+    import subprocess
+
+    pin = (ROOT / "verify" / "posthog.rev").read_text().strip()
+    out = subprocess.run(
+        ["git", "-C", str(UPSTREAM), "grep", "-n", "-A3", "-E",
+         r"[A-Za-z_][A-Za-z0-9_.]*\.register\(",
+         pin, "--", "*.py"],
+        capture_output=True, text=True, timeout=600,
+    )
+    if out.returncode not in (0, 1):
+        raise SystemExit(f"git grep failed: {out.stderr.strip()[:300]}")
+    regs = []
+    seen = set()
+    current_path = None
+    buf = None
+
+    def flush():
+        if buf is None or current_path is None:
+            return
+        rm = GIT_REGISTER_RE.search(buf)
+        if not rm:
+            return
+        receiver, prefix = rm.group(1), rm.group(2)
+        if "router" not in receiver.lower():
+            return
+        key = (current_path, prefix)
+        if key in seen:
+            return
+        seen.add(key)
+        regs.append((area_of(UPSTREAM / current_path), prefix, current_path))
+
+    for ln in out.stdout.splitlines():
+        m = re.match(r"^[^:]+:([^:]+):(\d+):(.*)$", ln)
+        kind = "match"
+        if not m:
+            m = re.match(r"^[^:]+:([^:]+)-(\d+)-(.*)$", ln)
+            kind = "ctx"
+        if not m:
+            continue
+        path, _lineno, content = m.group(1), m.group(2), m.group(3)
+        if kind == "match":
+            flush()
+            current_path = path
+            buf = content
+        elif buf is not None and path == current_path:
+            buf += " " + content.strip()
+    flush()
+    regs.sort(key=lambda r: (r[0], r[1], r[2]))
+    return regs
+
+
+def implemented_segments():
+    segs = set()
+    for path in sorted((ROOT / "analytics").glob("*.blood")):
+        text = path.read_text(errors="ignore")
+        for pat in SEG_PATTERNS:
+            segs.update(pat.findall(text))
+    # Hand-wired literals that use variables (e.g. $family) still dispatch
+    # everything under /api/projects/1/<resource>/ generically in a few
+    # handlers; the segment set above covers the explicit guards.
+    return segs
+
+
+def segments(prefix: str):
+    out = []
+    for seg in prefix.split("/"):
+        seg = seg.strip()
+        if seg and not (seg.startswith("{") and seg.endswith("}")):
+            out.append(seg)
+    return out
+
+
+def main():
+    check_only = "--check" in sys.argv
+    regs = registrations()
+    impl = implemented_segments()
+    areas = {}
+    missing = []
+    done = 0
+    for area, prefix, src in regs:
+        hit = any(seg in impl for seg in segments(prefix))
+        a = areas.setdefault(area, [0, 0])
+        a[1] += 1
+        if hit:
+            a[0] += 1
+            done += 1
+        else:
+            missing.append((area, prefix, src))
+    total = len(regs)
+    pct = (1000 * done // total) / 10 if total else 0.0
+    lines = [
+        "# Parity scoreboard",
+        "",
+        "Generated by `python3 tooling/port/scoreboard.py` from the pinned upstream",
+        "route registrations in `.reference/posthog` and the resource guards in",
+        "`analytics/*.blood`. A registration counts as implemented when any segment",
+        "of its prefix is dispatched by a Blood handler. This is a breadth measure,",
+        "not a depth measure — see `verify/parity.mjs` for the reviewed ledger.",
+        "",
+        f"**Registrations implemented: {done}/{total} ({pct:.1f}%)**",
+        "",
+        "| Area | Implemented | Registrations | % |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for area in sorted(areas, key=lambda a: (-areas[a][1], a)):
+        h, t = areas[area]
+        lines.append(f"| {area} | {h} | {t} | {1000 * h // t / 10 if t else 0:.1f}% |")
+    lines += ["", "## Unimplemented registrations", ""]
+    lines.append(f"({len(missing)} remaining)")
+    lines.append("")
+    for area, prefix, src in missing:
+        lines.append(f"- `{prefix}` — {src}")
+    lines.append("")
+    text = "\n".join(lines)
+    if check_only:
+        if not OUT.exists() or OUT.read_text() != text:
+            print("docs/parity-scoreboard.md is stale; run python3 tooling/port/scoreboard.py", file=sys.stderr)
+            return 1
+        print("ok: parity scoreboard current")
+        return 0
+    OUT.write_text(text)
+    print(f"wrote {OUT.relative_to(ROOT)}: {done}/{total} ({pct:.1f}%)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

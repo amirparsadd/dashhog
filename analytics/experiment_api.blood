@@ -52,14 +52,55 @@ priv fn experiment_api(server: Server, req: Request) -> Option<PgResponse> needs
 // --- Breakdown / winsorization / CUPED config (hogql_queries) ----------------
 // BreakdownFilter parsing mirrors experiment_query_runner.py
 // _get_breakdowns_for_builder (max 3, element breakdowns rejected) and
-// breakdown_injector.py: only event properties can be read from the event
-// payload this scan sees, and a missing value takes the upstream null label.
+// breakdown_injector.py build_breakdown_exprs (57-95): each entity takes its
+// breakdown value from its first exposure, missing takes the null label.
+// Kinds: "event" (event payload), "person" (persons_mirror properties via
+// the LEFT JOIN in experiment_breakdown_join), "group" (the exposure event's
+// $$group_<index> key, bounded 0..=4 like trends_breakdown_spec in
+// grouped_queries.blood; upstream reads arbitrary group properties through
+// the group_N lazy join, which DashHog has no ClickHouse groups mirror for,
+// so the requested property name is not consulted beyond validation).
+// Cohort (and element/hogql/session/warehouse) breakdowns clean-reject.
+// Person $$virt_* expression fields are not in the mirrored properties JSON
+// (trends_breakdown_spec divergence) and clean-reject. A present group
+// index on a non-group spec keeps the old rejection; group indexes default
+// to 0 when absent.
 priv struct ExperimentBreakdownSpec {
     priv property: str
+    priv kind: str
+    priv group_index: u64
 }
 
 priv fn experiment_breakdown_property(value: std.json.Value) -> str {
     value.as_str() ?? value.encode()
+}
+
+// First present integer among key spellings: .Some(.Some(n)) present,
+// .Some(.None) absent everywhere, .None present-but-not-an-integer.
+priv fn experiment_breakdown_index(node: std.json.Value, keys: Vec<str>) -> Option<Option<u64>> {
+    for key in keys {
+        let v = trend_field(node, key)
+        if !v.is_null() {
+            let n = v.as_u64() ?? return .None
+            return .Some(.Some(n))
+        }
+    }
+    .Some(.None)
+}
+
+priv fn experiment_breakdown_kind(raw: str) -> Option<str> {
+    if raw.is_empty() || raw == "event" { return .Some("event") }
+    if raw == "person" { return .Some("person") }
+    if raw == "group" { return .Some("group") }
+    .None
+}
+
+// Effective property: group specs read the $$group_<index> event key;
+// person specs reject $$virt_* (not mirrored); other specs keep the name.
+priv fn experiment_breakdown_effective(kind: str, property: str, group_index: u64) -> Option<str> {
+    if kind == "group" { return .Some("$$group_$group_index") }
+    if kind == "person" && property.starts_with("$$virt_") { return .None }
+    .Some(property.clone())
 }
 
 priv fn experiment_breakdown_specs(filter: std.json.Value) -> Option<Vec<ExperimentBreakdownSpec>> {
@@ -71,30 +112,45 @@ priv fn experiment_breakdown_specs(filter: std.json.Value) -> Option<Vec<Experim
         for i in 0..listed.len() {
             let item = listed.at(i) ?? return .None
             if !item.is_object() { return .None }
-            let kind = trend_text(item, "type")
-            if kind == "element" || (!kind.is_empty() && kind != "event") { return .None }
-            if !trend_field(item, "group_type_index").is_null() { return .None }
+            let kind = experiment_breakdown_kind(trend_text(item, "type")) ?? return .None
+            let found = experiment_breakdown_index(item, ["group_type_index", "groupTypeIndex"]) ?? return .None
+            let group_index: u64 = 0
+            if kind == "group" {
+                if found is .Some(n) { group_index = n }
+                if group_index > 4 { return .None }
+            } else if found is .Some(_) { return .None }
             let property = experiment_breakdown_property(trend_field(item, "property"))
             if property.is_empty() { return .None }
-            specs.push(ExperimentBreakdownSpec { property })
+            let effective = experiment_breakdown_effective(kind, property, group_index) ?? return .None
+            specs.push(ExperimentBreakdownSpec { property: effective, kind, group_index })
         }
         return .Some(specs)
     }
-    let mode = trend_text(filter, "breakdown_type")
-    if (!mode.is_empty() && mode != "event") || !trend_field(filter, "breakdown_group_type_index").is_null() { return .None }
+    let snake = trend_text(filter, "breakdown_type")
+    let camel = trend_text(filter, "breakdownType")
+    if !snake.is_empty() && !camel.is_empty() && snake != camel { return .None }
+    let kind = experiment_breakdown_kind(if snake.is_empty() { camel } else { snake.clone() }) ?? return .None
+    let found = experiment_breakdown_index(filter, ["breakdown_group_type_index", "breakdownGroupTypeIndex"]) ?? return .None
+    let group_index: u64 = 0
+    if kind == "group" {
+        if found is .Some(n) { group_index = n }
+        if group_index > 4 { return .None }
+    } else if found is .Some(_) { return .None }
     if trend_field(filter, "breakdown_normalize_url") == (.Bool { value: true }) { return .None }
     let raw = trend_field(filter, "breakdown")
     if raw.is_null() { return .Some([]) }
     if raw is .Str { value } {
         if value.is_empty() { return .Some([]) }
-        return .Some([ExperimentBreakdownSpec { property: value.clone() }])
+        let effective = experiment_breakdown_effective(kind, value, group_index) ?? return .None
+        return .Some([ExperimentBreakdownSpec { property: effective, kind, group_index }])
     }
     if !raw.is_array() || raw.len() > 3 { return .None }
     let specs: Vec<ExperimentBreakdownSpec> = []
     for i in 0..raw.len() {
         let property = experiment_breakdown_property(raw.at(i) ?? return .None)
         if property.is_empty() { return .None }
-        specs.push(ExperimentBreakdownSpec { property })
+        let effective = experiment_breakdown_effective(kind, property, group_index) ?? return .None
+        specs.push(ExperimentBreakdownSpec { property: effective, kind: kind.clone(), group_index })
     }
     .Some(specs)
 }
@@ -105,12 +161,39 @@ priv fn experiment_breakdown_expr(property: str) -> str {
     "multiIf($raw IN ('','null'),$label,JSONType($raw)='String',JSONExtractString($raw),$raw)"
 }
 
+// Person branch (get_properties_chain "person" -> person.properties): same
+// deduped persons_mirror LEFT JOIN shape as hogql.blood / grouped_queries
+// trend_person_join, on resolved_person_id; deleted tombstones and
+// missing/null tokens read the null sentinel. The hits scan joins it only
+// when a person spec is present, so event/plain SQL stays byte-identical.
+priv fn experiment_person_join() -> str {
+    "LEFT JOIN (SELECT team_id,person_uuid,argMax(properties,version) AS person_properties,argMax(is_deleted,version) AS person_is_deleted FROM persons_mirror GROUP BY team_id,person_uuid) AS pm ON pm.team_id=events_with_people.team_id AND concat('p:',pm.person_uuid)=events_with_people.resolved_person_id"
+}
+
+priv fn experiment_person_breakdown_expr(property: str) -> str {
+    let raw = "JSONExtractRaw(pm.person_properties,${sql_text(property)})"
+    let label = sql_text("$$$$_posthog_breakdown_null_$$$$")
+    "multiIf(pm.person_is_deleted=1,$label,$raw IN ('','null'),$label,JSONType($raw)='String',JSONExtractString($raw),$raw)"
+}
+
+priv fn experiment_breakdown_expr_for_spec(spec: ExperimentBreakdownSpec) -> str {
+    if spec.kind == "person" { return experiment_person_breakdown_expr(spec.property) }
+    experiment_breakdown_expr(spec.property)
+}
+
+priv fn experiment_breakdown_join(specs: Vec<ExperimentBreakdownSpec>) -> str {
+    for spec in specs {
+        if spec.kind == "person" { return " ${experiment_person_join()}" }
+    }
+    ""
+}
+
 priv fn experiment_breakdown_hits_cols(specs: Vec<ExperimentBreakdownSpec>) -> str {
     let cols = ""
     let index: u64 = 0
     for spec in specs {
         index += 1
-        cols.push(", ${experiment_breakdown_expr(spec.property)} AS breakdown_value_$index")
+        cols.push(", ${experiment_breakdown_expr_for_spec(spec)} AS breakdown_value_$index")
     }
     cols
 }
@@ -967,6 +1050,7 @@ priv fn experiment_extended_mean_results(server: Server, doc: std.json.Value, me
     let bd_group = experiment_breakdown_group_cols(specs)
     let bd_by = if specs.is_empty() { "" } else { " GROUP BY ${bd_group[1..bd_group.len()].clone()}" }
     let bd_order = if specs.is_empty() { "variant" } else { "${bd_group[1..bd_group.len()].clone()},variant" }
+    let bd_join = experiment_breakdown_join(specs)
     let scan_start = if cuped.enabled { "parseDateTime64BestEffort($start,6)-toIntervalDay(${cuped.lookback_days})" } else { "parseDateTime64BestEffort($start,6)" }
     let exposed_guard = if cuped.enabled { " AND ts>=parseDateTime64BestEffort($start,6)" } else { "" }
     let bounds_cte = if winsor { ", bounds AS (SELECT $lower AS lo,$upper AS hi$bd_group FROM scored$bd_by)" } else { "" }
@@ -990,7 +1074,7 @@ priv fn experiment_extended_mean_results(server: Server, doc: std.json.Value, me
         parseDateTime64BestEffortOrNull(JSONExtractString(payload,'timestamp'),6) AS ts,
         JSONExtractString(payload,'properties','$$feature_flag_response') AS variant,
         ev='$$feature_flag_called' AND JSONExtractString(payload,'properties','$$feature_flag')=$key AND variant!=''$exposed_guard AS exposed$bd_hits
-        FROM events_with_people WHERE team_id='$team' AND actor!='' AND ts>=$scan_start
+        FROM events_with_people$bd_join WHERE team_id='$team' AND actor!='' AND ts>=$scan_start
           AND ts<=coalesce(parseDateTime64BestEffortOrNull($end,6),now64(6))),
       actors AS (SELECT actor, anyIf(variant,exposed) AS arm,minIf(ts,exposed) AS first_seen,
         groupArrayIf(ts,goal) AS conversions$bd_actor FROM hits GROUP BY actor HAVING uniqExactIf(variant,exposed)=1),
@@ -1048,6 +1132,7 @@ priv fn experiment_ratio_results(server: Server, doc: std.json.Value, metric: st
     let bd_group = experiment_breakdown_group_cols(specs)
     let bd_by = if specs.is_empty() { "" } else { " GROUP BY ${bd_group[1..bd_group.len()].clone()}" }
     let bd_order = if specs.is_empty() { "variant" } else { "${bd_group[1..bd_group.len()].clone()},variant" }
+    let bd_join = experiment_breakdown_join(specs)
     let bounds_cte = if winsor { ", bounds AS (SELECT $num_lower AS num_lo,$num_upper AS num_hi,$den_lower AS den_lo,$den_upper AS den_hi$bd_group FROM scored$bd_by)" } else { "" }
     let bounds_join = if !winsor { "" }
         else if specs.is_empty() { " CROSS JOIN bounds" }
@@ -1070,7 +1155,7 @@ priv fn experiment_ratio_results(server: Server, doc: std.json.Value, metric: st
         parseDateTime64BestEffortOrNull(JSONExtractString(payload,'timestamp'),6) AS ts,
         JSONExtractString(payload,'properties','$$feature_flag_response') AS variant,
         ev='$$feature_flag_called' AND JSONExtractString(payload,'properties','$$feature_flag')=$key AND variant!='' AS exposed$bd_hits
-        FROM events_with_people WHERE team_id='$team' AND actor!='' AND ts>=parseDateTime64BestEffort($start,6)
+        FROM events_with_people$bd_join WHERE team_id='$team' AND actor!='' AND ts>=parseDateTime64BestEffort($start,6)
           AND ts<=coalesce(parseDateTime64BestEffortOrNull($end,6),now64(6))),
       actors AS (SELECT actor, anyIf(variant,exposed) AS arm,minIf(ts,exposed) AS first_seen,
         groupArrayIf(ts,goal_num) AS num_conversions,groupArrayIf(ts,goal_den) AS den_conversions$bd_actor
@@ -1122,6 +1207,7 @@ priv fn experiment_quantile_results(server: Server, doc: std.json.Value, metric:
     let bd_hits = experiment_breakdown_hits_cols(specs)
     let bd_actor = experiment_breakdown_actor_cols(specs)
     let bd_group = experiment_breakdown_group_cols(specs)
+    let bd_join = experiment_breakdown_join(specs)
     let bd_order = if specs.is_empty() { "arm" } else { "${bd_group[1..bd_group.len()].clone()},arm" }
     let ve_cols = if specs.is_empty() { "" }
         else {
@@ -1156,7 +1242,7 @@ priv fn experiment_quantile_results(server: Server, doc: std.json.Value, metric:
         parseDateTime64BestEffortOrNull(JSONExtractString(payload,'timestamp'),6) AS ts,
         JSONExtractString(payload,'properties','$$feature_flag_response') AS variant,
         ev='$$feature_flag_called' AND JSONExtractString(payload,'properties','$$feature_flag')=$key AND variant!='' AS exposed$bd_hits
-        FROM events_with_people WHERE team_id='$team' AND actor!='' AND ts>=parseDateTime64BestEffort($start,6)
+        FROM events_with_people$bd_join WHERE team_id='$team' AND actor!='' AND ts>=parseDateTime64BestEffort($start,6)
           AND ts<=coalesce(parseDateTime64BestEffortOrNull($end,6),now64(6))),
       actors AS (SELECT actor, anyIf(variant,exposed) AS arm,minIf(ts,exposed) AS first_seen,
         groupArrayIf(ts,goal AND $qexpr IS NOT NULL) AS qts,groupArrayIf(qvalue,goal AND $qexpr IS NOT NULL) AS qvals$bd_actor
@@ -1245,15 +1331,22 @@ priv fn experiment_test_quantile_arm(key: str, quantile: f64, lower: f64, upper:
 // hogql_queries/test/test_experiment_utils.py::test_multiple_results_with_breakdown
 // (breakdowns list config) and experiment_query_runner.py
 // _get_breakdowns_for_builder (max 3 at line 247, element rejected 250-254).
-test "PostHog experiment breakdown specs parse, cap and reject element or person" {
+// Person/group acceptance ported from products/experiments/backend/
+// hogql_queries/test/experiment_query_runner/test_breakdown.py:
+// test_mean_metric_with_person_property_breakdown (1701, country US/UK),
+// test_mean_metric_with_null_person_property_breakdown (1809, null label),
+// test_ratio_metric_with_person_property_breakdown (2058) and
+// test_person_property_breakdown_attribution_at_exposure (2280); cohort
+// keeps rejecting here.
+test "PostHog experiment breakdown specs parse, cap and reject element or cohort" {
     let filter = std.json.Value.parse(r#"{"breakdowns":[{"property":"$browser"}]}"#)?
     let specs = experiment_breakdown_specs(filter) ?? fail std.Malformed { at: 0 }
-    assert specs.len() == 1 && specs[0].property == "$$browser"
+    assert specs.len() == 1 && specs[0].property == "$$browser" && specs[0].kind == "event" && specs[0].group_index == 0
     assert experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdowns":[{"property":"$browser","type":"element"}]}"#)?) is .None
-    assert experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdowns":[{"property":"$browser","type":"person"}]}"#)?) is .None
+    assert experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdowns":[{"property":"123","type":"cohort"}]}"#)?) is .None
     assert experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdowns":[{"property":"a"},{"property":"b"},{"property":"c"},{"property":"d"}]}"#)?) is .None
     let legacy = experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdown":"$browser","breakdown_type":"event"}"#)?) ?? fail std.Malformed { at: 0 }
-    assert legacy.len() == 1 && legacy[0].property == "$$browser"
+    assert legacy.len() == 1 && legacy[0].property == "$$browser" && legacy[0].kind == "event"
     assert (experiment_breakdown_specs(.Null) ?? fail std.Malformed { at: 0 }).is_empty()
     assert (experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdowns":[]}"#)?) ?? fail std.Malformed { at: 0 }).is_empty()
     let expr = experiment_breakdown_expr("$$browser")
@@ -1261,6 +1354,63 @@ test "PostHog experiment breakdown specs parse, cap and reject element or person
     let row = std.json.Value.parse(r#"{"key":"control","number_of_samples":3,"sum":1,"sum_squares":1}"#)?
     let arm = experiment_api_arm(row, 1, "mean")
     assert arm.breakdown[0] == "$$$$_posthog_breakdown_null_$$$$"
+}
+
+// test_breakdown.py:1701 person breakdown (Breakdown type="person",
+// property "country") and :1809 null person property; :2280 attribution
+// from the first exposure row (argMinIf unchanged by kind).
+test "PostHog experiment person breakdown joins persons_mirror like HogQL" {
+    let pjoin = "LEFT JOIN (SELECT team_id,person_uuid,argMax(properties,version) AS person_properties,argMax(is_deleted,version) AS person_is_deleted FROM persons_mirror GROUP BY team_id,person_uuid) AS pm ON pm.team_id=events_with_people.team_id AND concat('p:',pm.person_uuid)=events_with_people.resolved_person_id"
+    assert experiment_person_join() == pjoin
+    let specs = experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdowns":[{"property":"country","type":"person"}]}"#)?) ?? fail std.Malformed { at: 0 }
+    assert specs.len() == 1 && specs[0].kind == "person" && specs[0].property == "country"
+    assert experiment_breakdown_join(specs) == " $pjoin"
+    let hits = experiment_breakdown_hits_cols(specs)
+    assert hits.contains("JSONExtractRaw(pm.person_properties,${sql_text("country")})")
+    assert hits.contains("multiIf(pm.person_is_deleted=1,")
+    assert hits.contains(sql_text("$$$$_posthog_breakdown_null_$$$$"))
+    assert !hits.contains("JSONExtractRaw(payload")
+    assert experiment_breakdown_actor_cols(specs).contains("argMinIf(breakdown_value_1,ts,exposed)")
+    let legacy = experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdown":"country","breakdown_type":"person"}"#)?) ?? fail std.Malformed { at: 0 }
+    assert legacy.len() == 1 && legacy[0].kind == "person" && legacy[0].property == "country"
+    let legacy_camel = experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdown":"country","breakdownType":"person"}"#)?) ?? fail std.Malformed { at: 0 }
+    assert legacy_camel.len() == 1 && legacy_camel[0].kind == "person"
+    assert experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdown":"$virt_initial_referring_domain","breakdown_type":"person"}"#)?) is .None
+    assert experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdown":"123","breakdown_type":"cohort"}"#)?) is .None
+    // Event and plain specs never touch the mirror (byte-identical paths).
+    let event_specs = experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdowns":[{"property":"$browser","type":"event"}]}"#)?) ?? fail std.Malformed { at: 0 }
+    assert experiment_breakdown_join(event_specs).is_empty()
+    assert experiment_breakdown_join([]).is_empty()
+    assert !experiment_breakdown_hits_cols(event_specs).contains("persons_mirror")
+        && !experiment_breakdown_hits_cols(event_specs).contains("pm.person_properties")
+    // Mixed specs: one join, person column from pm, event column from payload.
+    let mixed = experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdowns":[{"property":"country","type":"person"},{"property":"$browser"}]}"#)?) ?? fail std.Malformed { at: 0 }
+    assert experiment_breakdown_join(mixed) == " $pjoin"
+    let mixed_hits = experiment_breakdown_hits_cols(mixed)
+    assert mixed_hits.contains("breakdown_value_1") && mixed_hits.contains("JSONExtractRaw(pm.person_properties")
+    assert mixed_hits.contains("breakdown_value_2") && mixed_hits.contains("JSONExtractRaw(payload,'properties',${sql_text("$$browser")})")
+}
+
+// Group breakdown via breakdown_injector.py build_breakdown_exprs
+// group_type_index pass-through (66-76), bounded like trends
+// (grouped_queries $$group_<index> subset, index 0..=4).
+test "PostHog experiment group breakdown reads the $$group key" {
+    let specs = experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdowns":[{"property":"industry","type":"group","group_type_index":0}]}"#)?) ?? fail std.Malformed { at: 0 }
+    assert specs.len() == 1 && specs[0].kind == "group" && specs[0].property == "$$group_0" && specs[0].group_index == 0
+    assert experiment_breakdown_join(specs).is_empty()
+    let hits = experiment_breakdown_hits_cols(specs)
+    assert hits.contains("JSONExtractRaw(payload,'properties',${sql_text("$$group_0")})")
+    assert hits.contains(sql_text("$$$$_posthog_breakdown_null_$$$$"))
+    assert !hits.contains("persons_mirror") && !hits.contains("pm.person_properties")
+    assert experiment_breakdown_actor_cols(specs).contains("argMinIf(breakdown_value_1,ts,exposed)")
+    let legacy = experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdown":"industry","breakdown_type":"group","breakdown_group_type_index":2}"#)?) ?? fail std.Malformed { at: 0 }
+    assert legacy.len() == 1 && legacy[0].kind == "group" && legacy[0].property == "$$group_2" && legacy[0].group_index == 2
+    let absent = experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdown":"industry","breakdown_type":"group"}"#)?) ?? fail std.Malformed { at: 0 }
+    assert absent[0].property == "$$group_0"
+    assert experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdown":"industry","breakdown_type":"group","breakdown_group_type_index":5}"#)?) is .None
+    assert experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdowns":[{"property":"industry","type":"group","group_type_index":5}]}"#)?) is .None
+    assert experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdown":"country","breakdown_type":"person","breakdown_group_type_index":1}"#)?) is .None
+    assert experiment_breakdown_specs(std.json.Value.parse(r#"{"breakdown":"$browser","breakdown_type":"event","breakdown_group_type_index":0}"#)?) is .None
 }
 
 // hogql_queries/test/test_cuped_config.py::test_get_cuped_config_priority (36-38),

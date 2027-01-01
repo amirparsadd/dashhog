@@ -61,6 +61,7 @@ jobs:
       - name: Check generated Blood port is current
         run: |
           python3 tooling/port/port.py check
+          python3 tooling/port/gen_routes.py --check
           python3 -m unittest discover -s tooling/port -p 'test_*.py' -t tooling/port
       - uses: actions/setup-java@v4
         with:

@@ -1,0 +1,91 @@
+namespace dashhog
+
+// TEMPLATE for a new product vertical. Copy to analytics/<product>_api.blood
+// and replace <product>, <resource> and <table> placeholders. Conventions:
+// - The // @route / // @migrate markers register this file in
+//   analytics/routes_generated.blood via tooling/port/gen_routes.py.
+//   NEVER edit analytics/server.blood or routes_generated.blood by hand.
+// - Central auth (admin bearer / session / personal keys) runs before
+//   dispatch in server.blood; this fn only adds team scoping and returns
+//   .None for paths it does not own.
+// - Multi-statement SQL must use pg_query with [] args (simple protocol).
+//   Bound statements (args non-empty) must be a single command, and every
+//   bound parameter must be referenced with a cast or PG cannot infer its
+//   type ("could not determine data type of parameter $N").
+// - Blood binds are written $$1, $$2, ... in SQL text; Blood string
+//   interpolation is $name. Wire names like $pageview are "$$pageview".
+// - Upstream source citation goes in comments above the fn.
+
+// @migrate
+priv fn <product>_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_<table> (
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            data jsonb NOT NULL DEFAULT '{}',
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(team_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS <table>_team ON posthog_<table>(team_id,id);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn <product>_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="<resource>" { return .None }
+    if parts.len()>6 { return pg_response(404, r#"{"detail":"Not found."}"#) }
+    let pk = if parts.len()==6 { parts[5].clone() } else { "" }
+    if !pk.is_empty() && (std.text.parse_u64(pk) ?? 0)==0 { return pg_response(404, r#"{"detail":"Not found."}"#) }
+    let method = req.method
+    let team = "${server.team_id}"
+    let doc = "(data-'id'-'team_id') || jsonb_build_object('id',id,'team_id',team_id,'created_at',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'updated_at',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'))"
+    if method=="GET" && pk.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit==0 || limit>2147483647 || offset>2147483647 { return pg_response(400,"{}") }
+        let row = pg_query(server.pg, """
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_<table> WHERE team_id=$$1),'next',null,'previous',null,
+                'results',coalesce(jsonb_agg($doc ORDER BY id),'[]'))
+            FROM (SELECT *,row_number() OVER (ORDER BY id) rn FROM dashhog.posthog_<table> WHERE team_id=$$1) s
+            WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+        """, [team.clone(),"$offset","$limit"])?
+        return pg_response(200,row)
+    }
+    if method=="GET" {
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_<table> WHERE team_id=$$1 AND id=$$2::bigint", [team.clone(),pk])?
+        if row.is_empty() { return pg_response(404, r#"{"detail":"Not found."}"#) }
+        return pg_response(200,row)
+    }
+    if method=="POST" && pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+        if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        let created_id = pg_query(server.pg, "INSERT INTO dashhog.posthog_<table>(team_id,data) VALUES($$1,$$2::jsonb) RETURNING id::text", [team.clone(),body.encode()])?
+        if created_id.is_empty() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_<table> WHERE team_id=$$1 AND id=$$2::bigint", [team.clone(),created_id])?
+        return pg_response(201,row)
+    }
+    if (method=="PATCH" || method=="PUT") && !pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+        if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_<table> SET data=data||$$3::jsonb, updated_at=now()
+            WHERE team_id=$$1 AND id=$$2::bigint
+            RETURNING $doc
+        """, [team.clone(),pk,body.encode()])?
+        if row.is_empty() { return pg_response(404, r#"{"detail":"Not found."}"#) }
+        return pg_response(200,row)
+    }
+    if method=="DELETE" && !pk.is_empty() {
+        let row = pg_query(server.pg, "DELETE FROM dashhog.posthog_<table> WHERE team_id=$$1 AND id=$$2::bigint RETURNING id::text", [team.clone(),pk])?
+        if row.is_empty() { return pg_response(404, r#"{"detail":"Not found."}"#) }
+        return pg_response(204,"")
+    }
+    pg_response(405, r#"{"detail":"Method \"delete\" not allowed."}"#)
+}
