@@ -207,13 +207,13 @@ SELECT 'metric' AS kind, p.period AS period, '' AS k1, '' AS k2, p.pv AS n1, p.v
 FROM (SELECT period, count() AS pv, uniqExact(did) AS vis FROM pe GROUP BY period) p
 JOIN (SELECT period, count() AS sessions, countIf(pv = 1) AS bounced, avg(dur) AS avgdur FROM sess GROUP BY period) s USING (period)
 UNION ALL
-SELECT 'page', period, host, pathname, uniqExact(did), 0, 0, 0, 0.0, '', '' FROM pe GROUP BY period, host, pathname ORDER BY n1 DESC LIMIT 5 BY period
+SELECT 'page', period, host, pathname, uniqExact(did) AS n1, 0, 0, 0, 0.0, '', '' FROM pe GROUP BY period, host, pathname ORDER BY n1 DESC LIMIT 5 BY period
 UNION ALL
-SELECT 'source', period, refdom, '', uniqExact(did), 0, 0, 0, 0.0, '', '' FROM pe WHERE refdom != '' GROUP BY period, refdom ORDER BY n1 DESC LIMIT 5 BY period
+SELECT 'source', period, refdom, '', uniqExact(did) AS n1, 0, 0, 0, 0.0, '', '' FROM pe WHERE refdom != '' GROUP BY period, refdom ORDER BY n1 DESC LIMIT 5 BY period
 UNION ALL
 SELECT 'probe', 0, '', '', count(), 0, 0, 0, 0.0, '', '' FROM events WHERE team_id='$team' AND $event_day BETWEEN cur_from AND cur_to
 UNION ALL
-SELECT 'bounds', 0, toString(cur_from), toString(cur_to), 0, 0, 0, 0.0, toString(cur_from), toString(cur_to)
+SELECT 'bounds', 0, toString(cur_from), toString(cur_to), 0, 0, 0, 0, 0.0, toString(cur_from), toString(cur_to)
 FORMAT JSONEachRow
 """
 }
@@ -251,7 +251,7 @@ priv fn web_metric_json(cur: u64, prev: u64, has_prev: bool, higher_is_better: b
 // Bounce rate is rendered with one decimal, upstream rounds to 1dp.
 priv fn web_bounce_json(cur_tenths: i64, prev_tenths: i64, has_prev: bool) -> str {
     let cur = "${cur_tenths / 10}.${cur_tenths % 10}"
-    let previous = if has_prev && prev_tenths > 0 { "\"${prev_tenths / 10}.${prev_tenths % 10}\"" } else { "null" }
+    let previous = if has_prev && prev_tenths > 0 { "${prev_tenths / 10}.${prev_tenths % 10}" } else { "null" }
     let change = web_digest_change(cur_tenths.to_f64(), prev_tenths.to_f64(), has_prev && prev_tenths > 0, false)
     "{\"current\":$cur,\"previous\":$previous,\"change\":$change}"
 }
