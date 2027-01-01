@@ -22,6 +22,17 @@ priv struct HogParser {
     priv has_persons_join: bool = false
     priv primary_events: bool = false
     priv sub_depth: u64 = 0
+    // Depth-0 FROM (SELECT ... FROM events ...) [alias] facts, pre-parsed by
+    // hog_from_sub_prescan so outer refs resolve to canonical colN outputs.
+    // from_sub_sql is empty outside that scope; user aliases never splice.
+    priv from_sub_sql: str = ""
+    priv from_sub_cols: Vec<str> = []
+    priv from_sub_alias: str = ""
+    priv from_sub_end: u64 = 0
+    // Depth-0 FROM persons [alias] root (persons_mirror as pm) and the
+    // optional JOIN events from that root.
+    priv persons_root: bool = false
+    priv has_events_join: bool = false
 }
 
 priv struct HogPlan {
@@ -154,6 +165,16 @@ priv fn hog_prescan(mut p: HogParser) {
             if up == "JOIN" && table == "persons" {
                 p.has_persons_join = true
                 if p.persons_alias.is_empty() { p.persons_alias = alias.clone() }
+            }
+            if up == "FROM" && table == "persons" {
+                p.persons_root = true
+                p.has_persons_join = true
+                if p.persons_alias.is_empty() { p.persons_alias = alias.clone() }
+            }
+            if up == "JOIN" && table == "events" && p.persons_root {
+                p.primary_events = true
+                p.has_events_join = true
+                if p.events_alias.is_empty() { p.events_alias = alias.clone() }
             }
         }
     }
@@ -416,9 +437,10 @@ priv fn hog_person_props(mut p: HogParser) -> Option<str> {
 // carries id + properties only (upstream created_at/is_identified/
 // last_seen_at, pdi and revenue_analytics stay clean .None).
 priv fn hog_person_field(mut p: HogParser, field: str) -> Option<str> {
-    if field == "id" {
+    if field == "id" || field == "person_id" {
         return .Some("multiIf(pm.person_is_deleted=1 OR empty(pm.person_uuid),NULL,pm.person_uuid)")
     }
+    if field == "team_id" { return .Some("pm.team_id") }
     if field == "properties" { return hog_person_props(mut p) }
     .None
 }
@@ -449,6 +471,12 @@ priv fn hog_subquery(mut p: HogParser, depth: u64) -> Option<str> {
     let outer_persons_alias = p.persons_alias.clone()
     let outer_has = p.has_persons_join
     let outer_primary = p.primary_events
+    let outer_persons_root = p.persons_root
+    let outer_has_events_join = p.has_events_join
+    let outer_from_sub_sql = p.from_sub_sql.clone()
+    let outer_from_sub_cols = p.from_sub_cols.clone()
+    let outer_from_sub_alias = p.from_sub_alias.clone()
+    let outer_from_sub_end = p.from_sub_end
     // Inner FROM-alias pre-scan (relative depth 0 from SELECT), so the
     // subquery's own SELECT-list qualified refs resolve before its FROM.
     let rel: u64 = 0
@@ -471,6 +499,12 @@ priv fn hog_subquery(mut p: HogParser, depth: u64) -> Option<str> {
     }
     p.persons_alias = ""
     p.has_persons_join = false
+    p.persons_root = false
+    p.has_events_join = false
+    p.from_sub_sql = ""
+    p.from_sub_cols = []
+    p.from_sub_alias = ""
+    p.from_sub_end = 0
     p.sub_depth += 1
     if !hog_eat(mut p,"SELECT") { return .None }
     let distinct = hog_eat(mut p,"DISTINCT")
@@ -520,8 +554,162 @@ priv fn hog_subquery(mut p: HogParser, depth: u64) -> Option<str> {
     p.persons_alias = outer_persons_alias
     p.has_persons_join = outer_has
     p.primary_events = outer_primary
+    p.persons_root = outer_persons_root
+    p.has_events_join = outer_has_events_join
+    p.from_sub_sql = outer_from_sub_sql
+    p.from_sub_cols = outer_from_sub_cols
+    p.from_sub_alias = outer_from_sub_alias
+    p.from_sub_end = outer_from_sub_end
     p.sub_depth -= 1
     .Some(sql)
+}
+
+priv fn hog_sub_col(p: HogParser, name: str) -> Option<u64> {
+    for i in 0..p.from_sub_cols.len() {
+        if p.from_sub_cols[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+// Depth-0 FROM-clause subquery (one level, no nesting):
+// `(SELECT <cols> FROM events [alias] [WHERE ...] [GROUP BY ...]
+// [HAVING ...]) [alias]`. Pre-parsed before the outer SELECT list so outer
+// refs resolve by output alias only. Inner expressions are re-emitted
+// through the same hog_full/hog_predicate templates with the team predicate
+// spliced in, under canonical colN names (user aliases never reach SQL);
+// implicit person.* inside joins the mirror as pm, like hog_subquery.
+// Anything else (nested FROM subquery, explicit JOIN, ORDER/LIMIT inside,
+// unaliased complex expressions, duplicate outputs) returns false and the
+// whole query stays clean .None.
+priv fn hog_from_sub_prescan(mut p: HogParser) -> bool {
+    let depth: u64 = 0
+    let at: u64 = for i in 0..p.tokens.len() {
+        let tok = p.tokens[i].clone()
+        if depth == 0 && std.text.eq_ignore_ascii_case(tok,"FROM") && i+2 < p.tokens.len() && p.tokens[i+1] == "(" && std.text.eq_ignore_ascii_case(p.tokens[i+2].clone(),"SELECT") {
+            break i + 1
+        }
+        if tok == "(" { depth += 1 }
+        if tok == ")" && depth > 0 { depth -= 1 }
+    } else { 0 }
+    if at == 0 { return true }
+    let saved_pos = p.pos
+    let outer_events_alias = p.events_alias.clone()
+    let outer_persons_alias = p.persons_alias.clone()
+    let outer_has = p.has_persons_join
+    let outer_primary = p.primary_events
+    let outer_persons_root = p.persons_root
+    let outer_has_events_join = p.has_events_join
+    let outer_sub_depth = p.sub_depth
+    p.pos = at + 1
+    p.events_alias = ""
+    p.persons_alias = ""
+    p.has_persons_join = false
+    p.primary_events = false
+    p.persons_root = false
+    p.has_events_join = false
+    p.from_sub_sql = ""
+    p.from_sub_cols = []
+    p.from_sub_alias = ""
+    p.from_sub_end = 0
+    p.sub_depth = 1
+    // Inner FROM-alias pre-scan (relative depth 0 from the inner SELECT).
+    let rel: u64 = 0
+    for i in p.pos..p.tokens.len() {
+        let tok = p.tokens[i].clone()
+        if tok == "(" { rel += 1; continue }
+        if tok == ")" {
+            if rel == 0 { break }
+            rel -= 1
+            continue
+        }
+        if rel != 0 { continue }
+        if std.text.eq_ignore_ascii_case(tok,"FROM") && i+1 < p.tokens.len() {
+            if hog_name(p.tokens[i+1].clone()) is .Some(n) && std.text.ascii_lower_str(n) == "events" {
+                p.events_alias = hog_alias_at(p.tokens,i+2)
+                p.primary_events = true
+            }
+            break
+        }
+    }
+    if !hog_eat(mut p,"SELECT") { return false }
+    let distinct = hog_eat(mut p,"DISTINCT")
+    let cols: Vec<str> = []
+    let exprs: Vec<str> = []
+    loop {
+        if cols.len() >= 64 { return false }
+        let start_tok = p.pos
+        let expr = hog_full(mut p,1) ?? return false
+        let out_name = ""
+        if hog_eat(mut p,"AS") {
+            out_name = hog_name(hog_peek(p)) ?? return false
+            p.pos += 1
+        } else if hog_peek(p) == "," || std.text.eq_ignore_ascii_case(hog_peek(p),"FROM") {
+            if p.pos == start_tok+1 {
+                out_name = hog_name(p.tokens[start_tok].clone()) ?? return false
+            } else if p.pos == start_tok+3 && p.tokens[start_tok+1] == "." {
+                let f = hog_name(p.tokens[start_tok+2].clone()) ?? return false
+                if f.starts_with("$") { return false }
+                out_name = f
+            } else { return false }
+        } else if hog_name(hog_peek(p)) is .Some(n) {
+            out_name = n
+            p.pos += 1
+        } else { return false }
+        if out_name.is_empty() || cols.contains(out_name.clone()) { return false }
+        cols.push(out_name)
+        exprs.push("$expr AS col${exprs.len()}")
+        if !hog_eat(mut p,",") { break }
+    }
+    if !hog_eat(mut p,"FROM") { return false }
+    if !hog_eat(mut p,"events") { return false }
+    if !hog_consume_alias(mut p) { return false }
+    let where_sql = ""
+    let group_sql = ""
+    let having_sql = ""
+    if hog_eat(mut p,"WHERE") { where_sql = hog_predicate(mut p,1) ?? return false }
+    if hog_eat(mut p,"GROUP") {
+        if !hog_eat(mut p,"BY") { return false }
+        let parts: Vec<str> = []
+        loop {
+            if parts.len() >= 64 { return false }
+            parts.push(hog_full(mut p,1) ?? return false)
+            if !hog_eat(mut p,",") { break }
+        }
+        group_sql = std.text.join(parts,",")
+    }
+    if hog_eat(mut p,"HAVING") { having_sql = hog_predicate(mut p,1) ?? return false }
+    if !hog_eat(mut p,")") { return false }
+    let end = p.pos
+    let sub_alias = hog_alias_at(p.tokens,end)
+    let joined = std.text.join(exprs,",")
+    let uses_pm = joined.contains("pm.") || where_sql.contains("pm.") || group_sql.contains("pm.") || having_sql.contains("pm.")
+    let uses_people = uses_pm || joined.contains("resolved_person_id") || where_sql.contains("resolved_person_id") || group_sql.contains("resolved_person_id") || having_sql.contains("resolved_person_id")
+    let sql = if distinct { "(SELECT DISTINCT " } else { "(SELECT " }
+    sql.push(joined)
+    if uses_pm {
+        sql.push(" FROM events_with_people LEFT JOIN (SELECT team_id,person_uuid,argMax(properties,version) AS person_properties,argMax(is_deleted,version) AS person_is_deleted FROM persons_mirror GROUP BY team_id,person_uuid) AS pm ON pm.team_id=events_with_people.team_id AND concat('p:',pm.person_uuid)=events_with_people.resolved_person_id WHERE events_with_people.team_id=${sql_text(p.team)}")
+    } else if uses_people {
+        sql.push(" FROM events_with_people WHERE team_id=${sql_text(p.team)}")
+    } else {
+        sql.push(" FROM events WHERE team_id=${sql_text(p.team)}")
+    }
+    if !where_sql.is_empty() { sql.push(" AND ($where_sql)") }
+    if !group_sql.is_empty() { sql.push(" GROUP BY $group_sql") }
+    if !having_sql.is_empty() { sql.push(" HAVING $having_sql") }
+    sql.push(") AS sub")
+    p.events_alias = outer_events_alias
+    p.persons_alias = outer_persons_alias
+    p.has_persons_join = outer_has
+    p.primary_events = outer_primary
+    p.persons_root = outer_persons_root
+    p.has_events_join = outer_has_events_join
+    p.sub_depth = outer_sub_depth
+    p.pos = saved_pos
+    p.from_sub_sql = sql
+    p.from_sub_cols = cols
+    p.from_sub_alias = sub_alias
+    p.from_sub_end = end
+    true
 }
 
 priv fn hog_primary(mut p: HogParser, depth: u64) -> Option<str> {
@@ -575,6 +763,22 @@ priv fn hog_primary(mut p: HogParser, depth: u64) -> Option<str> {
         return .Some("$n")
     }
     let name = hog_name(raw) ?? return .None
+    // FROM-subquery scope: outer refs resolve by inner output alias only,
+    // bare (`cnt`) or through the subquery alias (`c.cnt`); qualified refs
+    // through any other name (events.x, the inner events alias) reject,
+    // like upstream test_resolver.py:704.
+    let sub_active = !p.from_sub_sql.is_empty()
+    if sub_active && hog_peek(p) == "." {
+        if p.from_sub_alias.is_empty() || name != p.from_sub_alias { return .None }
+        p.pos += 1
+        let field = hog_name(hog_peek(p)) ?? return .None
+        p.pos += 1
+        let idx = hog_sub_col(p,field) ?? return .None
+        return .Some("col$idx")
+    }
+    if sub_active && hog_peek(p) != "(" {
+        if hog_sub_col(p,name) is .Some(idx) { return .Some("col$idx") }
+    }
     // Qualified table refs: events.<field> / <events-alias>.<field> and, with
     // an explicit JOIN persons, persons.<field> / <persons-alias>.<field>.
     // Both rewrite to the fixed bare/pm templates; unknown qualifiers fall
@@ -692,6 +896,20 @@ priv fn hog_primary(mut p: HogParser, depth: u64) -> Option<str> {
     if std.text.eq_ignore_ascii_case(name,"true") { return .Some("true") }
     if std.text.eq_ignore_ascii_case(name,"false") { return .Some("false") }
     if std.text.eq_ignore_ascii_case(name,"null") { return .Some("NULL") }
+    // In FROM-subquery scope only inner output aliases (handled above) and
+    // function/literal forms remain; bare events/persons fields reject.
+    if sub_active { return .None }
+    // Persons-root scope: bare person fields read the pm mirror root;
+    // events fields exist only with the JOIN events template. Fields the
+    // mirror lacks (created_at and friends) already fall through to .None.
+    if p.persons_root {
+        if name == "id" { return hog_person_field(mut p,"id") }
+        if name == "properties" { return hog_person_props(mut p) }
+        if name == "team_id" { return .Some("pm.team_id") }
+        if name == "person_id" && !p.has_events_join { return hog_person_field(mut p,"id") }
+        if name == "number" { return .None }
+        if !p.has_events_join && (name == "event" || name == "distinct_id" || name == "uuid" || name == "elements_chain" || name == "timestamp") { return .None }
+    }
     if name == "properties" { return hog_event_props(mut p) }
     // Upstream events schema: `person` traverses pdi -> persons, whose fields
     // are id/created_at/team_id/properties/is_identified/last_seen_at. The
@@ -794,7 +1012,7 @@ priv fn hog_filters(query: std.json.Value, proto: HogParser, today: i64) -> Opti
         let field = properties.at(i) ?? return .None
         if trend_text(field,"type") == "hogql" {
             let tokens = hog_lex(trend_text(field,"key")) ?? return .None
-            let sub = HogParser {tokens, values:.Null, variables:.Null, mask:"", aliases:[], team_id:proto.team_id, team:proto.team.clone(), tz:proto.tz.clone(), week_start:proto.week_start.clone(), events_alias:proto.events_alias.clone(), persons_alias:proto.persons_alias.clone(), has_persons_join:proto.has_persons_join, primary_events:proto.primary_events, sub_depth:0}
+            let sub = HogParser {tokens, values:.Null, variables:.Null, mask:"", aliases:[], team_id:proto.team_id, team:proto.team.clone(), tz:proto.tz.clone(), week_start:proto.week_start.clone(), events_alias:proto.events_alias.clone(), persons_alias:proto.persons_alias.clone(), has_persons_join:proto.has_persons_join, primary_events:proto.primary_events, sub_depth:0, from_sub_sql:proto.from_sub_sql.clone(), from_sub_cols:proto.from_sub_cols.clone(), from_sub_alias:proto.from_sub_alias.clone(), from_sub_end:proto.from_sub_end, persons_root:proto.persons_root, has_events_join:proto.has_events_join}
             let clause = hog_predicate(mut sub,0) ?? return .None
             if sub.pos != sub.tokens.len() { return .None }
             result.push(" AND ($clause)")
@@ -843,9 +1061,13 @@ priv fn hog_order(mut p: HogParser, sort: bool) -> Option<str> {
 priv fn hog_plan(query: std.json.Value, team: str, team_id: u64, today: i64, tz: str, week_start: str) -> Option<HogPlan> {
     if !trend_empty(trend_field(query,"connectionId")) || trend_field(query,"sendRawQuery") == (.Bool { value:true }) { return .None }
     let tokens = hog_lex(trend_text(query,"query")) ?? return .None
-    let p = HogParser {tokens, values:trend_field(query,"values"), variables:trend_field(query,"variables"), mask:"", aliases:[], team_id, team: team.clone(), tz: tz.clone(), week_start: week_start.clone(), events_alias:"", persons_alias:"", has_persons_join:false, primary_events:false, sub_depth:0}
+    let p = HogParser {tokens, values:trend_field(query,"values"), variables:trend_field(query,"variables"), mask:"", aliases:[], team_id, team: team.clone(), tz: tz.clone(), week_start: week_start.clone(), events_alias:"", persons_alias:"", has_persons_join:false, primary_events:false, sub_depth:0, from_sub_sql:"", from_sub_cols:[], from_sub_alias:"", from_sub_end:0, persons_root:false, has_events_join:false}
     hog_prescan(mut p)
+    if !hog_from_sub_prescan(mut p) { return .None }
     let mask = hog_filters(query,p,today) ?? return .None
+    // {filters} predicates name events fields, which a FROM subquery does
+    // not expose by that name; only the empty mask is in that scope.
+    if !p.from_sub_sql.is_empty() && mask != "1" { return .None }
     p.mask = mask
     if !hog_eat(mut p,"SELECT") { return .None }
     let distinct = hog_eat(mut p,"DISTINCT")
@@ -868,7 +1090,50 @@ priv fn hog_plan(query: std.json.Value, team: str, team_id: u64, today: i64, tz:
     sql.push(std.text.join(columns,","))
     let from_events = false
     if hog_eat(mut p,"FROM") {
-        if hog_eat(mut p,"events") {
+        if hog_peek(p) == "(" {
+            // FROM-clause subquery pre-parsed above; jump past its tokens
+            // and emit the fixed-alias fragment verbatim.
+            if p.from_sub_sql.is_empty() { return .None }
+            p.pos = p.from_sub_end
+            if !hog_consume_alias(mut p) { return .None }
+            from_events = true
+            sql.push(" FROM ${p.from_sub_sql}")
+        } else if hog_eat(mut p,"persons") {
+            // Persons-rooted scope: the deduplicated mirror as pm is the
+            // root table (tombstones excluded); templates for person.*
+            // and bare id/properties read pm unchanged. Optional bounded
+            // JOIN/LEFT JOIN events on the person_id equality reverses
+            // the events-first join onto events_with_people.
+            p.persons_root = true
+            from_events = true
+            if !hog_consume_alias(mut p) { return .None }
+            let join_kind = ""
+            if hog_eat(mut p,"JOIN") { join_kind = "INNER" }
+            else if hog_eat(mut p,"LEFT") {
+                let _ = hog_eat(mut p,"OUTER")
+                if !hog_eat(mut p,"JOIN") { return .None }
+                join_kind = "LEFT"
+            } else if hog_eat(mut p,"INNER") {
+                if !hog_eat(mut p,"JOIN") { return .None }
+                join_kind = "INNER"
+            }
+            let pm_root = "(SELECT team_id,person_uuid,argMax(properties,version) AS person_properties,argMax(is_deleted,version) AS person_is_deleted FROM persons_mirror GROUP BY team_id,person_uuid) AS pm"
+            if join_kind.is_empty() {
+                sql.push(" FROM $pm_root WHERE pm.team_id=${sql_text(team)} AND pm.person_is_deleted=0")
+            } else {
+                if !hog_eat(mut p,"events") { return .None }
+                if !hog_consume_alias(mut p) { return .None }
+                if !hog_eat(mut p,"ON") { return .None }
+                let on_sql = hog_predicate(mut p,0) ?? return .None
+                let pid = "multiIf(pm.person_is_deleted=1 OR empty(pm.person_uuid),NULL,pm.person_uuid)"
+                let fwd = on_sql.contains("resolved_person_id = $pid")
+                let rev = on_sql.contains("$pid = resolved_person_id")
+                if !fwd && !rev { return .None }
+                p.has_events_join = true
+                let join_sql = if join_kind == "LEFT" { "LEFT JOIN" } else { "JOIN" }
+                sql.push(" FROM $pm_root $join_sql events_with_people ON pm.team_id=events_with_people.team_id AND concat('p:',pm.person_uuid)=events_with_people.resolved_person_id AND ($on_sql) WHERE pm.team_id=${sql_text(team)} AND pm.person_is_deleted=0")
+            }
+        } else if hog_eat(mut p,"events") {
             from_events = true
             if !hog_consume_alias(mut p) { return .None }
             // Bounded explicit persons join (single): JOIN/INNER JOIN or
@@ -1193,6 +1458,85 @@ test "HogQL IN and scalar subqueries in WHERE re-emit with the team predicate" {
     assert p7.sql.contains("JSONExtractRaw(pm.person_properties,${sql_text("email")})")
 }
 
+// Upstream posthog/hogql/test/test_query.py:317 test_subquery and :331
+// test_subquery_alias (count(*) with `as c`): one-level FROM subquery,
+// inner re-emitted with the team predicate under canonical colN names.
+test "HogQL FROM subquery re-emits the inner query and resolves outer aliases" {
+    let ev = "JSONExtractString(payload,${sql_text("event")})"
+    let tok = "JSONExtractRaw(payload,'properties',${sql_text("random_uuid")})"
+    let prop = "multiIf($tok IN ('','null'),NULL,JSONType($tok)='String',JSONExtractString($tok),$tok)"
+    let q1 = std.json.Value.parse(r#"{"query":"select cnt, event from (select count() as cnt, event from events where properties.random_uuid = 'abc' group by event) group by cnt, event"}"#)?
+    let p1 = hog_plan(q1,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p1.sql.contains("SELECT col0 AS col0,col1 AS col1 FROM (SELECT count() AS col0,$ev AS col1 FROM events WHERE team_id=${sql_text("demo")}")
+    assert p1.sql.contains("AND ($prop = ${sql_text("abc")}) GROUP BY $ev) AS sub GROUP BY 1,2")
+    let q2 = std.json.Value.parse(r#"{"query":"select c.cnt, c.event from (select count(*) as cnt, event from events where properties.random_uuid = 'abc' group by event) as c group by c.cnt, c.event"}"#)?
+    let p2 = hog_plan(q2,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p2.sql.contains("(SELECT count() AS col0,$ev AS col1 FROM events WHERE team_id=${sql_text("demo")}")
+    assert p2.sql.contains(") AS sub GROUP BY col0,col1")
+    assert !p2.sql.contains(" AS c ")
+    // Upstream test_resolver.py:660: qualified outer ref through the
+    // subquery alias in WHERE, inner alias columns as bare selects.
+    let ts = "parseDateTime64BestEffort(JSONExtractString(payload,'timestamp'),6,'UTC')"
+    let q3 = std.json.Value.parse(r#"{"query":"SELECT b FROM (select event as b, timestamp as c from events) e WHERE e.b = 'test'"}"#)?
+    let p3 = hog_plan(q3,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p3.sql.contains("(SELECT $ev AS col0,$ts AS col1 FROM events WHERE team_id=${sql_text("demo")}) AS sub")
+    assert p3.sql.contains("AND (col0 = ${sql_text("test")})")
+    // Implicit person.* inside the FROM subquery joins the mirror inside it.
+    let q4 = std.json.Value.parse(r#"{"query":"select email from (select person.properties.email as email from events) as s where s.email = 'a@b.c'"}"#)?
+    let p4 = hog_plan(q4,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p4.sql.contains("FROM events_with_people LEFT JOIN (SELECT team_id,person_uuid")
+    let email4 = "JSONExtractRaw(pm.person_properties,${sql_text("email")})"
+    assert p4.sql.contains("multiIf(pm.person_is_deleted=1,NULL,$email4 IN ('','null'),NULL,JSONType($email4)='String',JSONExtractString($email4),$email4) AS col0")
+}
+
+// Upstream test_resolver.py:2475 persons_scope_id (bare id from persons)
+// and :2681 persons_document shape (properties.email grouped from persons).
+test "HogQL FROM persons roots at the deduplicated mirror as pm" {
+    let pm_root = "FROM (SELECT team_id,person_uuid,argMax(properties,version) AS person_properties,argMax(is_deleted,version) AS person_is_deleted FROM persons_mirror GROUP BY team_id,person_uuid) AS pm WHERE pm.team_id=${sql_text("demo")} AND pm.person_is_deleted=0"
+    let pid = "multiIf(pm.person_is_deleted=1 OR empty(pm.person_uuid),NULL,pm.person_uuid)"
+    let email = "JSONExtractRaw(pm.person_properties,${sql_text("email")})"
+    let prop = "multiIf(pm.person_is_deleted=1,NULL,$email IN ('','null'),NULL,JSONType($email)='String',JSONExtractString($email),$email)"
+    let q1 = std.json.Value.parse(r#"{"query":"SELECT id FROM persons WHERE id = 'not-a-uuid'"}"#)?
+    let p1 = hog_plan(q1,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p1.sql.contains("$pm_root AND ($pid = ${sql_text("not-a-uuid")})")
+    assert p1.sql.contains("$pid AS col0")
+    let q2 = std.json.Value.parse(r#"{"query":"SELECT properties.email, count() FROM persons GROUP BY properties.email"}"#)?
+    let p2 = hog_plan(q2,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p2.sql.contains("$pm_root")
+    assert p2.sql.contains("$prop AS col0")
+    assert p2.sql.contains("GROUP BY $prop")
+    let q3 = std.json.Value.parse(r#"{"query":"SELECT p.id, p.properties.email, p.team_id FROM persons p"}"#)?
+    let p3 = hog_plan(q3,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p3.sql.contains("$pid AS col0")
+    assert p3.sql.contains("$prop AS col1")
+    assert p3.sql.contains("pm.team_id AS col2")
+    let q4 = std.json.Value.parse(r#"{"query":"SELECT properties, person_id, person.id FROM persons"}"#)?
+    let p4 = hog_plan(q4,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p4.sql.contains("multiIf(pm.person_is_deleted=1,NULL,pm.person_properties) AS col0")
+    assert p4.sql.contains("$pid AS col1")
+    assert p4.sql.contains("$pid AS col2")
+}
+
+// Upstream posthog/hogql/test/test_query.py:824
+// test_query_joins_persons_to_events: persons first, JOIN events on
+// persons.id = events.person_id.
+test "HogQL persons-first JOIN events reverses the events-first template" {
+    let pm_root = "(SELECT team_id,person_uuid,argMax(properties,version) AS person_properties,argMax(is_deleted,version) AS person_is_deleted FROM persons_mirror GROUP BY team_id,person_uuid) AS pm"
+    let pid = "multiIf(pm.person_is_deleted=1 OR empty(pm.person_uuid),NULL,pm.person_uuid)"
+    let ev = "JSONExtractString(payload,${sql_text("event")})"
+    let q1 = std.json.Value.parse(r#"{"query":"SELECT persons.id, events.event FROM persons JOIN events ON persons.id = events.person_id LIMIT 10"}"#)?
+    let p1 = hog_plan(q1,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p1.sql.contains("FROM $pm_root JOIN events_with_people ON pm.team_id=events_with_people.team_id AND concat('p:',pm.person_uuid)=events_with_people.resolved_person_id AND ($pid = resolved_person_id) WHERE pm.team_id=${sql_text("demo")} AND pm.person_is_deleted=0")
+    assert p1.sql.contains("$pid AS col0")
+    assert p1.sql.contains("$ev AS col1")
+    assert p1.sql.contains("LIMIT 10 OFFSET 0")
+    let q2 = std.json.Value.parse(r#"{"query":"SELECT p.id, e.event FROM persons p LEFT JOIN events e ON e.person_id = p.id"}"#)?
+    let p2 = hog_plan(q2,"demo",1,0,"UTC","0") ?? fail std.Malformed { at: 0 }
+    assert p2.sql.contains("FROM $pm_root LEFT JOIN events_with_people")
+    assert p2.sql.contains("$pid AS col0")
+    assert p2.sql.contains("$ev AS col1")
+}
+
 test "HogQL rejects joins and subqueries outside the bounded subset" {
     for unsupported in [
         "SELECT e.event FROM events e RIGHT JOIN persons p ON e.person_id = p.id",
@@ -1202,7 +1546,6 @@ test "HogQL rejects joins and subqueries outside the bounded subset" {
         "select event from events join persons on 1 = 1",
         "select event from events join persons using (id)",
         "SELECT event, pdi.distinct_id FROM events e LEFT JOIN person_distinct_ids pdi ON pdi.distinct_id = e.distinct_id LEFT JOIN persons p ON p.id = pdi.person_id",
-        "SELECT persons.id, events.event FROM persons JOIN events ON persons.id = events.person_id LIMIT 10",
         "SELECT e1.event, e2.event FROM events e1 JOIN events e2 ON e1.person_id = e2.person_id WHERE e1.event = 'pageview' AND e2.event = 'click'",
         "select e.event from events e join persons p on e.person_id = p.id join persons p2 on e.person_id = p2.id",
         "select persons.created_at from events join persons on events.person_id = persons.id",
@@ -1211,7 +1554,22 @@ test "HogQL rejects joins and subqueries outside the bounded subset" {
         "select event from events where event in (select event from events order by event)",
         "select event from events where events.person_id in (select id from persons)",
         "select event from events where event in (select event from events join persons on events.person_id = persons.id)",
-        "select cnt, event from (select count() as cnt, event from events group by event) group by cnt, event"
+        "select cnt from (select cnt from (select count() as cnt from events))",
+        "select zz from (select event as event from events)",
+        "SELECT events.x FROM (SELECT event as x FROM events) AS t",
+        "SELECT x.y FROM (SELECT event as y FROM events AS x) AS t",
+        "select c from (select count() from events)",
+        "select cnt from (select count() as cnt from events order by cnt)",
+        "select cnt from (select count() as cnt from events join persons on events.person_id = persons.id)",
+        "SELECT created_at FROM persons",
+        "SELECT persons.created_at FROM persons",
+        "SELECT person.created_at FROM persons",
+        "SELECT is_identified FROM persons",
+        "SELECT event FROM persons",
+        "SELECT number FROM persons",
+        "SELECT persons.id FROM persons JOIN events ON 1 = 1",
+        "SELECT persons.id FROM persons JOIN events USING (id)",
+        "SELECT persons.id FROM persons RIGHT JOIN events ON persons.id = events.person_id"
     ] {
         let obj = std.json.object()
         obj.push("query",.Str {value:unsupported.clone()})
