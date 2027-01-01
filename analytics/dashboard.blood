@@ -187,14 +187,6 @@ priv fn dashboard_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sy
     CREATE OR REPLACE VIEW dashboard_author AS
         SELECT jsonb_build_object('id',id,'uuid',uuid,'first_name',first_name,'last_name',last_name,'email',email) AS author
         FROM posthog_user WHERE id=1;
-    INSERT INTO posthog_dashboardtemplate(id,template_name,dashboard_description,dashboard_filters,
-        tiles,variables,customization,tags,image_url,scope,availability_contexts,is_featured,hidden)
-    SELECT (e->>'_id')::uuid,e->>'template_name',e->>'dashboard_description',e->'dashboard_filters',
-        e->'tiles',e->'variables',e->'customization',coalesce(e->'tags','[]'::jsonb),e->>'image_url',
-        coalesce(e->>'scope','global'),e->'availability_contexts',
-        coalesce((e->>'is_featured')::boolean,false),coalesce((e->>'_hidden')::boolean,false)
-    FROM jsonb_array_elements($$1::jsonb) e WHERE coalesce(e->>'_seed','true')='true'
-    ON CONFLICT(id) DO NOTHING;
     ${saved_insight_sql()}
     CREATE OR REPLACE VIEW dashboard_tiles AS
       SELECT t.team_id,t.dashboard_id,t.id,
@@ -240,6 +232,19 @@ priv fn dashboard_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sy
     ${dashboard_tile_sql()}
     ${dashboard_write_sql()}
     COMMIT;
+    """, [])?
+    // Seeding runs as its own bound statement: pg_statement uses the
+    // prepared protocol whenever args are present, and prepared statements
+    // cannot carry the multi-command migration above.
+    let _ = pg_query(pg, """
+    INSERT INTO dashhog.posthog_dashboardtemplate(id,template_name,dashboard_description,dashboard_filters,
+        tiles,variables,customization,tags,image_url,scope,availability_contexts,is_featured,hidden)
+    SELECT (e->>'_id')::uuid,e->>'template_name',e->>'dashboard_description',e->'dashboard_filters',
+        e->'tiles',e->'variables',e->'customization',coalesce(e->'tags','[]'::jsonb),e->>'image_url',
+        coalesce(e->>'scope','global'),e->'availability_contexts',
+        coalesce((e->>'is_featured')::boolean,false),coalesce((e->>'_hidden')::boolean,false)
+    FROM jsonb_array_elements($$1::jsonb) e WHERE coalesce(e->>'_seed','true')='true'
+    ON CONFLICT(id) DO NOTHING
     """, [dashboard_template_catalog()])?
 }
 

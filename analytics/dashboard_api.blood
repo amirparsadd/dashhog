@@ -510,7 +510,8 @@ priv fn dashboard_templates_api(server: Server, req: Request, lookup: str) -> Op
         let stored_tiles = if new_scope == "team" { tiles } else { template_tiles_without_agent_context(tiles) }
         let row = pg_query(server.pg,"""
             INSERT INTO dashhog.posthog_dashboardtemplate(team_id,template_name,dashboard_description,dashboard_filters,tiles,variables,customization,tags,image_url,scope,availability_contexts,is_featured)
-            VALUES($$1,$$4,$$5,$$6::jsonb,$$7::jsonb,$$8::jsonb,$$9::jsonb,$$10::jsonb,$$11,$$12,$$13::jsonb,$$14::boolean)
+            SELECT $$1,$$4,$$5,$$6::jsonb,$$7::jsonb,$$8::jsonb,$$9::jsonb,$$10::jsonb,$$11,$$12,$$13::jsonb,$$14::boolean
+            WHERE length($$2::text)>=0 AND length($$3::text)>=0
             RETURNING id::text
         """,[team.clone(),scope.clone(),org.clone(),new_name,field(changes,"dashboard_description"),
             trend_field(changes,"dashboard_filters").encode(),stored_tiles.encode(),
@@ -557,7 +558,8 @@ priv fn dashboard_templates_api(server: Server, req: Request, lookup: str) -> Op
             SELECT t.id::text FROM dashhog.posthog_dashboardtemplate t
             JOIN dashhog.posthog_team tm ON tm.id=t.team_id
             WHERE tm.organization_id=$$3 AND t.scope='organization' AND t.id::text<>$$5
-              AND NOT coalesce(t.deleted,false) AND t.template_name=$$4 LIMIT 1
+              AND NOT coalesce(t.deleted,false) AND t.template_name=$$4
+              AND length($$1::text)>=0 AND length($$2::text)>=0 LIMIT 1
         """,[team.clone(),scope.clone(),org.clone(),effective_name.clone(),lookup.clone()])?
         if !clash.is_empty() {
             return pg_response(400,r#"{"template_name":["An organization template with this name already exists in this organization."]}"#)
@@ -567,7 +569,7 @@ priv fn dashboard_templates_api(server: Server, req: Request, lookup: str) -> Op
         let supplied = trend_field(changes,"tiles")
         if !supplied.is_array() { return .Some(bad) }
         if effective_scope == "team" { supplied.encode() } else { template_tiles_without_agent_context(supplied).encode() }
-    } else { "" }
+    } else { "null" }
     let deleted_arg = if changes.get_view("deleted") is .Some(_d) {
         if trend_field(changes,"deleted").is_null() { "null" } else if trend_field(changes,"deleted").as_bool() == .Some(true) { "true" } else { "false" }
     } else { "" }
@@ -587,7 +589,7 @@ priv fn dashboard_templates_api(server: Server, req: Request, lookup: str) -> Op
             deleted=CASE WHEN $$27='null' THEN NULL WHEN $$27='' THEN t.deleted ELSE $$27::boolean END,
             team_id=CASE WHEN $$22='team' AND t.scope='global' AND t.team_id IS NULL THEN $$1 ELSE t.team_id END
         FROM dashhog.dashboard_author
-        WHERE t.id::text=$$4
+        WHERE t.id::text=$$4 AND length($$2::text)>=0 AND length($$3::text)>=0
         RETURNING ($doc_fields)
     """,[team,scope.clone(),org.clone(),lookup.clone(),
         if changes.get_view("template_name") is .Some(_) { "true" } else { "false" },effective_name,
