@@ -1,0 +1,182 @@
+namespace dashhog
+
+// CDP hog functions: parity-v1 stored-config CRUD only. Execution semantics
+// (HogVM bytecode compilation, invocations/logs/metrics/test runs, draft
+// publish/restore flows, revisions, templates resolution) are intentionally
+// OUT of scope for v1; rows store the submitted config verbatim.
+//
+// Upstream registration: products/cdp/backend/routes.py:63
+//   routers.projects.register(r"hog_functions", hog_function.HogFunctionViewSet,
+//                             "project_hog_functions", ["team_id"])
+// `routers.projects` is the nested projects router rooted at
+// posthog/api/rest_router.py:105 (projects_router = register(r"projects", ...)),
+// so the wire path is /api/projects/{team_id}/hog_functions/ (upstream tests
+// address it with the team id segment, e.g.
+// products/cdp/backend/api/test/test_hog_function.py:147-152).
+// The DashHog scaffold also accepts the legacy /api/environments/1/ alias.
+//
+// ViewSet: products/cdp/backend/api/hog_function.py:1241-1275
+// (TeamAndOrgViewSetMixin + ForbidDestroyModel + ModelViewSet over
+// HogFunction; posthog/api/forbid_destroy_model.py:11-13 makes DELETE a 405 -
+// soft delete is PATCH {"deleted": true}, per test_hog_function.py:224-228).
+// Model: products/cdp/backend/models/hog_functions/hog_function.py:114-180
+// (UUIDTModel id at :114, db_table posthog_hogfunction at :116, team FK :121,
+// deleted flag :126, execution_order :158). UUID ids are validated in Blood
+// before any ::uuid cast so malformed ids 404 instead of failing SQL (503).
+// safely_get_queryset (hog_function.py:1490-1495) excludes
+// warehouse_source_webhook rows and soft-deleted rows from every action.
+// Serializer fields: HogFunctionSerializer hog_function.py:462-494 (full) and
+// HogFunctionMinimalSerializer :331-351 (list when ?full!=true).
+//
+// hog_function_templates (routes.py:64-69) is a different, global catalog
+// table (products/cdp/backend/api/hog_function_template.py:95-103) populated
+// from code templates, not per-team rows, so it does not share this table or
+// pattern trivially and is deferred.
+
+priv fn cdp_hog_type_valid(t: str) -> bool {
+    t=="destination" || t=="site_destination" || t=="internal_destination" ||
+    t=="source_webhook" || t=="warehouse_source_webhook" || t=="site_app" ||
+    t=="transformation" || t=="transformation_log" || t=="legacy_destination"
+}
+
+priv fn cdp_hog_body_valid(body: std.json.Value) -> bool {
+    if body.get_view("type") is .Some(_) && !cdp_hog_type_valid(field(body,"type")) { return false }
+    if body.get_view("hog") is .Some(v) {
+        if !v.is_str() { return false }
+        if field(body,"hog").len()>102400 { return false }
+    }
+    if body.get_view("name") is .Some(v) && !v.is_null() {
+        if !v.is_str() { return false }
+        if field(body,"name").len()>400 { return false }
+    }
+    if body.get_view("enabled") is .Some(v) && v.as_bool() is .None { return false }
+    if body.get_view("deleted") is .Some(v) && v.as_bool() is .None { return false }
+    if body.get_view("execution_order") is .Some(v) && !v.is_null() {
+        let order = v.as_u64() ?? return false
+        if order>32767 { return false }
+    }
+    if body.get_view("filters") is .Some(v) && !v.is_null() && !v.is_object() { return false }
+    if body.get_view("inputs") is .Some(v) && !v.is_null() && !v.is_object() { return false }
+    if body.get_view("inputs_schema") is .Some(v) && !v.is_null() && !v.is_array() { return false }
+    if body.get_view("mappings") is .Some(v) && !v.is_null() && !v.is_array() { return false }
+    true
+}
+
+test "hog function types mirror upstream HogFunctionType choices" {
+    assert cdp_hog_type_valid("destination")
+    assert cdp_hog_type_valid("transformation_log")
+    assert !cdp_hog_type_valid("webhook")
+    assert !cdp_hog_type_valid("")
+    let bad = std.json.Value.parse(r#"{"type":"destination","hog":42}"#)?
+    assert !cdp_hog_body_valid(bad)
+    let ok = std.json.Value.parse(r#"{"type":"destination","hog":"fetch('x');","enabled":true}"#)?
+    assert cdp_hog_body_valid(ok)
+}
+
+// @migrate
+priv fn cdp_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_hogfunction (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            seq bigint GENERATED ALWAYS AS IDENTITY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            data jsonb NOT NULL DEFAULT '{}',
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(team_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS hogfunction_team_seq ON posthog_hogfunction(team_id,seq);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn cdp_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="hog_functions" { return .None }
+    let bad = pg_response(400, r#"{"detail":"Invalid request."}"#)
+    let not_found = pg_response(404, r#"{"detail":"Not found."}"#)
+    if parts.len()>6 { return not_found }
+    let pk = if parts.len()==6 { parts[5].clone() } else { "" }
+    if !pk.is_empty() && (try std.Uuid.parse(pk)) is .Err(_) { return not_found }
+    let method = req.method
+    let team = "${server.team_id}"
+    let created_ts = "to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
+    let updated_ts = "to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
+    let full_doc = "(data-'id'-'team_id'-'created_at'-'updated_at'-'created_by'-'template_id'-'deleted'-'base_updated_at'-'_create_in_folder') || jsonb_build_object('id',id::text,'created_at',$created_ts,'updated_at',$updated_ts,'status','{\"state\":0,\"tokens\":0}'::jsonb)"
+    let min_doc = "jsonb_build_object('id',id::text,'type',data->'type','name',data->'name','description',coalesce(data->'description','\"\"'::jsonb),'created_at',$created_ts,'created_by',data->'created_by','updated_at',$updated_ts,'enabled',coalesce((data->>'enabled')::boolean,false),'hog',data->'hog','filters',data->'filters','icon_url',data->'icon_url','template',data->'template','status','{\"state\":0,\"tokens\":0}'::jsonb,'execution_order',(data->>'execution_order')::int,'search_match_type',data->'search_match_type','draft_updated_at',data->'draft_updated_at')"
+    if method=="GET" && pk.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit==0 || limit>2147483647 || offset>2147483647 { return pg_response(400,"{}") }
+        let enabled_q = pg_filter(req.query,"enabled")
+        if !enabled_q.is_empty() && enabled_q!="true" && enabled_q!="false" { return bad }
+        let search = pg_filter(req.query,"search")
+        if search.len()>200 { return bad }
+        let filters_q = pg_filter(req.query,"filters")
+        let filters_json = ""
+        if !filters_q.is_empty() {
+            let parsed = std.json.Value.parse(filters_q) ?? return bad
+            if !parsed.is_object() { return bad }
+            filters_json = parsed.encode()
+        }
+        let doc = if pg_filter(req.query,"full")=="true" { full_doc.clone() } else { min_doc.clone() }
+        let where = "WHERE team_id=$$1 AND coalesce((data->>'deleted')::boolean,false)=false AND coalesce(data->>'type','')!='warehouse_source_webhook' AND ($$4='' OR data->>'type'=ANY(string_to_array($$4,','))) AND ($$5='' OR coalesce((data->>'enabled')::boolean,false)=($$5='true')) AND ($$6='' OR coalesce(data->>'name','') ILIKE '%'||$$6||'%' OR coalesce(data->>'description','') ILIKE '%'||$$6||'%') AND ($$7='' OR coalesce(data->'filters','{}'::jsonb) @> NULLIF($$7,'')::jsonb)"
+        let type_q = pg_filter(req.query,"type")
+        let row = pg_query(server.pg, """
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_hogfunction $where),'next',null,'previous',null,
+                'results',coalesce(jsonb_agg($doc ORDER BY (data->>'execution_order')::int ASC NULLS LAST,updated_at DESC,seq DESC),'[]'))
+            FROM (SELECT *,row_number() OVER (ORDER BY (data->>'execution_order')::int ASC NULLS LAST,updated_at DESC,seq DESC) rn FROM dashhog.posthog_hogfunction $where) s
+            WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+        """, [team.clone(),"$offset","$limit",type_q,enabled_q,search,filters_json])?
+        return pg_response(200,row)
+    }
+    if method=="GET" {
+        let row = pg_query(server.pg, "SELECT $full_doc FROM dashhog.posthog_hogfunction WHERE team_id=$$1 AND id=$$2::uuid AND coalesce((data->>'deleted')::boolean,false)=false AND coalesce(data->>'type','')!='warehouse_source_webhook'", [team.clone(),pk])?
+        if row.is_empty() { return not_found }
+        return pg_response(200,row)
+    }
+    if method=="POST" && pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() || !cdp_hog_body_valid(body) { return bad }
+        let ftype = if body.get_view("type") is .Some(_) { field(body,"type") } else { "destination" }
+        let order_text = ""
+        if (ftype=="transformation" || ftype=="transformation_log") && trend_field(body,"execution_order").is_null() {
+            let nxt = pg_query(server.pg, "SELECT (coalesce(max((data->>'execution_order')::int),0)+1)::text FROM dashhog.posthog_hogfunction WHERE team_id=$$1 AND data->>'type'=$$2 AND coalesce((data->>'deleted')::boolean,false)=false", [team.clone(),ftype.clone()])?
+            order_text = if (std.text.parse_u64(nxt) ?? 0)>32767 { "32767" } else { nxt }
+        } else if !trend_field(body,"execution_order").is_null() {
+            order_text = "${trend_field(body,"execution_order").as_u64() ?? 0}"
+        }
+        let created_id = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_hogfunction(team_id,data)
+            VALUES($$1, ('{"type":"destination","name":null,"description":"","enabled":false,"deleted":false,"hog":"","bytecode":null,"transpiled":null,"inputs_schema":[],"inputs":{},"filters":{},"mappings":null,"masking":null,"icon_url":null,"template_id":null,"template":null,"execution_order":null,"batch_export_id":null,"version":1,"draft":null,"draft_updated_at":null,"status":{"state":0,"tokens":0},"created_by":null,"search_match_type":null}'::jsonb
+                || ($$2::jsonb-'id'-'created_at'-'updated_at'-'created_by'-'status'-'bytecode'-'transpiled'-'template'-'version'-'draft'-'draft_updated_at'-'base_updated_at'-'_create_in_folder')
+                || jsonb_build_object('execution_order',NULLIF($$3,'')::int)))
+            RETURNING id::text
+        """, [team.clone(),body.encode(),order_text])?
+        if created_id.is_empty() { return bad }
+        let row = pg_query(server.pg, "SELECT $full_doc FROM dashhog.posthog_hogfunction WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(),created_id])?
+        return pg_response(201,row)
+    }
+    if (method=="PATCH" || method=="PUT") && !pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() || !cdp_hog_body_valid(body) { return bad }
+        let undelete = if method=="PATCH" { trend_field(body,"deleted").as_bool() == .Some(false) } else { false }
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_hogfunction
+            SET data=data||($$3::jsonb-'id'-'created_at'-'updated_at'-'created_by'-'status'-'bytecode'-'transpiled'-'template'-'version'-'draft'-'draft_updated_at'-'base_updated_at'-'_create_in_folder'), updated_at=now()
+            WHERE team_id=$$1 AND id=$$2::uuid AND ($$4::boolean OR coalesce((data->>'deleted')::boolean,false)=false) AND coalesce(data->>'type','')!='warehouse_source_webhook'
+            RETURNING $full_doc
+        """, [team.clone(),pk,body.encode(),if undelete { "true" } else { "false" }])?
+        if row.is_empty() { return not_found }
+        return pg_response(200,row)
+    }
+    if method=="DELETE" && !pk.is_empty() {
+        return pg_response(405, r#"{"detail":"Method \"delete\" not allowed."}"#)
+    }
+    pg_response(405, r#"{"detail":"Method not allowed."}"#)
+}
