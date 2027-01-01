@@ -1,0 +1,462 @@
+namespace dashhog
+
+// Hog flows (workflows): parity-v1 stored-row CRUD only. Execution semantics
+// (publish/run/invocations/schedules/metrics/revisions/drafts, worker
+// reloads, bytecode compilation, secret masking/encryption, access-control
+// levels beyond the central gate) are intentionally OUT of scope; rows store
+// the submitted config verbatim (minus read-only/derived keys, below).
+//
+// Upstream registration: products/workflows/backend/routes.py:40
+//   routers.projects.register(r"hog_flows", hog_flow.HogFlowViewSet,
+//                             "project_hog_flows", ["team_id"])
+// routed under the projects router, so the wire path is
+// /api/projects/{team_id}/hog_flows/ (tests e.g.
+// products/workflows/backend/test/test_transactional_email_workflows.py:276-283).
+// The DashHog scaffold also accepts the legacy /api/environments/1/ alias.
+//
+// ViewSet: products/workflows/backend/presentation/views/hog_flow.py:6237-6297
+// (ModelViewSet, so DELETE is a hard delete -> 204, :6934-6945; list uses
+// HogFlowMinimalSerializer, retrieve/create HogFlowSerializer, update
+// HogFlowUpdateSerializer, :6430-6441). Model:
+// products/workflows/backend/models/hog_flow/hog_flow.py:191-228
+// (UUIDTModel, db_table posthog_hogflow :197, status default draft :220,
+// exit_condition default exit_on_conversion :240-241). Exactly one trigger
+// action is required and `trigger` is derived from its config
+// (hog_flow.py:4762-4768); row-scoped triggers force exit_only_at_end
+// (:4790-4791) and non-rechecked triggers remap trigger-not-matched exit
+// conditions (hog_flow.py models :171-182, applied :4779-4782).
+// UUID ids are validated in Blood before any ::uuid cast so malformed ids
+// 404 instead of failing SQL (503).
+//
+// Bonus in the same file: hog_flow_templates stored-row CRUD.
+// Registration routes.py:131-136; viewset
+// products/workflows/backend/presentation/views/hog_flow_template.py:281-426
+// (create 201 :378, destroy 204 :426; global/file templates are refused for
+// writes by PreventGlobalTemplateDatabaseOperations :53-77 and :299-323
+// merges code templates into the list - only DB rows exist here, a noted
+// gap). Model db_table hogflow_templates
+// (products/workflows/backend/models/hog_flow/hog_flow_template.py:18-53).
+
+priv fn hog_flows_action_type_valid(t: str) -> bool {
+    // SUPPORTED_ACTION_TYPES, hog_flow.py (model) :45-59, with the
+    // email_sandbox constant (workflow_classification.py:8) expanded.
+    t=="trigger" || t=="function" || t=="function_email" || t=="function_sms" ||
+    t=="function_push" || t=="delay" || t=="wait_until_condition" ||
+    t=="wait_until_time_window" || t=="conditional_branch" ||
+    t=="random_cohort_branch" || t=="exit" || t=="email_sandbox" || t=="ab_test"
+}
+
+priv fn hog_flows_tags_valid(tags: std.json.Value, max_count: u64) -> bool {
+    if !tags.is_array() || tags.len()>max_count { return false }
+    for i in 0..tags.len() {
+        let tag = tags.at(i) ?? return false
+        if !tag.is_str() { return false }
+        if (tag.as_str() ?? "").len()>255 { return false }
+    }
+    true
+}
+
+priv fn hog_flows_actions_valid(actions: std.json.Value, allow_refused: bool) -> bool {
+    if !actions.is_array() { return false }
+    let triggers: u64 = 0
+    for i in 0..actions.len() {
+        let action = actions.at(i) ?? return false
+        if !action.is_object() { return false }
+        let id = field(action,"id")
+        if id.is_empty() || id.len()>200 { return false }
+        if action.get_view("name") is .Some(v) {
+            if !v.is_str() || field(action,"name").len()>400 { return false }
+        }
+        if action.get_view("on_error") is .Some(v) && !v.is_null() {
+            if !v.is_str() { return false }
+            let on_error = field(action,"on_error")
+            if on_error!="continue" && on_error!="abort" { return false }
+        }
+        let atype = field(action,"type")
+        if !hog_flows_action_type_valid(atype) { return false }
+        if !allow_refused && (atype=="email_sandbox" || atype=="ab_test") { return false }
+        if atype=="trigger" { triggers += 1 }
+        if !trend_field(action,"config").is_object() { return false }
+    }
+    // Exactly one trigger action (hog_flow.py:4765-4766; templates
+    // hog_flow_template.py:251-253).
+    triggers==1
+}
+
+priv fn hog_flows_edges_valid(edges: std.json.Value) -> bool {
+    if !edges.is_array() { return false }
+    for i in 0..edges.len() {
+        let edge = edges.at(i) ?? return false
+        if !edge.is_object() { return false }
+        if edge.get_view("type") is .Some(v) {
+            if !v.is_str() { return false }
+            let etype = field(edge,"type")
+            if etype!="continue" && etype!="branch" { return false }
+        }
+    }
+    true
+}
+
+priv fn hog_flows_source_record_valid(s: str) -> bool {
+    // ^[a-z_]+:[A-Za-z0-9_-]+$ (hog_flow.py HogFlowSerializer :4166-4174)
+    let parts = s.split(":")
+    if parts.len()!=2 { return false }
+    let kind = parts[0].clone()
+    let rest = parts[1].clone()
+    if kind.is_empty() || rest.is_empty() { return false }
+    for i in 0..kind.len() {
+        let b = kind.byte(i)
+        if !(b>=97 && b<=122 || b==95) { return false }
+    }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b==95 || b==45) { return false }
+    }
+    true
+}
+
+priv fn hog_flows_body_valid(body: std.json.Value, require_actions: bool) -> bool {
+    if body.get_view("status") is .Some(_) {
+        let status = field(body,"status")
+        if status!="draft" && status!="active" && status!="archived" { return false }
+    }
+    if body.get_view("origin_product") is .Some(v) && !v.is_null() {
+        let origin = field(body,"origin_product")
+        if origin!="loops" && origin!="broadcasts" && origin!="transactional_emails" &&
+           origin!="transactional_email_keys" && origin!="transactional_push" { return false }
+    }
+    if body.get_view("exit_condition") is .Some(_) {
+        let exit_condition = field(body,"exit_condition")
+        if exit_condition!="exit_on_conversion" && exit_condition!="exit_on_trigger_not_matched" &&
+           exit_condition!="exit_on_trigger_not_matched_or_conversion" && exit_condition!="exit_only_at_end" { return false }
+    }
+    if body.get_view("name") is .Some(v) && !v.is_null() {
+        if !v.is_str() || field(body,"name").len()>400 { return false }
+    }
+    if body.get_view("description") is .Some(v) && !v.is_str() { return false }
+    if body.get_view("tags") is .Some(v) && !hog_flows_tags_valid(v,10) { return false }
+    if require_actions && body.get_view("actions") is .None { return false }
+    if body.get_view("actions") is .Some(v) && !hog_flows_actions_valid(v,true) { return false }
+    if body.get_view("edges") is .Some(v) && !hog_flows_edges_valid(v) { return false }
+    if body.get_view("trigger_masking") is .Some(v) && !v.is_null() && !v.is_object() { return false }
+    if body.get_view("conversion") is .Some(v) && !v.is_null() && !v.is_object() { return false }
+    if body.get_view("email_sending_rate_limit") is .Some(v) && !v.is_null() && !v.is_object() { return false }
+    if body.get_view("variables") is .Some(v) && !v.is_null() && !v.is_array() { return false }
+    if body.get_view("abort_action") is .Some(v) && !v.is_null() {
+        if !v.is_str() || field(body,"abort_action").len()>400 { return false }
+    }
+    if body.get_view("source_record") is .Some(v) && !v.is_null() {
+        if !v.is_str() { return false }
+        let source_record = field(body,"source_record")
+        if source_record.len()>255 || !hog_flows_source_record_valid(source_record) { return false }
+    }
+    if body.get_view("entry_attempt_id") is .Some(v) && !v.is_null() {
+        if !v.is_str() { return false }
+        if (try std.Uuid.parse(field(body,"entry_attempt_id"))) is .Err(_) { return false }
+    }
+    true
+}
+
+// Trigger config of the (single, validated) trigger action, json-encoded;
+// "" when the body carries no actions array.
+priv fn hog_flows_trigger_json(body: std.json.Value) -> str {
+    let actions = trend_field(body,"actions")
+    if !actions.is_array() { return "" }
+    for i in 0..actions.len() {
+        let action = actions.at(i) ?? .Null
+        if field(action,"type")=="trigger" {
+            let config = trend_field(action,"config")
+            if config.is_object() { return config.encode() }
+            return "{}"
+        }
+    }
+    ""
+}
+
+priv fn hog_flows_trigger_type(body: std.json.Value) -> str {
+    let actions = trend_field(body,"actions")
+    if !actions.is_array() { return "" }
+    for i in 0..actions.len() {
+        let action = actions.at(i) ?? .Null
+        if field(action,"type")=="trigger" {
+            return field(trend_field(action,"config"),"type")
+        }
+    }
+    ""
+}
+
+// Effective exit condition per hog_flow.py:4779-4782,4790-4791 over the
+// requested value (model default exit_on_conversion when absent on create).
+priv fn hog_flows_effective_exit(body: std.json.Value, create: bool) -> str {
+    let requested = if body.get_view("exit_condition") is .Some(_) { field(body,"exit_condition") } else { "exit_on_conversion" }
+    let trigger_type = hog_flows_trigger_type(body)
+    if trigger_type=="data-warehouse-table" || trigger_type=="data-warehouse-view" || trigger_type=="internal-event" {
+        return "exit_only_at_end"
+    }
+    if create && trigger_type!="event" && trigger_type!="cohort" {
+        if requested=="exit_on_trigger_not_matched" { return "exit_only_at_end" }
+        if requested=="exit_on_trigger_not_matched_or_conversion" { return "exit_on_conversion" }
+    }
+    requested
+}
+
+priv fn hog_flow_template_body_valid(body: std.json.Value, require_all: bool) -> bool {
+    if require_all && body.get_view("name") is .None { return false }
+    if body.get_view("name") is .Some(v) {
+        if !v.is_str() { return false }
+        let name = field(body,"name")
+        if name.trim().is_empty() || name.len()>400 { return false }
+    }
+    if body.get_view("description") is .Some(v) && !v.is_str() { return false }
+    if body.get_view("image_url") is .Some(v) && !v.is_null() {
+        if !v.is_str() || field(body,"image_url").len()>8201 { return false }
+    }
+    if body.get_view("tags") is .Some(v) && !hog_flows_tags_valid(v,10000) { return false }
+    if require_all && body.get_view("scope") is .None { return false }
+    if body.get_view("scope") is .Some(_) {
+        let scope = field(body,"scope")
+        if scope!="team" && scope!="organization" && scope!="global" { return false }
+    }
+    if require_all && body.get_view("actions") is .None { return false }
+    if body.get_view("actions") is .Some(v) && !hog_flows_actions_valid(v,false) { return false }
+    if body.get_view("exit_condition") is .Some(_) {
+        let exit_condition = field(body,"exit_condition")
+        if exit_condition!="exit_on_conversion" && exit_condition!="exit_on_trigger_not_matched" &&
+           exit_condition!="exit_on_trigger_not_matched_or_conversion" && exit_condition!="exit_only_at_end" { return false }
+    }
+    if body.get_view("edges") is .Some(v) && !v.is_null() && !v.is_object() && !v.is_array() { return false }
+    if body.get_view("trigger_masking") is .Some(v) && !v.is_null() && !v.is_object() { return false }
+    if body.get_view("conversion") is .Some(v) && !v.is_null() && !v.is_object() { return false }
+    if body.get_view("variables") is .Some(v) && !v.is_null() && !v.is_array() { return false }
+    if body.get_view("abort_action") is .Some(v) && !v.is_null() {
+        if !v.is_str() || field(body,"abort_action").len()>400 { return false }
+    }
+    true
+}
+
+test "hog flow action and source_record validation mirror upstream serializers" {
+    assert hog_flows_action_type_valid("trigger")
+    assert hog_flows_action_type_valid("email_sandbox")
+    assert !hog_flows_action_type_valid("webhook")
+    let ok = std.json.Value.parse(r#"{"actions":[{"id":"t1","name":"Trigger","type":"trigger","config":{"type":"manual"}}]}"#)?
+    assert hog_flows_body_valid(ok,true)
+    let no_trigger = std.json.Value.parse(r#"{"actions":[{"id":"e1","name":"Exit","type":"exit","config":{}}]}"#)?
+    assert !hog_flows_body_valid(no_trigger,true)
+    let bad_type = std.json.Value.parse(r#"{"status":"live","actions":[{"id":"t1","type":"trigger","config":{}}]}"#)?
+    assert !hog_flows_body_valid(bad_type,true)
+    assert hog_flows_source_record_valid("broadcast:abc-123")
+    assert !hog_flows_source_record_valid("Broadcast:abc")
+    assert !hog_flows_source_record_valid("nocolon")
+    let row_scoped = std.json.Value.parse(r#"{"exit_condition":"exit_on_conversion","actions":[{"id":"t1","type":"trigger","config":{"type":"internal-event"}}]}"#)?
+    assert hog_flows_effective_exit(row_scoped,true)=="exit_only_at_end"
+    let tpl = std.json.Value.parse(r#"{"name":" T ","scope":"team","actions":[{"id":"t1","type":"trigger","config":{"type":"manual"}}]}"#)?
+    assert hog_flow_template_body_valid(tpl,true)
+}
+
+// @migrate
+priv fn hog_flows_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_hogflow (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            seq bigint GENERATED ALWAYS AS IDENTITY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            data jsonb NOT NULL DEFAULT '{}',
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(team_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS hogflow_team_seq ON posthog_hogflow(team_id,seq);
+        CREATE TABLE IF NOT EXISTS hogflow_templates (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            seq bigint GENERATED ALWAYS AS IDENTITY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            data jsonb NOT NULL DEFAULT '{}',
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(team_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS hogflow_template_team_seq ON hogflow_templates(team_id,seq);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn hog_flows_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" { return .None }
+    if parts[4]!="hog_flows" && parts[4]!="hog_flow_templates" { return .None }
+    let bad = pg_response(400, r#"{"detail":"Invalid request."}"#)
+    let not_found = pg_response(404, r#"{"detail":"Not found."}"#)
+    let method_not_allowed = pg_response(405, r#"{"detail":"Method not allowed."}"#)
+    let global_forbidden = pg_response(403, r#"{"detail":"Global workflow templates are stored in code and cannot be modified via the database."}"#)
+    if parts.len()>6 { return not_found }
+    let pk = if parts.len()==6 { parts[5].clone() } else { "" }
+    if !pk.is_empty() && (try std.Uuid.parse(pk)) is .Err(_) { return not_found }
+    let method = req.method
+    let team = "${server.team_id}"
+    let created_ts = "to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
+    let updated_ts = "to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
+
+    if parts[4]=="hog_flow_templates" {
+        let tpl_strip = "'id'-'team_id'-'created_at'-'updated_at'-'created_by'-'trigger'"
+        let tpl_doc = "(data-$tpl_strip) || jsonb_build_object('id',id::text,'created_at',$created_ts,'updated_at',$updated_ts,'created_by',null,'name',data->'name','description',coalesce(data->'description','\"\"'::jsonb),'image_url',data->'image_url','tags',coalesce(data->'tags','[]'::jsonb),'scope',coalesce(data->>'scope','team'),'trigger',coalesce(data->'trigger','{}'::jsonb),'trigger_masking',data->'trigger_masking','conversion',data->'conversion','exit_condition',coalesce(data->>'exit_condition','exit_on_conversion'),'edges',coalesce(data->'edges','{}'::jsonb),'actions',coalesce(data->'actions','[]'::jsonb),'abort_action',data->'abort_action','variables',data->'variables')"
+        if method=="GET" && pk.is_empty() {
+            let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+            let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+            if limit==0 || limit>2147483647 || offset>2147483647 { return pg_response(400,"{}") }
+            let row = pg_query(server.pg, """
+                SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.hogflow_templates WHERE team_id=$$1),'next',null,'previous',null,
+                    'results',coalesce(jsonb_agg($tpl_doc ORDER BY updated_at DESC,seq DESC),'[]'))
+                FROM (SELECT *,row_number() OVER (ORDER BY updated_at DESC,seq DESC) rn FROM dashhog.hogflow_templates WHERE team_id=$$1) s
+                WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+            """, [team.clone(),"$offset","$limit"])?
+            return pg_response(200,row)
+        }
+        if method=="GET" {
+            let row = pg_query(server.pg, "SELECT $tpl_doc FROM dashhog.hogflow_templates WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(),pk])?
+            if row.is_empty() { return not_found }
+            return pg_response(200,row)
+        }
+        if method=="POST" && pk.is_empty() {
+            let body = std.json.Value.parse(req.body) ?? return bad
+            if !body.is_object() { return bad }
+            if field(body,"scope")=="global" { return global_forbidden }
+            if !hog_flow_template_body_valid(body,true) { return bad }
+            let trigger_json = hog_flows_trigger_json(body)
+            let created_id = pg_query(server.pg, """
+                INSERT INTO dashhog.hogflow_templates(team_id,data)
+                VALUES($$1, ('{"name":null,"description":"","image_url":null,"tags":[],"scope":"team","trigger":{},"trigger_masking":null,"conversion":null,"exit_condition":"exit_on_conversion","edges":{},"actions":[],"abort_action":null,"variables":[]}'::jsonb
+                    || ($$2::jsonb-$tpl_strip)
+                    || jsonb_build_object('trigger',coalesce(NULLIF($$3,'')::jsonb,'{}'::jsonb)))
+                RETURNING id::text
+            """, [team.clone(),body.encode(),trigger_json])?
+            if created_id.is_empty() { return bad }
+            let row = pg_query(server.pg, "SELECT $tpl_doc FROM dashhog.hogflow_templates WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(),created_id])?
+            return pg_response(201,row)
+        }
+        if (method=="PATCH" || method=="PUT") && !pk.is_empty() {
+            let body = std.json.Value.parse(req.body) ?? return bad
+            if !body.is_object() { return bad }
+            if field(body,"scope")=="global" { return global_forbidden }
+            if !hog_flow_template_body_valid(body,false) { return bad }
+            let trigger_json = if body.get_view("actions") is .Some(_) { hog_flows_trigger_json(body) } else { "" }
+            let row = pg_query(server.pg, """
+                UPDATE dashhog.hogflow_templates
+                SET data=data||($$3::jsonb-$tpl_strip)||(CASE WHEN $$4='' THEN '{}'::jsonb ELSE jsonb_build_object('trigger',$$4::jsonb) END), updated_at=now()
+                WHERE team_id=$$1 AND id=$$2::uuid
+                RETURNING $tpl_doc
+            """, [team.clone(),pk,body.encode(),trigger_json])?
+            if row.is_empty() { return not_found }
+            return pg_response(200,row)
+        }
+        if method=="DELETE" && !pk.is_empty() {
+            let row = pg_query(server.pg, "DELETE FROM dashhog.hogflow_templates WHERE team_id=$$1 AND id=$$2::uuid RETURNING id::text", [team.clone(),pk])?
+            if row.is_empty() { return not_found }
+            return pg_response(204,"")
+        }
+        return method_not_allowed
+    }
+
+    let strip = "'id'-'team_id'-'created_at'-'updated_at'-'created_by'-'kind'-'channels'-'warnings'-'last_run'-'pending_suggestions'-'suggestions_enabled'-'user_access_level'-'schedules'-'draft_updated_at'-'action_redirects'-'email_sending_paused_at'-'email_sending_paused_reason'-'email_sending_paused_by'-'email_sending_pause_requires_support'-'email_sending_resumed_at'-'billable_action_types'-'source_record'-'entry_attempt_id'-'stage_draft'-'base_updated_at'"
+    let write_strip = "'id'-'team_id'-'created_at'-'updated_at'-'created_by'-'kind'-'channels'-'warnings'-'last_run'-'pending_suggestions'-'suggestions_enabled'-'user_access_level'-'schedules'-'draft_updated_at'-'action_redirects'-'email_sending_paused_at'-'email_sending_paused_reason'-'email_sending_paused_by'-'email_sending_pause_requires_support'-'email_sending_resumed_at'-'billable_action_types'-'version'-'draft'-'trigger'-'stage_draft'-'base_updated_at'"
+    let channels_sql = "(CASE WHEN coalesce(data->'actions','[]'::jsonb) @> '[{\"type\":\"function_email\"}]'::jsonb THEN jsonb_build_array('email') ELSE '[]'::jsonb END || CASE WHEN coalesce(data->'actions','[]'::jsonb) @> '[{\"type\":\"function_push\"}]'::jsonb THEN jsonb_build_array('push') ELSE '[]'::jsonb END || CASE WHEN coalesce(data->'actions','[]'::jsonb) @> '[{\"type\":\"function_sms\"}]'::jsonb THEN jsonb_build_array('sms') ELSE '[]'::jsonb END)"
+    let billable_sql = "(CASE WHEN coalesce(data->'actions','[]'::jsonb) @> '[{\"type\":\"function\"}]'::jsonb THEN jsonb_build_array('function') ELSE '[]'::jsonb END || CASE WHEN coalesce(data->'actions','[]'::jsonb) @> '[{\"type\":\"function_email\"}]'::jsonb THEN jsonb_build_array('function_email') ELSE '[]'::jsonb END || CASE WHEN coalesce(data->'actions','[]'::jsonb) @> '[{\"type\":\"function_push\"}]'::jsonb THEN jsonb_build_array('function_push') ELSE '[]'::jsonb END || CASE WHEN coalesce(data->'actions','[]'::jsonb) @> '[{\"type\":\"function_sms\"}]'::jsonb THEN jsonb_build_array('function_sms') ELSE '[]'::jsonb END)"
+    let kind_sql = "CASE coalesce(data->>'origin_product','') WHEN 'loops' THEN 'loop' WHEN 'broadcasts' THEN 'broadcast' WHEN 'transactional_emails' THEN 'transactional_email' WHEN 'transactional_email_keys' THEN 'transactional_email' WHEN 'transactional_push' THEN 'transactional_push' WHEN coalesce(data->'actions','[]'::jsonb) @> '[{\"type\":\"function_email\"}]'::jsonb OR coalesce(data->'actions','[]'::jsonb) @> '[{\"type\":\"function_sms\"}]'::jsonb OR coalesce(data->'actions','[]'::jsonb) @> '[{\"type\":\"function_push\"}]'::jsonb THEN 'messaging' ELSE 'automation' END"
+    let min_doc = "(data-$strip) || jsonb_build_object('id',id::text,'name',data->'name','description',coalesce(data->'description','\"\"'::jsonb),'tags',coalesce(data->'tags','[]'::jsonb),'version',coalesce((data->>'version')::int,1),'status',coalesce(data->>'status','draft'),'origin_product',data->'origin_product','kind',$kind_sql,'channels',$channels_sql,'created_at',$created_ts,'created_by',null,'updated_at',$updated_ts,'trigger',coalesce(data->'trigger','{}'::jsonb),'trigger_masking',data->'trigger_masking','conversion',data->'conversion','exit_condition',coalesce(data->>'exit_condition','exit_on_conversion'),'email_sending_rate_limit',data->'email_sending_rate_limit','edges',coalesce(data->'edges','[]'::jsonb),'actions',coalesce(data->'actions','[]'::jsonb),'draft',data->'draft','abort_action',data->'abort_action','variables',data->'variables','billable_action_types',$billable_sql,'user_access_level','admin','last_run',null,'pending_suggestions',null,'suggestions_enabled',null,'warnings','[]'::jsonb)"
+    let full_doc = "($min_doc) || jsonb_build_object('schedules','[]'::jsonb,'draft_updated_at',null,'action_redirects',null,'email_sending_paused_at',null,'email_sending_paused_reason','','email_sending_paused_by','','email_sending_pause_requires_support',false,'email_sending_resumed_at',null)"
+
+    if method=="GET" && pk.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit==0 || limit>2147483647 || offset>2147483647 { return pg_response(400,"{}") }
+        let type_q = pg_filter(req.query,"type")
+        if !type_q.is_empty() {
+            for part in type_q.split(",") {
+                if part!="messaging" && part!="automation" && part!="loop" && part!="broadcast" && part!="transactional_email" && part!="transactional_push" { return bad }
+            }
+        }
+        let status_q = pg_filter(req.query,"status")
+        if !status_q.is_empty() && status_q!="draft" && status_q!="active" && status_q!="archived" { return bad }
+        let origin_q = pg_filter(req.query,"origin_product")
+        if !origin_q.is_empty() && origin_q!="loops" && origin_q!="broadcasts" && origin_q!="transactional_emails" && origin_q!="transactional_push" { return bad }
+        let search = pg_filter(req.query,"search")
+        if search.len()>200 { return bad }
+        let trigger_q = pg_filter(req.query,"trigger")
+        let trigger_json = ""
+        if !trigger_q.is_empty() {
+            let parsed = std.json.Value.parse(trigger_q) ?? return bad
+            trigger_json = parsed.encode()
+        }
+        let tags_q = pg_filter(req.query,"tags")
+        let tags_json = ""
+        if !tags_q.is_empty() {
+            let parsed = std.json.Value.parse(tags_q) ?? return bad
+            if !parsed.is_array() { return bad }
+            for i in 0..parsed.len() {
+                let tag = parsed.at(i) ?? return bad
+                if !tag.is_str() { return bad }
+            }
+            tags_json = parsed.encode()
+        }
+        let id_q = pg_filter(req.query,"id")
+        if !id_q.is_empty() && (try std.Uuid.parse(id_q)) is .Err(_) { return bad }
+        let created_by_q = pg_filter(req.query,"created_by")
+        if !created_by_q.is_empty() && (try std.Uuid.parse(created_by_q)) is .Err(_) { return bad }
+        let where = "WHERE team_id=$$1 AND ($$4='' OR $kind_sql = ANY(string_to_array($$4,','))) AND ($$5='' OR coalesce(data->>'name','') ILIKE '%'||$$5||'%' OR coalesce(data->>'description','') ILIKE '%'||$$5||'%') AND ($$6='' OR coalesce(data->'trigger','{}'::jsonb) @> NULLIF($$6,'')::jsonb) AND ($$7='' OR coalesce(data->'tags','[]'::jsonb) @> NULLIF($$7,'')::jsonb) AND ($$8='' OR coalesce(data->>'status','')=$$8) AND ($$9='' OR coalesce(data->>'origin_product','')=$$9) AND ($$10='' OR coalesce(data->>'source_record','')=$$10) AND ($$11='' OR coalesce(data->>'name','')=$$11) AND ($$12='' OR id::text=$$12) AND ($$13='' OR coalesce(data->>'created_by','')=$$13)"
+        let source_q = pg_filter(req.query,"source_record")
+        let name_q = pg_filter(req.query,"name")
+        let row = pg_query(server.pg, """
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_hogflow $where),'next',null,'previous',null,
+                'results',coalesce(jsonb_agg($min_doc ORDER BY updated_at DESC,seq DESC),'[]'))
+            FROM (SELECT *,row_number() OVER (ORDER BY updated_at DESC,seq DESC) rn FROM dashhog.posthog_hogflow $where) s
+            WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+        """, [team.clone(),"$offset","$limit",type_q,search,trigger_json,tags_json,status_q,origin_q,source_q,name_q,id_q,created_by_q])?
+        return pg_response(200,row)
+    }
+    if method=="GET" {
+        let row = pg_query(server.pg, "SELECT $full_doc FROM dashhog.posthog_hogflow WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(),pk])?
+        if row.is_empty() { return not_found }
+        return pg_response(200,row)
+    }
+    if method=="POST" && pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() || !hog_flows_body_valid(body,true) { return bad }
+        let trigger_json = hog_flows_trigger_json(body)
+        let exit_condition = hog_flows_effective_exit(body,true)
+        let created_id = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_hogflow(team_id,data)
+            VALUES($$1, ('{"name":null,"description":"","tags":[],"version":1,"status":"draft","origin_product":null,"trigger":{},"trigger_masking":null,"conversion":null,"exit_condition":"exit_on_conversion","email_sending_rate_limit":null,"edges":[],"actions":[],"draft":null,"abort_action":null,"variables":[],"billable_action_types":[],"source_record":null,"entry_attempt_id":null}'::jsonb
+                || ($$2::jsonb-$write_strip)
+                || jsonb_build_object('trigger',coalesce(NULLIF($$3,'')::jsonb,'{}'::jsonb),'exit_condition',$$4)))
+            RETURNING id::text
+        """, [team.clone(),body.encode(),trigger_json,exit_condition])?
+        if created_id.is_empty() { return bad }
+        let row = pg_query(server.pg, "SELECT $full_doc FROM dashhog.posthog_hogflow WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(),created_id])?
+        return pg_response(201,row)
+    }
+    if (method=="PATCH" || method=="PUT") && !pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() || !hog_flows_body_valid(body,false) { return bad }
+        let has_actions = body.get_view("actions") is .Some(_)
+        let trigger_json = if has_actions { hog_flows_trigger_json(body) } else { "" }
+        let exit_arg = if has_actions && (body.get_view("exit_condition") is .Some(_) || hog_flows_trigger_type(body)=="data-warehouse-table" || hog_flows_trigger_type(body)=="data-warehouse-view" || hog_flows_trigger_type(body)=="internal-event") { hog_flows_effective_exit(body,false) } else { "" }
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_hogflow
+            SET data=data||($$3::jsonb-$write_strip)||(CASE WHEN $$4='' THEN '{}'::jsonb ELSE jsonb_build_object('trigger',$$4::jsonb) END)||(CASE WHEN $$5='' THEN '{}'::jsonb ELSE jsonb_build_object('exit_condition',$$5) END), updated_at=now()
+            WHERE team_id=$$1 AND id=$$2::uuid
+            RETURNING $full_doc
+        """, [team.clone(),pk,body.encode(),trigger_json,exit_arg])?
+        if row.is_empty() { return not_found }
+        return pg_response(200,row)
+    }
+    if method=="DELETE" && !pk.is_empty() {
+        let row = pg_query(server.pg, "DELETE FROM dashhog.posthog_hogflow WHERE team_id=$$1 AND id=$$2::uuid RETURNING id::text", [team.clone(),pk])?
+        if row.is_empty() { return not_found }
+        return pg_response(204,"")
+    }
+    method_not_allowed
+}
