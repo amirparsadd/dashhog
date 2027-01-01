@@ -15,22 +15,24 @@ priv fn generated_routes(server: Server, req: Request) -> Option<PgResponse> nee
     if generated_r3 is .Some(res) { return .Some(res) }
     let generated_r4 = customer_analytics_api(server, req)?
     if generated_r4 is .Some(res) { return .Some(res) }
-    let generated_r5 = llm_analytics_api(server, req)?
+    let generated_r5 = file_system_api(server, req)?
     if generated_r5 is .Some(res) { return .Some(res) }
-    let generated_r6 = messaging_api(server, req)?
+    let generated_r6 = llm_analytics_api(server, req)?
     if generated_r6 is .Some(res) { return .Some(res) }
-    let generated_r7 = notifications_api(server, req)?
+    let generated_r7 = messaging_api(server, req)?
     if generated_r7 is .Some(res) { return .Some(res) }
-    let generated_r8 = signals_api(server, req)?
+    let generated_r8 = notifications_api(server, req)?
     if generated_r8 is .Some(res) { return .Some(res) }
-    let generated_r9 = tasks_api(server, req)?
+    let generated_r9 = signals_api(server, req)?
     if generated_r9 is .Some(res) { return .Some(res) }
-    let generated_r10 = warehouse_saved_queries_api(server, req)?
+    let generated_r10 = tasks_api(server, req)?
     if generated_r10 is .Some(res) { return .Some(res) }
-    let generated_r11 = warehouse_tables_api(server, req)?
+    let generated_r11 = warehouse_saved_queries_api(server, req)?
     if generated_r11 is .Some(res) { return .Some(res) }
-    let generated_r12 = wizard_api(server, req)?
+    let generated_r12 = warehouse_tables_api(server, req)?
     if generated_r12 is .Some(res) { return .Some(res) }
+    let generated_r13 = wizard_api(server, req)?
+    if generated_r13 is .Some(res) { return .Some(res) }
     .None
 }
 
@@ -40,6 +42,7 @@ priv fn generated_migrations(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std
     let _ = comments_migrate(pg)?
     let _ = conversations_migrate(pg)?
     let _ = customer_analytics_migrate(pg)?
+    let _ = file_system_migrate(pg)?
     let _ = llm_analytics_migrate(pg)?
     let _ = messaging_migrate(pg)?
     let _ = notifications_migrate(pg)?

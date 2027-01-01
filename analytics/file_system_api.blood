@@ -1,0 +1,878 @@
+namespace dashhog
+
+// File system (virtual project tree): parity-v1 stored-rows CRUD.
+//
+// Upstream registration: posthog/api/rest_router.py:82 imports the two
+// viewsets; :222 registers r"file_system" (FileSystemViewSet,
+// "project_file_system", ["team_id"]) and :224-228 registers
+// r"file_system_shortcut" (FileSystemShortcutViewSet,
+// "project_file_system_shortcut", ["team_id"]) on the projects router, so
+// the wire paths are /api/projects/{team_id}/file_system/ and
+// /api/projects/{team_id}/file_system_shortcut/. The DashHog scaffold also
+// accepts the legacy /api/environments/1/ alias and scopes every row to
+// server.team_id.
+//
+// FileSystemViewSet: posthog/api/file_system/file_system.py:564 (ModelViewSet
+// over FileSystem, scope_object "file_system"). Model:
+// posthog/models/file_system/file_system.py:24-44 (UUID id :30, team FK :29,
+// path :31, depth :32, type :33, ref :34, href :35, shortcut :36, meta :37,
+// created_at :38, created_by FK :39, surface :41). Serializer fields:
+// file_system.py:348-361 (id, path, depth, type, ref, href, meta, shortcut,
+// created_at, created_by, last_viewed_at, user_access_level); read-only
+// depth/id/created_at/last_viewed_at/user_access_level :362-369. Create
+// auto-creates parent folders and stamps depth/created_by
+// (file_system.py:400-434); path validation bounds length/segments
+// (:145-157, MAX_PATH_LENGTH=4000 at :116, MAX_PATH_SEGMENTS=50 at :117,
+// MAX_META_BYTES=1_000_000 at :121). List filters live in
+// safely_get_queryset (:832-911): depth, path, parent, type, not_type,
+// type__startswith, ref, order_by, created_at__gt/lt, search. Types
+// hog_flow/message_template are refused on write (:383-386) and hidden from
+// every read (constants.py: UNFILED_FILE_SYSTEM_TYPES); retired type "link"
+// is hidden from list/retrieve but deletable. Destroy deletes a folder tree
+// recursively by default and 409s on a non-empty folder with
+// ?recursive=false (:1462-1512). Extra actions ported at stored-row level:
+// move (:1614-1692, incl. folder merge/reject_merge), link (:1694-1748),
+// count (:1815-1822) and count_by_path (:1873-1880, preview limit 200 at
+// :101 and _folder_count_response :1882-1904).
+//
+// FileSystemShortcutViewSet: file_system_shortcut.py:163-217 (ModelViewSet,
+// user-scoped queryset :204-217, ordering ord/path :212-217). Model:
+// posthog/models/file_system/file_system_shortcut.py:11-26 (UUID id,
+// team/user FKs, path, type, ref, href, order, created_at, surface).
+// Serializer fields file_system_shortcut.py:37-46; create dedupes an
+// identical star and appends at max(order)+1 (:70-106, duplicate -> 200 at
+// :185-190); reorder action :224-251 and bulk_update :259-305.
+//
+// Intentional parity-v1 divergences (stored rows only):
+// - destroy deletes tree rows only, never the backing object (dashboards,
+//   insights, ...), so it always answers 204 where upstream may answer
+//   200 {"deleted":[...]} after deleting the object; unregistered-type
+//   delete refusals upstream (:1407-1410) are not reproduced.
+// - access-control annotations: user_access_level and last_viewed_at are
+//   returned as null (the OSS no-access-control shape, access_levels.py:479-482);
+//   recents/frequent/most_viewed ordering, ranked search, log_view, unfiled,
+//   home_folder and undo_delete actions, include_content_type/include_tags
+//   meta enrichment (validated, not applied) and tag filtering are deferred
+//   (those detail=False action paths answer 404).
+// - canonical ref spelling for integer-keyed types (access_levels.py:135-137)
+//   is not applied; refs are stored verbatim.
+// - cross-environment (project-wide) visibility is collapsed to the current
+//   team, like the other DashHog verticals.
+
+// Returns (normalized path, escaped segments); ("", []) when invalid.
+// Mirrors validate_file_system_path file_system.py:145-157 plus split_path /
+// join_path / escape_path in models/file_system/file_system.py:134-167:
+// \/ and \\ inside a segment are literal characters, empty/blank segments
+// drop, segments are re-escaped on join.
+priv fn fs_normalize_path(raw: str) -> (str, Vec<str>) {
+    if raw.len() > 4000 { return ("", []) }
+    let codes: Vec<std.text.Char> = []
+    for c in raw.chars() { codes.push(c) }
+    let segments: Vec<str> = []
+    let cur = ""
+    let i: u64 = 0
+    while i <= codes.len() {
+        if i == codes.len() || codes[i] == 47 {
+            if !cur.trim().is_empty() {
+                let esc = ""
+                for c in cur.chars() {
+                    if c == 92 { esc.push("\\\\") }
+                    else if c == 47 { esc.push("\\/") }
+                    else { std.text.push_char(mut esc, c) }
+                }
+                segments.push(esc.clone())
+            }
+            cur = ""
+            i += 1
+            continue
+        }
+        if codes[i] == 92 && i + 1 < codes.len() && (codes[i + 1] == 47 || codes[i + 1] == 92) {
+            std.text.push_char(mut cur, codes[i + 1])
+            i += 2
+            continue
+        }
+        std.text.push_char(mut cur, codes[i])
+        i += 1
+    }
+    if segments.is_empty() || segments.len() > 50 { return ("", []) }
+    let joined = std.text.join(segments.clone(), "/")
+    (joined, segments)
+}
+
+priv fn fs_is_unfiled(t: str) -> bool {
+    // models/file_system/constants.py UNFILED_FILE_SYSTEM_TYPES
+    t == "hog_flow" || t == "message_template"
+}
+
+priv fn fs_is_retired(t: str) -> bool {
+    // models/file_system/constants.py RETIRED_FILE_SYSTEM_TYPES
+    t == "link"
+}
+
+// First invalid field name for a FileSystem write, "" when valid. Field rules
+// mirror FileSystemSerializer (file_system.py:342-393).
+priv fn fs_body_error(body: std.json.Value, create: bool) -> str {
+    if !body.is_object() { return "detail" }
+    if body.get_view("path") is .Some(v) {
+        if !v.is_str() { return "path" }
+        let (norm, _segs) = fs_normalize_path(field(body, "path"))
+        if norm.is_empty() { return "path" }
+    } else if create { return "path" }
+    if body.get_view("type") is .Some(v) {
+        if !v.is_str() { return "type" }
+        if field(body, "type").len() > 100 { return "type" }
+        if fs_is_unfiled(field(body, "type")) { return "type" }
+    }
+    if body.get_view("ref") is .Some(v) && !v.is_null() {
+        if !v.is_str() { return "ref" }
+        if field(body, "ref").len() > 100 { return "ref" }
+    }
+    if body.get_view("href") is .Some(v) && !v.is_null() && !v.is_str() { return "href" }
+    if body.get_view("shortcut") is .Some(v) && !v.is_null() && v.as_bool() is .None { return "shortcut" }
+    if body.get_view("meta") is .Some(v) {
+        if !v.is_object() { return "meta" }
+        if v.encode().len() > 1000000 { return "meta" }
+    }
+    ""
+}
+
+// First invalid field name for a FileSystemShortcut write, "" when valid.
+// Mirrors FileSystemShortcutSerializer (file_system_shortcut.py:32-63).
+priv fn fs_shortcut_body_error(body: std.json.Value, create: bool) -> str {
+    if !body.is_object() { return "detail" }
+    if body.get_view("path") is .Some(v) {
+        if !v.is_str() || field(body, "path").is_empty() { return "path" }
+    } else if create { return "path" }
+    if body.get_view("type") is .Some(v) {
+        if !v.is_str() { return "type" }
+        if field(body, "type").len() > 100 { return "type" }
+        if fs_is_unfiled(field(body, "type")) || fs_is_retired(field(body, "type")) { return "type" }
+    }
+    if body.get_view("ref") is .Some(v) && !v.is_null() {
+        if !v.is_str() { return "ref" }
+        if field(body, "ref").len() > 4000 { return "ref" }
+    }
+    if body.get_view("href") is .Some(v) && !v.is_null() && !v.is_str() { return "href" }
+    if body.get_view("order") is .Some(v) && !v.is_null() && v.as_i64() is .None { return "order" }
+    ""
+}
+
+priv fn fs_bool_param(raw: str) -> Option<bool> {
+    let v = std.text.ascii_lower_str(raw)
+    if v == "true" || v == "1" || v == "yes" || v == "on" { return .Some(true) }
+    if v == "false" || v == "0" || v == "no" || v == "off" { return .Some(false) }
+    .None
+}
+
+// Cheap ISO-date prefix check so a garbage created_at__gt/lt filter is a 400
+// here instead of a SQL cast failure (503) downstream.
+priv fn fs_ts_ok(s: str) -> bool {
+    if s.len() < 10 { return false }
+    if s.byte(4) != 45 || s.byte(7) != 45 { return false }
+    for i in [0u64, 1, 2, 3, 5, 6, 8, 9] {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+test "file system path normalization mirrors upstream split/join/escape" {
+    let (norm, segs) = fs_normalize_path("MyFolder/Document.txt")
+    assert norm == "MyFolder/Document.txt"
+    assert segs.len() == 2
+    let (norm2, segs2) = fs_normalize_path("/a//b/")
+    assert norm2 == "a/b"
+    assert segs2.len() == 2
+    let (norm3, segs3) = fs_normalize_path("a\\/b/c")
+    assert norm3 == "a\\/b/c"
+    assert segs3.len() == 2
+    let (bad, badsegs) = fs_normalize_path("///")
+    assert bad.is_empty()
+    assert badsegs.is_empty()
+    let (bad2, _) = fs_normalize_path("   ")
+    assert bad2.is_empty()
+    let ok = std.json.Value.parse(r#"{"path":"A/B","type":"doc","meta":{"x":1}}"#)?
+    assert fs_body_error(ok, true) == ""
+    let unfiled = std.json.Value.parse(r#"{"path":"A","type":"hog_flow"}"#)?
+    assert fs_body_error(unfiled, true) == "type"
+    let badmeta = std.json.Value.parse(r#"{"path":"A","meta":[1]}"#)?
+    assert fs_body_error(badmeta, true) == "meta"
+    let nopath = std.json.Value.parse(r#"{"type":"doc"}"#)?
+    assert fs_body_error(nopath, true) == "path"
+    assert fs_body_error(nopath, false) == ""
+    let sc = std.json.Value.parse(r#"{"path":"Doc.txt","type":"doc-file"}"#)?
+    assert fs_shortcut_body_error(sc, true) == ""
+    let scbad = std.json.Value.parse(r#"{"path":"Doc.txt","type":"link"}"#)?
+    assert fs_shortcut_body_error(scbad, true) == "type"
+    assert fs_ts_ok("2026-01-31T00:00:00Z")
+    assert !fs_ts_ok("2026/01/31")
+    assert !fs_ts_ok("junk")
+}
+
+// Document expression over a subquery aliased s whose columns are the
+// posthog_filesystem columns plus cb_* user columns from the LEFT JOIN.
+priv fn fs_doc() -> str {
+    "jsonb_build_object('id',id::text,'path',path,'depth',depth,'type',type,'ref',ref,'href',href,'meta',meta,'shortcut',coalesce(shortcut,false),'created_at',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'created_by',CASE WHEN cb_id IS NOT NULL THEN jsonb_build_object('id',cb_id,'uuid',cb_uuid::text,'distinct_id',cb_distinct,'type','human','first_name',cb_first,'last_name',cb_last,'email',cb_email,'is_email_verified',cb_verified,'hedgehog_config',null,'role_at_organization',null) END,'last_viewed_at',null,'user_access_level',null)"
+}
+
+priv fn fs_shortcut_doc() -> str {
+    "jsonb_build_object('id',id::text,'path',path,'type',type,'ref',ref,'href',href,'order',ord,'created_at',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'user_access_level',null)"
+}
+
+priv fn fs_fetch(server: Server, team: str, id: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let doc = fs_doc()
+    pg_query(server.pg, """
+        SELECT $doc FROM (
+            SELECT f.id,f.path,f.depth,f.type,f.ref,f.href,f.shortcut,f.meta,f.created_at,
+                u.id cb_id,u.uuid cb_uuid,u.distinct_id cb_distinct,u.first_name cb_first,
+                u.last_name cb_last,u.email cb_email,u.is_email_verified cb_verified
+            FROM dashhog.posthog_filesystem f
+            LEFT JOIN dashhog.posthog_user u ON u.id=f.created_by_id
+            WHERE f.team_id=$$1::bigint AND f.id=$$2::uuid
+        ) s
+    """, [team.clone(), id.clone()])?
+}
+
+priv fn fs_fetch_shortcut(server: Server, team: str, user: str, id: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let doc = fs_shortcut_doc()
+    pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_filesystemshortcut WHERE team_id=$$1::bigint AND user_id=$$2::bigint AND id=$$3::uuid", [team.clone(), user.clone(), id.clone()])?
+}
+
+// _assure_parent_folders (file_system.py:1906-1925): every strict prefix of
+// the path gets a folder row unless some row already sits there. Folder
+// depth here is the 1-based prefix index (depth_index in upstream).
+priv fn fs_assure_parents(server: Server, team: str, user: str, segments: Vec<str>) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let done = ""
+    for idx in 1..segments.len() {
+        let prefix = ""
+        for j in 0..idx {
+            if j > 0 { prefix.push("/") }
+            prefix.push(segments[j].clone())
+        }
+        let _ = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_filesystem(team_id,path,depth,type,shortcut,meta,created_by_id,surface)
+            SELECT $$1::bigint,$$2,$$3::int,'folder',false,'{}'::jsonb,NULLIF($$4,'')::bigint,'web'
+            WHERE NOT EXISTS (SELECT 1 FROM dashhog.posthog_filesystem WHERE team_id=$$1::bigint AND path=$$2)
+        """, [team.clone(), prefix.clone(), "$idx", user.clone()])?
+    }
+    done = "ok"
+    done
+}
+
+// chr(1) sentinel = SQL NULL, chr(2) sentinel = keep existing (update paths).
+priv fn fs_sentinel(n: u64) -> str {
+    let s = ""
+    std.text.push_char(mut s, std.text.Char(n.to_u32()))
+    s
+}
+
+priv fn fs_405(method: str) -> Option<PgResponse> {
+    let m = std.text.ascii_lower_str(method)
+    pg_response(405, "{\"detail\":\"Method \\\"$m\\\" not allowed.\"}")
+}
+
+// @migrate
+priv fn file_system_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_filesystem (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            seq bigint GENERATED ALWAYS AS IDENTITY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            path text NOT NULL,
+            depth integer,
+            type varchar(100) NOT NULL DEFAULT '',
+            ref varchar(100),
+            href text,
+            shortcut boolean NOT NULL DEFAULT false,
+            meta jsonb NOT NULL DEFAULT '{}',
+            created_by_id bigint REFERENCES posthog_user ON DELETE SET NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            surface varchar(100) NOT NULL DEFAULT 'web',
+            UNIQUE(team_id,seq)
+        );
+        CREATE INDEX IF NOT EXISTS filesystem_team_path ON posthog_filesystem(team_id,surface,path);
+        CREATE INDEX IF NOT EXISTS filesystem_team_depth ON posthog_filesystem(team_id,surface,depth);
+        CREATE INDEX IF NOT EXISTS filesystem_team_typeref ON posthog_filesystem(team_id,surface,type,ref);
+        CREATE INDEX IF NOT EXISTS filesystem_team_seq ON posthog_filesystem(team_id,seq);
+        CREATE TABLE IF NOT EXISTS posthog_filesystemshortcut (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            seq bigint GENERATED ALWAYS AS IDENTITY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            user_id bigint NOT NULL REFERENCES posthog_user ON DELETE CASCADE,
+            path text NOT NULL,
+            type varchar(100) NOT NULL DEFAULT '',
+            ref text,
+            href text,
+            ord integer NOT NULL DEFAULT 0,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            surface varchar(100) NOT NULL DEFAULT 'web',
+            UNIQUE(team_id,seq)
+        );
+        CREATE INDEX IF NOT EXISTS filesystemshortcut_team_user ON posthog_filesystemshortcut(team_id,user_id,ord,(lower(path)));
+        CREATE INDEX IF NOT EXISTS filesystemshortcut_team_path ON posthog_filesystemshortcut(team_id,path);
+        CREATE INDEX IF NOT EXISTS filesystemshortcut_team_seq ON posthog_filesystemshortcut(team_id,seq);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn file_system_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || (parts[4]!="file_system" && parts[4]!="file_system_shortcut") { return .None }
+    let is_shortcut = parts[4] == "file_system_shortcut"
+    let bad = pg_response(400, r#"{"detail":"Invalid request."}"#)
+    let not_found = pg_response(404, r#"{"detail":"Not found."}"#)
+    if req.body.contains("\\u0000") { return bad }
+    let team = "${server.team_id}"
+    let user = if (std.text.parse_u64(server.user_id.clone()) ?? 0) > 0 { server.user_id.clone() } else { "" }
+    let method = req.method.clone()
+    let seg6 = if parts.len() >= 6 { parts[5].clone() } else { "" }
+    let action = if parts.len() >= 7 { parts[6].clone() } else { "" }
+    if parts.len() > 7 { return not_found }
+    if is_shortcut && user.is_empty() { return bad }
+
+    // detail=False actions addressed by the pk segment.
+    if parts.len() == 6 && !is_shortcut && seg6 == "count_by_path" {
+        if method != "POST" { return fs_405(method.clone()) }
+        let folder_path = pg_filter(req.query, "path")
+        if folder_path.is_empty() { return pg_response(400, r#"{"detail":"path parameter is required"}"#) }
+        let doc = fs_doc()
+        let row = pg_query(server.pg, """
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_filesystem f WHERE f.team_id=$$1::bigint AND starts_with(f.path,$$2||'/') AND f.type NOT IN ('link','hog_flow','message_template')),
+                'entries',coalesce((SELECT jsonb_agg($doc ORDER BY depth,path) FROM (SELECT f.id,f.path,f.depth,f.type,f.ref,f.href,f.shortcut,f.meta,f.created_at,u.id cb_id,u.uuid cb_uuid,u.distinct_id cb_distinct,u.first_name cb_first,u.last_name cb_last,u.email cb_email,u.is_email_verified cb_verified FROM dashhog.posthog_filesystem f LEFT JOIN dashhog.posthog_user u ON u.id=f.created_by_id WHERE f.team_id=$$1::bigint AND starts_with(f.path,$$2||'/') AND f.type NOT IN ('link','hog_flow','message_template') ORDER BY f.depth,f.path LIMIT 200) ent),'[]'),
+                'has_more',(SELECT count(*) FROM dashhog.posthog_filesystem f WHERE f.team_id=$$1::bigint AND starts_with(f.path,$$2||'/') AND f.type NOT IN ('link','hog_flow','message_template'))>200)
+        """, [team.clone(), folder_path.clone()])?
+        return pg_response(200, row)
+    }
+    if parts.len() == 6 && !is_shortcut && (seg6=="search" || seg6=="frequent" || seg6=="most_viewed" || seg6=="unfiled" || seg6=="log_view" || seg6=="home_folder" || seg6=="undo_delete") {
+        // Ranked search / recents / frequent / most-viewed / view-log /
+        // unfiled sync / home folder / undo-delete are deferred (see header).
+        return not_found
+    }
+    if parts.len() == 6 && is_shortcut && (seg6 == "reorder" || seg6 == "bulk_update") {
+        if method != "POST" { return fs_405(method.clone()) }
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() { return bad }
+        let sdoc = fs_shortcut_doc()
+        if seg6 == "reorder" {
+            let ids = trend_field(body, "ordered_ids")
+            if !ids.is_array() || ids.len() == 0 || ids.len() > 10000 { return bad }
+            let unknown: Vec<str> = []
+            for i in 0..ids.len() {
+                let item = ids.at(i) ?? .Null
+                if !item.is_str() { return bad }
+                let cand2 = item.as_str() ?? return bad
+                if (try std.Uuid.parse(cand2)) is .Err(_) { return bad }
+                let exists = pg_query(server.pg, "SELECT 1::text FROM dashhog.posthog_filesystemshortcut WHERE team_id=$$1::bigint AND user_id=$$2::bigint AND id=$$3::uuid", [team.clone(), user.clone(), cand2.clone()])?
+                if exists.is_empty() { unknown.push(cand2.clone()) }
+            }
+            if !unknown.is_empty() {
+                let list = ""
+                for u in unknown.clone() {
+                    if !list.is_empty() { list.push(",") }
+                    list.push(std.json.encode(u))
+                }
+                return pg_response(400, "{\"detail\":\"Unknown shortcut ids\",\"unknown_ids\":[$list]}")
+            }
+            for i in 0..ids.len() {
+                let item = ids.at(i) ?? .Null
+                let cand2 = item.as_str() ?? return bad
+                let _ = pg_query(server.pg, "UPDATE dashhog.posthog_filesystemshortcut SET ord=$$3::int WHERE team_id=$$1::bigint AND user_id=$$2::bigint AND id=$$4::uuid", [team.clone(), user.clone(), "$i", cand2.clone()])?
+            }
+            let row = pg_query(server.pg, "SELECT coalesce(jsonb_agg($sdoc ORDER BY ord,lower(path)),'[]') FROM (SELECT id,path,type,ref,href,ord,created_at FROM dashhog.posthog_filesystemshortcut WHERE team_id=$$1::bigint AND user_id=$$2::bigint) s", [team.clone(), user.clone()])?
+            return pg_response(200, row)
+        }
+        // bulk_update (file_system_shortcut.py:259-305)
+        let add = trend_field(body, "add")
+        let remove_ids = trend_field(body, "remove_ids")
+        if body.get_view("add") is .Some(_) && (!add.is_array() || add.len() > 500) { return bad }
+        if body.get_view("remove_ids") is .Some(_) && !remove_ids.is_array() { return bad }
+        if add.is_array() {
+            for i in 0..add.len() {
+                let item = add.at(i) ?? .Null
+                if fs_shortcut_body_error(item, true) != "" { return bad }
+            }
+        }
+        let unknown: Vec<str> = []
+        if remove_ids.is_array() {
+            for i in 0..remove_ids.len() {
+                let item = remove_ids.at(i) ?? .Null
+                if !item.is_str() { return bad }
+                let cand2 = item.as_str() ?? return bad
+                if (try std.Uuid.parse(cand2)) is .Err(_) { return bad }
+                let exists = pg_query(server.pg, "SELECT 1::text FROM dashhog.posthog_filesystemshortcut WHERE team_id=$$1::bigint AND user_id=$$2::bigint AND id=$$3::uuid", [team.clone(), user.clone(), cand2.clone()])?
+                if exists.is_empty() { unknown.push(cand2.clone()) }
+            }
+        }
+        if !unknown.is_empty() {
+            let list = ""
+            for u in unknown.clone() {
+                if !list.is_empty() { list.push(",") }
+                list.push(std.json.encode(u))
+            }
+            return pg_response(400, "{\"detail\":\"Unknown shortcut ids\",\"unknown_ids\":[$list]}")
+        }
+        if remove_ids.is_array() {
+            for i in 0..remove_ids.len() {
+                let ritem = remove_ids.at(i) ?? .Null
+                let cand2 = ritem.as_str() ?? return bad
+                let _ = pg_query(server.pg, "DELETE FROM dashhog.posthog_filesystemshortcut WHERE team_id=$$1::bigint AND user_id=$$2::bigint AND id=$$3::uuid", [team.clone(), user.clone(), cand2.clone()])?
+            }
+        }
+        let next_q = pg_query(server.pg, "SELECT (coalesce(max(ord),0)+1)::text FROM dashhog.posthog_filesystemshortcut WHERE team_id=$$1::bigint AND user_id=$$2::bigint", [team.clone(), user.clone()])?
+        let next_order = std.text.parse_u64(next_q) ?? 1
+        if add.is_array() && add.len() > 0 {
+            // One statement: append non-duplicate items (against the stored
+            // list and against earlier items in this same request) in order.
+            let _ = pg_query(server.pg, """
+                INSERT INTO dashhog.posthog_filesystemshortcut(team_id,user_id,path,type,ref,href,ord,surface)
+                SELECT $$1::bigint,$$2::bigint,elem->>'path',coalesce(elem->>'type',''),
+                    CASE WHEN elem->'ref' IS NULL OR jsonb_typeof(elem->'ref')='null' THEN NULL ELSE elem->>'ref' END,
+                    CASE WHEN elem->'href' IS NULL OR jsonb_typeof(elem->'href')='null' THEN NULL ELSE elem->>'href' END,
+                    $$4::int+ord-1,'web'
+                FROM jsonb_array_elements($$3::jsonb) WITH ORDINALITY AS t(elem,ord)
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM dashhog.posthog_filesystemshortcut s
+                    WHERE s.team_id=$$1::bigint AND s.user_id=$$2::bigint AND s.path=elem->>'path'
+                      AND s.type=coalesce(elem->>'type','')
+                      AND s.ref IS NOT DISTINCT FROM (CASE WHEN elem->'ref' IS NULL OR jsonb_typeof(elem->'ref')='null' THEN NULL ELSE elem->>'ref' END)
+                      AND s.href IS NOT DISTINCT FROM (CASE WHEN elem->'href' IS NULL OR jsonb_typeof(elem->'href')='null' THEN NULL ELSE elem->>'href' END))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM jsonb_array_elements($$3::jsonb) WITH ORDINALITY AS t2(elem2,ord2)
+                    WHERE ord2<t.ord AND elem2->>'path'=elem->>'path'
+                      AND coalesce(elem2->>'type','')=coalesce(elem->>'type','')
+                      AND (CASE WHEN elem2->'ref' IS NULL OR jsonb_typeof(elem2->'ref')='null' THEN NULL ELSE elem2->>'ref' END)
+                          IS NOT DISTINCT FROM (CASE WHEN elem->'ref' IS NULL OR jsonb_typeof(elem->'ref')='null' THEN NULL ELSE elem->>'ref' END)
+                      AND (CASE WHEN elem2->'href' IS NULL OR jsonb_typeof(elem2->'href')='null' THEN NULL ELSE elem2->>'href' END)
+                          IS NOT DISTINCT FROM (CASE WHEN elem->'href' IS NULL OR jsonb_typeof(elem->'href')='null' THEN NULL ELSE elem->>'href' END))
+            """, [team.clone(), user.clone(), add.encode(), "$next_order"])?
+        }
+        let row = pg_query(server.pg, "SELECT coalesce(jsonb_agg($sdoc ORDER BY ord,lower(path)),'[]') FROM (SELECT id,path,type,ref,href,ord,created_at FROM dashhog.posthog_filesystemshortcut WHERE team_id=$$1::bigint AND user_id=$$2::bigint) s", [team.clone(), user.clone()])?
+        return pg_response(200, row)
+    }
+
+    let pk = seg6.clone()
+    if parts.len() >= 6 && (try std.Uuid.parse(pk.clone())) is .Err(_) { return not_found }
+    let doc = fs_doc()
+    let sdoc = fs_shortcut_doc()
+    let null_sentinel = fs_sentinel(1)
+    let keep_sentinel = fs_sentinel(2)
+
+    if !is_shortcut {
+        // ---- file_system collection ----
+        if pk.is_empty() {
+            if method == "GET" {
+                let limit = std.text.parse_u64(pg_filter(req.query, "limit")) ?? 100
+                let offset = std.text.parse_u64(pg_filter(req.query, "offset")) ?? 0
+                if limit == 0 || limit > 2147483647 || offset > 2147483647 { return pg_response(400, "{}") }
+                for flag in ["include_content_type", "include_tags"] {
+                    let fv = pg_filter(req.query, flag)
+                    if !fv.is_empty() && fs_bool_param(fv) is .None { return bad }
+                }
+                let tags_q = pg_filter(req.query, "tags")
+                if !tags_q.is_empty() {
+                    let parsed = std.json.Value.parse(tags_q.clone()) ?? return bad
+                    if !parsed.is_array() { return bad }
+                    for i in 0..parsed.len() {
+                        let tv = parsed.at(i) ?? .Null
+                        if !tv.is_str() { return bad }
+                    }
+                }
+                let gt_q = pg_filter(req.query, "created_at__gt")
+                let lt_q = pg_filter(req.query, "created_at__lt")
+                if (!gt_q.is_empty() && !fs_ts_ok(gt_q.clone())) || (!lt_q.is_empty() && !fs_ts_ok(lt_q.clone())) { return bad }
+                let depth_raw = pg_filter(req.query, "depth")
+                let depth_parsed = std.text.parse_u64(depth_raw.clone()) ?? 9999999999
+                let depth_q = if depth_parsed <= 2147483647 { depth_raw.clone() } else { "" }
+                let args: Vec<str> = [team.clone(), "$offset", "$limit", depth_q.clone(),
+                    pg_filter(req.query, "path"), pg_filter(req.query, "parent"),
+                    pg_filter(req.query, "type"), pg_filter(req.query, "not_type"),
+                    pg_filter(req.query, "type__startswith"), pg_filter(req.query, "ref"), gt_q.clone(), lt_q.clone()]
+                let where = "WHERE f.team_id=$$1::bigint AND f.type NOT IN ('hog_flow','message_template','link') AND ($$4='' OR f.depth=NULLIF($$4,'')::int) AND ($$5='' OR f.path=$$5) AND ($$6='' OR starts_with(f.path,$$6||'/')) AND ($$7='' OR f.type=$$7) AND ($$8='' OR f.type<>$$8) AND ($$9='' OR starts_with(f.type,$$9)) AND ($$10='' OR f.ref=$$10) AND ($$11='' OR f.created_at>NULLIF($$11,'')::timestamptz) AND ($$12='' OR f.created_at<NULLIF($$12,'')::timestamptz) AND ($$13='' OR true)"
+                // $$13 is a placeholder arg for the search-clause anchor below;
+                // search tokens append real clauses referencing args 14+.
+                args.push("")
+                let search = pg_filter(req.query, "search")
+                if !search.is_empty() {
+                    for raw_token in search.clone().split(" ") {
+                        let token = raw_token.trim().clone()
+                        if token.len() >= 2 && token.starts_with("\"") && token.ends_with("\"") { token = token[1..token.len()-1].clone() }
+                        if token.is_empty() { continue }
+                        let neg = token.starts_with("-") || token.starts_with("!")
+                        if neg { token = token[1..].clone() }
+                        if token.is_empty() { continue }
+                        let cond = ""
+                        if token.contains(":") {
+                            let pieces = token.split(":")
+                            let fname = pieces[0].clone()
+                            let fval = ""
+                            for i in 1..pieces.len() {
+                                if i > 1 { fval.push(":") }
+                                fval.push(pieces[i].clone())
+                            }
+                            if fval.len() >= 2 && fval.starts_with("\"") && fval.ends_with("\"") { fval = fval[1..fval.len()-1].clone() }
+                            if fname == "path" {
+                                args.push(fval.clone())
+                                let n = args.len()
+                                cond = "(strpos(lower(f.path),'/'||lower($$${n})||'/')>0 OR strpos(lower(f.path),lower($$${n})||'/')=1)"
+                            } else if fname == "name" {
+                                args.push(fval.clone())
+                                let n = args.len()
+                                cond = "strpos(lower(f.path),lower($$${n}))>0"
+                            } else if fname == "type" {
+                                args.push(fval.clone())
+                                let n = args.len()
+                                cond = if fval.ends_with("/") { "starts_with(f.type,$$${n})" } else { "(f.type=$$${n} OR f.type=('hog_function/'||$$${n}))" }
+                            } else if fname == "ref" {
+                                args.push(fval.clone())
+                                let n = args.len()
+                                cond = "f.ref=$$${n}"
+                            } else if fname == "user" || fname == "author" {
+                                if std.text.ascii_lower_str(fval.clone()) == "me" {
+                                    args.push(user.clone())
+                                    let n = args.len()
+                                    cond = "f.created_by_id=NULLIF($$${n},'')::bigint"
+                                } else {
+                                    args.push(fval.clone())
+                                    let n = args.len()
+                                    cond = "(strpos(lower(coalesce(u.first_name,'')||' '||coalesce(u.last_name,'')),lower($$${n}))>0 OR strpos(lower(coalesce(u.email,'')),lower($$${n}))>0)"
+                                }
+                            } else {
+                                args.push(token.clone())
+                                let n = args.len()
+                                cond = "(strpos(lower(f.path),lower($$${n}))>0 OR strpos(lower(f.type),lower($$${n}))>0)"
+                            }
+                        } else {
+                            args.push(token.clone())
+                            let n = args.len()
+                            cond = "(strpos(lower(f.path),lower($$${n}))>0 OR strpos(lower(f.type),lower($$${n}))>0)"
+                        }
+                        if neg { where.push(" AND NOT ") }
+                        else { where.push(" AND ") }
+                        where.push(cond.clone())
+                    }
+                }
+                let order_by_q = pg_filter(req.query, "order_by")
+                let ref_q = pg_filter(req.query, "ref")
+                let order = if !ref_q.is_empty() { "coalesce(shortcut,false),lower(path),seq" }
+                    else if order_by_q == "path" { "path,seq" }
+                    else if order_by_q == "-path" { "path DESC,seq" }
+                    else if order_by_q == "created_at" { "created_at,seq" }
+                    else if order_by_q == "-created_at" || order_by_q == "last_viewed_at" || order_by_q == "-last_viewed_at" { "created_at DESC,seq" }
+                    else if !depth_raw.is_empty() { "(CASE WHEN type='folder' THEN 0 ELSE 1 END),lower(path),seq" }
+                    else { "lower(path),seq" }
+                let row = pg_query(server.pg, """
+                    SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_filesystem f LEFT JOIN dashhog.posthog_user u ON u.id=f.created_by_id $where),'next',null,'previous',null,
+                        'results',coalesce(jsonb_agg($doc ORDER BY $order),'[]'),'users','[]')
+                    FROM (SELECT f.id,f.seq,f.path,f.depth,f.type,f.ref,f.href,f.shortcut,f.meta,f.created_at,u.id cb_id,u.uuid cb_uuid,u.distinct_id cb_distinct,u.first_name cb_first,u.last_name cb_last,u.email cb_email,u.is_email_verified cb_verified,row_number() OVER (ORDER BY $order) rn FROM dashhog.posthog_filesystem f LEFT JOIN dashhog.posthog_user u ON u.id=f.created_by_id $where) s
+                    WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+                """, args)?
+                return pg_response(200, row)
+            }
+            if method == "POST" {
+                let body = std.json.Value.parse(req.body) ?? return bad
+                let err_field = fs_body_error(body.clone(), true)
+                if err_field != "" {
+                    if err_field == "type" && fs_is_unfiled(field(body.clone(), "type")) {
+                        return pg_response(400, r#"{"detail":"The project tree no longer stores items of this type.","attr":"type"}"#)
+                    }
+                    return bad
+                }
+                let (norm_path, segments) = fs_normalize_path(field(body.clone(), "path"))
+                let _ = fs_assure_parents(server, team.clone(), user.clone(), segments.clone())?
+                let type_val = if body.get_view("type") is .Some(_) { field(body.clone(), "type") } else { "" }
+                let ref_arg = if body.get_view("ref") is .Some(v) { if v.is_null() { null_sentinel.clone() } else { field(body.clone(), "ref") } } else { null_sentinel.clone() }
+                let href_arg = if body.get_view("href") is .Some(v) { if v.is_null() { null_sentinel.clone() } else { field(body.clone(), "href") } } else { null_sentinel.clone() }
+                let shortcut_arg = if trend_field(body.clone(), "shortcut").as_bool() == .Some(true) { "true" } else { "false" }
+                let meta_arg = if body.get_view("meta") is .Some(_) { trend_field(body.clone(), "meta").encode() } else { "{}" }
+                let depth = segments.len()
+                let created_id = pg_query(server.pg, """
+                    INSERT INTO dashhog.posthog_filesystem(team_id,path,depth,type,ref,href,shortcut,meta,created_by_id,surface)
+                    VALUES($$1::bigint,$$2,$$3::int,$$4,CASE WHEN $$5=chr(1) THEN NULL ELSE $$5 END,CASE WHEN $$6=chr(1) THEN NULL ELSE $$6 END,$$7::boolean,$$8::jsonb,NULLIF($$9,'')::bigint,'web')
+                    RETURNING id::text
+                """, [team.clone(), norm_path.clone(), "$depth", type_val, ref_arg, href_arg, shortcut_arg, meta_arg, user.clone()])?
+                if created_id.is_empty() { return bad }
+                let row = fs_fetch(server, team.clone(), created_id)?
+                return pg_response(201, row)
+            }
+            return fs_405(method.clone())
+        }
+        // ---- file_system detail / actions ----
+        if !action.is_empty() {
+            if action != "move" && action != "link" && action != "count" { return not_found }
+            if method != "POST" { return fs_405(method.clone()) }
+            let meta_row = pg_query(server.pg, "SELECT jsonb_build_object('path',path,'type',type,'depth',depth)::text FROM dashhog.posthog_filesystem WHERE team_id=$$1::bigint AND id=$$2::uuid AND type NOT IN ('hog_flow','message_template')", [team.clone(), pk.clone()])?
+            if meta_row.is_empty() { return not_found }
+            let meta_json = std.json.Value.parse(meta_row.clone()) ?? return bad
+            let old_path = field(meta_json.clone(), "path")
+            let old_type = field(meta_json.clone(), "type")
+            if action == "count" {
+                if old_type != "folder" { return pg_response(400, r#"{"detail":"Count can only be called on folders"}"#) }
+                let row = pg_query(server.pg, """
+                    SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_filesystem f WHERE f.team_id=$$1::bigint AND starts_with(f.path,$$2||'/') AND f.type NOT IN ('link','hog_flow','message_template')),
+                        'entries',coalesce((SELECT jsonb_agg($doc ORDER BY depth,path) FROM (SELECT f.id,f.path,f.depth,f.type,f.ref,f.href,f.shortcut,f.meta,f.created_at,u.id cb_id,u.uuid cb_uuid,u.distinct_id cb_distinct,u.first_name cb_first,u.last_name cb_last,u.email cb_email,u.is_email_verified cb_verified FROM dashhog.posthog_filesystem f LEFT JOIN dashhog.posthog_user u ON u.id=f.created_by_id WHERE f.team_id=$$1::bigint AND starts_with(f.path,$$2||'/') AND f.type NOT IN ('link','hog_flow','message_template') ORDER BY f.depth,f.path LIMIT 200) ent),'[]'),
+                        'has_more',(SELECT count(*) FROM dashhog.posthog_filesystem f WHERE f.team_id=$$1::bigint AND starts_with(f.path,$$2||'/') AND f.type NOT IN ('link','hog_flow','message_template'))>200)
+                """, [team.clone(), old_path.clone()])?
+                return pg_response(200, row)
+            }
+            let body = std.json.Value.parse(req.body) ?? return bad
+            if !body.is_object() { return bad }
+            let new_raw = if body.get_view("new_path") is .Some(v) { if v.is_str() { field(body.clone(), "new_path") } else { "" } } else { "" }
+            if new_raw.is_empty() { return pg_response(400, r#"{"detail":"new_path is required"}"#) }
+            let (new_path, new_segments) = fs_normalize_path(new_raw.clone())
+            if new_path.is_empty() { return bad }
+            let (_old_norm, old_segments) = fs_normalize_path(old_path.clone())
+            let old_depth = old_segments.len()
+            let new_depth = new_segments.len()
+            if action == "move" {
+                if old_type == "folder" && (new_path == old_path || new_path.starts_with("${old_path}/")) {
+                    return pg_response(400, r#"{"detail":"Cannot move a folder into itself"}"#)
+                }
+                let reject_merge = trend_field(body.clone(), "reject_merge").as_bool() == .Some(true) || field(body.clone(), "reject_merge") == "true"
+                let _ = fs_assure_parents(server, team.clone(), user.clone(), new_segments.clone())?
+                if old_type == "folder" {
+                    if reject_merge {
+                        let taken = pg_query(server.pg, "SELECT 1::text FROM dashhog.posthog_filesystem WHERE team_id=$$1::bigint AND path=$$2 AND type='folder' AND id<>$$3::uuid", [team.clone(), new_path.clone(), pk.clone()])?
+                        if !taken.is_empty() { return pg_response(409, r#"{"detail":"A folder with this name already exists.","code":"folder_exists"}"#) }
+                    }
+                    let _ = pg_query(server.pg, """
+                        UPDATE dashhog.posthog_filesystem
+                        SET path=$$3||substr(path,length($$4)+1), depth=depth-$$5::int+$$6::int
+                        WHERE team_id=$$1::bigint AND id<>$$2::uuid AND starts_with(path,$$4||'/') AND type NOT IN ('hog_flow','message_template')
+                    """, [team.clone(), pk.clone(), new_path.clone(), old_path.clone(), "$old_depth", "$new_depth"])?
+                    let new_base = new_segments[new_segments.len() - 1].clone()
+                    let _ = pg_query(server.pg, """
+                        UPDATE dashhog.posthog_filesystemshortcut
+                        SET ref=$$3||substr(ref,length($$4)+1), path=CASE WHEN ref=$$4 THEN $$5 ELSE path END
+                        WHERE team_id=$$1::bigint AND type='folder' AND $$2::bigint>0 AND (ref=$$4 OR starts_with(ref,$$4||'/'))
+                    """, [team.clone(), team.clone(), new_path.clone(), old_path.clone(), new_base])?
+                    let target = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_filesystem WHERE team_id=$$1::bigint AND path=$$2 AND type='folder' AND id<>$$3::uuid ORDER BY seq LIMIT 1", [team.clone(), new_path.clone(), pk.clone()])?
+                    if !target.is_empty() {
+                        let _ = pg_query(server.pg, "DELETE FROM dashhog.posthog_filesystem WHERE team_id=$$1::bigint AND id=$$2::uuid", [team.clone(), pk.clone()])?
+                        let row = fs_fetch(server, team.clone(), target)?
+                        return pg_response(200, row)
+                    }
+                    let _ = pg_query(server.pg, "UPDATE dashhog.posthog_filesystem SET path=$$3,depth=$$4::int WHERE team_id=$$1::bigint AND id=$$2::uuid", [team.clone(), pk.clone(), new_path.clone(), "$new_depth"])?
+                } else {
+                    let _ = pg_query(server.pg, "UPDATE dashhog.posthog_filesystem SET path=$$3,depth=$$4::int WHERE team_id=$$1::bigint AND id=$$2::uuid", [team.clone(), pk.clone(), new_path.clone(), "$new_depth"])?
+                }
+                let row = fs_fetch(server, team.clone(), pk.clone())?
+                return pg_response(200, row)
+            }
+            // link: copy the row (and, for a folder, its subtree) as shortcuts.
+            if old_type == "folder" && new_path == old_path {
+                return pg_response(400, r#"{"detail":"Cannot link folder into itself"}"#)
+            }
+            let _ = fs_assure_parents(server, team.clone(), user.clone(), new_segments.clone())?
+            if old_type == "folder" {
+                let _ = pg_query(server.pg, """
+                    INSERT INTO dashhog.posthog_filesystem(team_id,path,depth,type,ref,href,shortcut,meta,created_by_id,surface)
+                    SELECT team_id,$$3||substr(path,length($$4)+1),depth-$$5::int+$$6::int,type,ref,href,true,meta,created_by_id,surface
+                    FROM dashhog.posthog_filesystem
+                    WHERE team_id=$$1::bigint AND starts_with(path,$$4||'/') AND type NOT IN ('hog_flow','message_template')
+                """, [team.clone(), team.clone(), new_path.clone(), old_path.clone(), "$old_depth", "$new_depth"])?
+                let copied = pg_query(server.pg, """
+                    INSERT INTO dashhog.posthog_filesystem(team_id,path,depth,type,ref,href,shortcut,meta,created_by_id,surface)
+                    SELECT team_id,$$3,$$4::int,type,ref,href,true,meta,created_by_id,surface FROM dashhog.posthog_filesystem
+                    WHERE team_id=$$1::bigint AND id=$$2::uuid
+                      AND NOT EXISTS (SELECT 1 FROM dashhog.posthog_filesystem WHERE team_id=$$1::bigint AND path=$$3 AND type='folder')
+                    RETURNING id::text
+                """, [team.clone(), pk.clone(), new_path.clone(), "$new_depth"])?
+                if !copied.is_empty() {
+                    let row = fs_fetch(server, team.clone(), copied)?
+                    return pg_response(200, row)
+                }
+                let target = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_filesystem WHERE team_id=$$1::bigint AND path=$$2 AND type='folder' ORDER BY seq LIMIT 1", [team.clone(), new_path.clone()])?
+                if target.is_empty() { return not_found }
+                let row = fs_fetch(server, team.clone(), target)?
+                return pg_response(200, row)
+            }
+            let copied = pg_query(server.pg, """
+                INSERT INTO dashhog.posthog_filesystem(team_id,path,depth,type,ref,href,shortcut,meta,created_by_id,surface)
+                SELECT team_id,$$3,$$4::int,type,ref,href,true,meta,created_by_id,surface FROM dashhog.posthog_filesystem
+                WHERE team_id=$$1::bigint AND id=$$2::uuid
+                RETURNING id::text
+            """, [team.clone(), pk.clone(), new_path.clone(), "$new_depth"])?
+            if copied.is_empty() { return not_found }
+            let row = fs_fetch(server, team.clone(), copied)?
+            return pg_response(200, row)
+        }
+        if method == "GET" {
+            let row = pg_query(server.pg, """
+                SELECT $doc FROM (
+                    SELECT f.id,f.path,f.depth,f.type,f.ref,f.href,f.shortcut,f.meta,f.created_at,u.id cb_id,u.uuid cb_uuid,u.distinct_id cb_distinct,u.first_name cb_first,u.last_name cb_last,u.email cb_email,u.is_email_verified cb_verified
+                    FROM dashhog.posthog_filesystem f LEFT JOIN dashhog.posthog_user u ON u.id=f.created_by_id
+                    WHERE f.team_id=$$1::bigint AND f.id=$$2::uuid AND f.type NOT IN ('hog_flow','message_template','link')
+                ) s
+            """, [team.clone(), pk.clone()])?
+            if row.is_empty() { return not_found }
+            return pg_response(200, row)
+        }
+        if method == "PATCH" || method == "PUT" {
+            let body = std.json.Value.parse(req.body) ?? return bad
+            let creating = false
+            let err_field = fs_body_error(body.clone(), creating)
+            if err_field != "" {
+                if err_field == "type" && fs_is_unfiled(field(body.clone(), "type")) {
+                    return pg_response(400, r#"{"detail":"The project tree no longer stores items of this type.","attr":"type"}"#)
+                }
+                return bad
+            }
+            if method == "PUT" && body.get_view("path") is .None { return bad }
+            let path_arg = keep_sentinel.clone()
+            let depth_arg = keep_sentinel.clone()
+            if body.get_view("path") is .Some(_) {
+                let (norm_path, segments) = fs_normalize_path(field(body.clone(), "path"))
+                path_arg = norm_path.clone()
+                depth_arg = "${segments.len()}"
+            }
+            let type_arg = if body.get_view("type") is .Some(_) { field(body.clone(), "type") } else { keep_sentinel.clone() }
+            let ref_arg = if body.get_view("ref") is .Some(v) { if v.is_null() { null_sentinel.clone() } else { field(body.clone(), "ref") } } else { keep_sentinel.clone() }
+            let href_arg = if body.get_view("href") is .Some(v) { if v.is_null() { null_sentinel.clone() } else { field(body.clone(), "href") } } else { keep_sentinel.clone() }
+            let shortcut_arg = keep_sentinel.clone()
+            if body.get_view("shortcut") is .Some(v) && !v.is_null() {
+                shortcut_arg = if v.as_bool() == .Some(true) { "true" } else { "false" }
+            }
+            let meta_arg = if body.get_view("meta") is .Some(_) { trend_field(body.clone(), "meta").encode() } else { keep_sentinel.clone() }
+            let updated_id = pg_query(server.pg, """
+                UPDATE dashhog.posthog_filesystem SET
+                    path=CASE WHEN $$3=chr(2) THEN path ELSE $$3 END,
+                    depth=CASE WHEN $$4=chr(2) THEN depth ELSE $$4::int END,
+                    type=CASE WHEN $$5=chr(2) THEN type ELSE $$5 END,
+                    ref=CASE WHEN $$6=chr(2) THEN ref WHEN $$6=chr(1) THEN NULL ELSE $$6 END,
+                    href=CASE WHEN $$7=chr(2) THEN href WHEN $$7=chr(1) THEN NULL ELSE $$7 END,
+                    shortcut=CASE WHEN $$8=chr(2) THEN shortcut ELSE $$8::boolean END,
+                    meta=CASE WHEN $$9=chr(2) THEN meta ELSE $$9::jsonb END
+                WHERE team_id=$$1::bigint AND id=$$2::uuid AND type NOT IN ('hog_flow','message_template')
+                RETURNING id::text
+            """, [team.clone(), pk.clone(), path_arg, depth_arg, type_arg, ref_arg, href_arg, shortcut_arg, meta_arg])?
+            if updated_id.is_empty() { return not_found }
+            let row = fs_fetch(server, team.clone(), updated_id)?
+            return pg_response(200, row)
+        }
+        if method == "DELETE" {
+            let rec_q = pg_filter(req.query, "recursive")
+            let recursive = if rec_q.is_empty() { true } else { fs_bool_param(rec_q.clone()) ?? return bad }
+            let meta_row = pg_query(server.pg, "SELECT jsonb_build_object('path',path,'type',type,'shortcut',coalesce(shortcut,false))::text FROM dashhog.posthog_filesystem WHERE team_id=$$1::bigint AND id=$$2::uuid AND type NOT IN ('hog_flow','message_template')", [team.clone(), pk.clone()])?
+            if meta_row.is_empty() { return not_found }
+            let meta_json = std.json.Value.parse(meta_row.clone()) ?? return bad
+            let row_path = field(meta_json.clone(), "path")
+            let row_type = field(meta_json.clone(), "type")
+            let row_shortcut = trend_field(meta_json.clone(), "shortcut").as_bool() == .Some(true)
+            if row_type == "folder" && !row_shortcut && !recursive {
+                let visible_count = pg_query(server.pg, "SELECT count(*)::text FROM dashhog.posthog_filesystem WHERE team_id=$$1::bigint AND starts_with(path,$$2||'/') AND type<>'link'", [team.clone(), row_path.clone()])?
+                if (std.text.parse_u64(visible_count.clone()) ?? 0) > 0 {
+                    return pg_response(409, r#"{"detail":"Folder is not empty.","code":"directory_not_empty"}"#)
+                }
+                let _ = pg_query(server.pg, "DELETE FROM dashhog.posthog_filesystem WHERE team_id=$$1::bigint AND starts_with(path,$$2||'/') AND type='link'", [team.clone(), row_path.clone()])?
+                let _ = pg_query(server.pg, "DELETE FROM dashhog.posthog_filesystem WHERE team_id=$$1::bigint AND id=$$2::uuid", [team.clone(), pk.clone()])?
+                return pg_response(204, "")
+            }
+            if row_type == "folder" && !row_shortcut && recursive {
+                let _ = pg_query(server.pg, "DELETE FROM dashhog.posthog_filesystem WHERE team_id=$$1::bigint AND starts_with(path,$$2||'/')", [team.clone(), row_path.clone()])?
+            }
+            let _ = pg_query(server.pg, "DELETE FROM dashhog.posthog_filesystem WHERE team_id=$$1::bigint AND id=$$2::uuid", [team.clone(), pk.clone()])?
+            return pg_response(204, "")
+        }
+        return fs_405(method.clone())
+    }
+
+    // ---- file_system_shortcut ----
+    if pk.is_empty() {
+        if method == "GET" {
+            let limit = std.text.parse_u64(pg_filter(req.query, "limit")) ?? 100
+            let offset = std.text.parse_u64(pg_filter(req.query, "offset")) ?? 0
+            if limit == 0 || limit > 2147483647 || offset > 2147483647 { return pg_response(400, "{}") }
+            let ordering_q = pg_filter(req.query, "ordering")
+            let order = if ordering_q == "-created_at" { "created_at DESC,seq" }
+                else if ordering_q == "created_at" { "created_at,seq" }
+                else { "ord,lower(path),seq" }
+            let row = pg_query(server.pg, """
+                SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_filesystemshortcut WHERE team_id=$$1::bigint AND user_id=$$4::bigint AND type NOT IN ('hog_flow','message_template','link')),'next',null,'previous',null,
+                    'results',coalesce(jsonb_agg($sdoc ORDER BY $order),'[]'))
+                FROM (SELECT id,path,type,ref,href,ord,created_at,seq,row_number() OVER (ORDER BY $order) rn FROM dashhog.posthog_filesystemshortcut WHERE team_id=$$1::bigint AND user_id=$$4::bigint AND type NOT IN ('hog_flow','message_template','link')) s
+                WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+            """, [team.clone(), "$offset", "$limit", user.clone()])?
+            return pg_response(200, row)
+        }
+        if method == "POST" {
+            let body = std.json.Value.parse(req.body) ?? return bad
+            if fs_shortcut_body_error(body.clone(), true) != "" { return bad }
+            if user.is_empty() { return bad }
+            let spath = field(body.clone(), "path")
+            let stype = if body.get_view("type") is .Some(_) { field(body.clone(), "type") } else { "" }
+            let sref = if body.get_view("ref") is .Some(v) { if v.is_null() { null_sentinel.clone() } else { field(body.clone(), "ref") } } else { null_sentinel.clone() }
+            let shref = if body.get_view("href") is .Some(v) { if v.is_null() { null_sentinel.clone() } else { field(body.clone(), "href") } } else { null_sentinel.clone() }
+            let dup = pg_query(server.pg, """
+                SELECT id::text FROM dashhog.posthog_filesystemshortcut
+                WHERE team_id=$$1::bigint AND user_id=$$2::bigint AND path=$$3 AND type=$$4
+                  AND ref IS NOT DISTINCT FROM (CASE WHEN $$5=chr(1) THEN NULL ELSE $$5 END)
+                  AND href IS NOT DISTINCT FROM (CASE WHEN $$6=chr(1) THEN NULL ELSE $$6 END)
+                ORDER BY seq LIMIT 1
+            """, [team.clone(), user.clone(), spath.clone(), stype.clone(), sref.clone(), shref.clone()])?
+            if !dup.is_empty() {
+                let row = fs_fetch_shortcut(server, team.clone(), user.clone(), dup)?
+                return pg_response(200, row)
+            }
+            let ord_arg = ""
+            if body.get_view("order") is .Some(v) && !v.is_null() {
+                let ov = v.as_i64() ?? return bad
+                ord_arg = "$ov"
+            } else {
+                ord_arg = pg_query(server.pg, "SELECT (coalesce(max(ord),0)+1)::text FROM dashhog.posthog_filesystemshortcut WHERE team_id=$$1::bigint AND user_id=$$2::bigint", [team.clone(), user.clone()])?
+            }
+            let created_id = pg_query(server.pg, """
+                INSERT INTO dashhog.posthog_filesystemshortcut(team_id,user_id,path,type,ref,href,ord,surface)
+                VALUES($$1::bigint,$$2::bigint,$$3,$$4,CASE WHEN $$5=chr(1) THEN NULL ELSE $$5 END,CASE WHEN $$6=chr(1) THEN NULL ELSE $$6 END,$$7::int,'web')
+                RETURNING id::text
+            """, [team.clone(), user.clone(), spath.clone(), stype.clone(), sref.clone(), shref.clone(), ord_arg])?
+            if created_id.is_empty() { return bad }
+            let row = fs_fetch_shortcut(server, team.clone(), user.clone(), created_id)?
+            return pg_response(201, row)
+        }
+        return fs_405(method.clone())
+    }
+    if !action.is_empty() { return not_found }
+    if method == "GET" {
+        let row = pg_query(server.pg, "SELECT $sdoc FROM dashhog.posthog_filesystemshortcut WHERE team_id=$$1::bigint AND user_id=$$2::bigint AND id=$$3::uuid AND type NOT IN ('hog_flow','message_template','link')", [team.clone(), user.clone(), pk.clone()])?
+        if row.is_empty() { return not_found }
+        return pg_response(200, row)
+    }
+    if method == "PATCH" || method == "PUT" {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if fs_shortcut_body_error(body.clone(), false) != "" { return bad }
+        if method == "PUT" && body.get_view("path") is .None { return bad }
+        let spath = if body.get_view("path") is .Some(_) { field(body.clone(), "path") } else { keep_sentinel.clone() }
+        let stype = if body.get_view("type") is .Some(_) { field(body.clone(), "type") } else { keep_sentinel.clone() }
+        let sref = if body.get_view("ref") is .Some(v) { if v.is_null() { null_sentinel.clone() } else { field(body.clone(), "ref") } } else { keep_sentinel.clone() }
+        let shref = if body.get_view("href") is .Some(v) { if v.is_null() { null_sentinel.clone() } else { field(body.clone(), "href") } } else { keep_sentinel.clone() }
+        let ord_arg = keep_sentinel.clone()
+        if body.get_view("order") is .Some(v) && !v.is_null() {
+            let ov = v.as_i64() ?? return bad
+            ord_arg = "$ov"
+        }
+        let updated_id = pg_query(server.pg, """
+            UPDATE dashhog.posthog_filesystemshortcut SET
+                path=CASE WHEN $$4=chr(2) THEN path ELSE $$4 END,
+                type=CASE WHEN $$5=chr(2) THEN type ELSE $$5 END,
+                ref=CASE WHEN $$6=chr(2) THEN ref WHEN $$6=chr(1) THEN NULL ELSE $$6 END,
+                href=CASE WHEN $$7=chr(2) THEN href WHEN $$7=chr(1) THEN NULL ELSE $$7 END,
+                ord=CASE WHEN $$8=chr(2) THEN ord ELSE $$8::int END
+            WHERE team_id=$$1::bigint AND user_id=$$2::bigint AND id=$$3::uuid AND type NOT IN ('hog_flow','message_template','link')
+            RETURNING id::text
+        """, [team.clone(), user.clone(), pk.clone(), spath, stype, sref, shref, ord_arg])?
+        if updated_id.is_empty() { return not_found }
+        let row = fs_fetch_shortcut(server, team.clone(), user.clone(), updated_id)?
+        return pg_response(200, row)
+    }
+    if method == "DELETE" {
+        let deleted = pg_query(server.pg, "DELETE FROM dashhog.posthog_filesystemshortcut WHERE team_id=$$1::bigint AND user_id=$$2::bigint AND id=$$3::uuid AND type NOT IN ('hog_flow','message_template') RETURNING id::text", [team.clone(), user.clone(), pk.clone()])?
+        if deleted.is_empty() { return not_found }
+        return pg_response(204, "")
+    }
+    fs_405(method.clone())
+}
