@@ -1,0 +1,249 @@
+namespace dashhog
+
+// MyNotifications + user push tokens, upstream pin verify/posthog.rev:
+// - posthog/api/rest_router.py:122-124 registers my_notifications under the
+//   projects router (["project_id"]), i.e. /api/projects/<id>/my_notifications/
+//   (DashHog also accepts the environments alias, as other verticals do).
+// - posthog/api/my_notifications.py:84-88 MyNotificationsViewSet is a
+//   GenericViewSet with only a custom list (166-244) and a POST bookmark
+//   action (247-258): there is NO retrieve/create/PATCH/DELETE at pin.
+//   list returns at most 10 rows for the last 30 days (29, 227) as
+//   {"results":[...],"last_read":...} (234-240); ?unread=true additionally
+//   drops rows at/before the user's bookmark (219-224). Serializer fields:
+//   43-68. unread = created_at (ms-truncated) > bookmark (70-81).
+//   bookmark requires {"bookmark": <datetime>} else ValidationError (250-253),
+//   upserts NotificationViewed (255-257) and returns 204 (258).
+//   NotificationViewed: posthog/models/activity_logging/notification_viewed.py:6-13
+//   (unique user, last_viewed_activity_date). ActivityLog fields:
+//   posthog/models/activity_logging/activity_log.py:288-322.
+//   Scopes/activities: my_notifications.py:31,33-40.
+// - posthog/api/rest_router.py:407-409 registers push_tokens under users
+//   (["uuid"]); posthog/api/user_push_token.py:69-85 viewset allows POST only
+//   (84), 87-101 rejects any non-@me parent with PermissionDenied, 117-126
+//   create returns 200, 137-141 unregister returns 204, 143-156 caps at
+//   MAX_TOKENS_PER_USER=20 (37) evicting oldest. Token/platform validation:
+//   40-65. Model: posthog/models/user_push_token.py:45-47 (table
+//   posthog_user_push_token, unique (user,token)), 49-62 register() deletes
+//   the same token for other users and update-or-creates (user,token).
+// created_at/last_read are emitted with microsecond precision so a
+// bookmark round-trip preserves the ms-truncation comparisons at
+// my_notifications.py:80-81 and 222-224 (DRF emits fractional seconds).
+// Auth: inherited central gate in server.blood; the acting user is
+// server.user_id (default seeded owner "1", session user when signed in),
+// the same derivation used by analytics/postgres_api.blood @me handling and
+// analytics/action_api.blood created_by. No new auth model.
+
+priv fn notifications_bookmark_valid(value: str) -> bool {
+    if value.len() == 10 {
+        let _parsed_date = std.time.parse_date(value) catch { std.Malformed { .. } => return false }
+        return true
+    }
+    let _parsed = std.time.parse_rfc3339(value) catch { std.Malformed { .. } => return false }
+    true
+}
+
+priv fn notifications_push_platform_valid(value: str) -> bool {
+    value == "ios" || value == "android" || value == "web"
+}
+
+priv fn notifications_405_body(method: str) -> str {
+    let lower = std.text.ascii_lower_str(method)
+    "{\"detail\":\"Method \\\"${lower}\\\" not allowed.\"}"
+}
+
+test "notifications helpers validate bookmark and platform" {
+    assert notifications_bookmark_valid("2023-08-17T04:36:50.000123Z")
+    assert notifications_bookmark_valid("2023-08-17T04:36:50Z")
+    assert notifications_bookmark_valid("2023-08-17")
+    assert !notifications_bookmark_valid("not-a-date")
+    assert !notifications_bookmark_valid("")
+    assert notifications_push_platform_valid("ios")
+    assert notifications_push_platform_valid("android")
+    assert notifications_push_platform_valid("web")
+    assert !notifications_push_platform_valid("blackberry")
+    assert notifications_405_body("PATCH") == "{\"detail\":\"Method \\\"patch\\\" not allowed.\"}"
+}
+
+// @migrate
+priv fn notifications_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_activitylog (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            team_id bigint REFERENCES posthog_team ON DELETE CASCADE,
+            organization_id uuid,
+            user_id bigint REFERENCES posthog_user ON DELETE SET NULL,
+            was_impersonated boolean,
+            is_system boolean,
+            client varchar(256),
+            ip_address text,
+            activity varchar(79) NOT NULL,
+            item_id varchar(72),
+            scope varchar(79) NOT NULL,
+            detail jsonb,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            CONSTRAINT must_have_team_or_organization_id CHECK (team_id IS NOT NULL OR organization_id IS NOT NULL)
+        );
+        CREATE INDEX IF NOT EXISTS activitylog_team_created ON posthog_activitylog(team_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS activitylog_team_scope_item ON posthog_activitylog(team_id, scope, item_id);
+        CREATE TABLE IF NOT EXISTS posthog_notificationviewed (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id bigint NOT NULL REFERENCES posthog_user ON DELETE CASCADE,
+            last_viewed_activity_date timestamptz NOT NULL,
+            CONSTRAINT posthog_user_unique_viewed_date UNIQUE (user_id)
+        );
+        CREATE TABLE IF NOT EXISTS posthog_user_push_token (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id bigint NOT NULL REFERENCES posthog_user ON DELETE CASCADE,
+            token text NOT NULL,
+            platform varchar(16) NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            last_seen_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE (user_id, token)
+        );
+        CREATE INDEX IF NOT EXISTS user_push_token_user ON posthog_user_push_token(user_id, last_seen_at DESC);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn notifications_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len() < 3 || parts[1] != "api" { return .None }
+    let user = if (std.text.parse_u64(server.user_id) ?? 0) == 0 { "1" } else { server.user_id.clone() }
+    let team = "${server.team_id}"
+    let not_found = r#"{"detail":"Not found."}"#
+
+    // ---- /api/projects/1/my_notifications/ (+ bookmark action) ----
+    if (parts[2] == "projects" || parts[2] == "environments") && parts.len() >= 5 && parts[3] == "1" && parts[4] == "my_notifications" {
+        if parts.len() > 6 { return pg_response(404, not_found) }
+        if parts.len() == 5 {
+            if req.method != "GET" { return pg_response(405, notifications_405_body(req.method)) }
+            let unread = if pg_filter(req.query, "unread") == "true" { "true" } else { "false" }
+            let row = pg_query(server.pg, """
+                WITH seen AS (
+                    SELECT last_viewed_activity_date AS lr FROM dashhog.posthog_notificationviewed WHERE user_id=$$2::bigint
+                )
+                SELECT jsonb_build_object(
+                    'results', coalesce((
+                        SELECT jsonb_agg(doc ORDER BY c_created DESC, c_id DESC)
+                        FROM (
+                            SELECT a.created_at AS c_created, a.id AS c_id,
+                                jsonb_build_object(
+                                    'id', a.id,
+                                    'user', CASE WHEN u.id IS NULL THEN null ELSE jsonb_build_object(
+                                        'id', u.id, 'uuid', u.uuid, 'distinct_id', u.distinct_id, 'type', null,
+                                        'first_name', u.first_name, 'last_name', u.last_name, 'email', u.email,
+                                        'is_email_verified', u.is_email_verified, 'hedgehog_config', null,
+                                        'role_at_organization', null) END,
+                                    'unread', ((SELECT lr FROM seen) IS NULL OR date_trunc('millisecond', a.created_at) > (SELECT lr FROM seen)),
+                                    'organization_id', a.organization_id,
+                                    'was_impersonated', a.was_impersonated,
+                                    'is_system', a.is_system,
+                                    'client', a.client,
+                                    'ip_address', a.ip_address,
+                                    'activity', a.activity,
+                                    'item_id', a.item_id,
+                                    'scope', a.scope,
+                                    'detail', a.detail,
+                                    'created_at', to_char(a.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.FF6"Z"')
+                                ) AS doc
+                            FROM dashhog.posthog_activitylog a
+                            LEFT JOIN dashhog.posthog_user u ON u.id = a.user_id
+                            WHERE a.team_id = $$1::bigint
+                              AND a.created_at >= now() - interval '30 days'
+                              AND a.scope IN ('FeatureFlag','Insight','Notebook','Comment','Cohort','HogFunction')
+                              AND (a.user_id IS NULL OR a.user_id <> $$2::bigint)
+                              AND (NOT $$3::boolean OR (SELECT lr FROM seen) IS NULL
+                                   OR date_trunc('millisecond', a.created_at) > (SELECT lr FROM seen))
+                              AND (
+                                  EXISTS (SELECT 1 FROM dashhog.posthog_featureflag f
+                                          WHERE f.team_id = a.team_id AND f.id::text = a.item_id AND f.created_by_id = $$2::bigint)
+                                  OR (a.activity IN ('updated','exported','sharing enabled','sharing disabled','deleted','commented')
+                                      AND EXISTS (SELECT 1 FROM dashhog.posthog_activitylog p
+                                                  WHERE p.team_id = a.team_id AND p.scope = a.scope AND p.item_id = a.item_id
+                                                    AND p.user_id = $$2::bigint
+                                                    AND p.activity IN ('updated','exported','sharing enabled','sharing disabled','deleted','commented')
+                                                    AND p.created_at >= now() - interval '30 days'
+                                                    AND p.created_at <= a.created_at AND p.id <> a.id))
+                              )
+                            ORDER BY a.created_at DESC, a.id DESC
+                            LIMIT 10
+                        ) picked
+                    ), '[]'::jsonb),
+                    'last_read', (SELECT CASE WHEN lr IS NULL THEN null
+                        ELSE to_char(lr AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.FF6"Z"') END FROM seen)
+                )::text
+            """, [team.clone(), user.clone(), unread.clone()])?
+            if row.is_empty() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            return pg_response(200, row)
+        }
+        // parts.len() == 6: only the bookmark action exists (detail=False).
+        if parts[5] != "bookmark" { return pg_response(404, not_found) }
+        if req.method != "POST" { return pg_response(405, notifications_405_body(req.method)) }
+        let body = std.json.Value.parse(req.body) ?? return pg_response(400, r#"{"non_field_errors":["must provide a bookmark date"]}"#)
+        if !body.is_object() { return pg_response(400, r#"{"non_field_errors":["must provide a bookmark date"]}"#) }
+        let bookmark_view = body.get_view("bookmark")
+        if bookmark_view is .None || trend_field(body, "bookmark").is_null() {
+            return pg_response(400, r#"{"non_field_errors":["must provide a bookmark date"]}"#)
+        }
+        let bookmark = field(body, "bookmark")
+        if bookmark.is_empty() { return pg_response(400, r#"{"non_field_errors":["must provide a bookmark date"]}"#) }
+        if !notifications_bookmark_valid(bookmark) {
+            return pg_response(400, r#"{"bookmark":["Datetime has wrong format."]}"#)
+        }
+        let _ = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_notificationviewed(user_id,last_viewed_activity_date)
+            VALUES($$1::bigint,$$2::timestamptz)
+            ON CONFLICT (user_id) DO UPDATE SET last_viewed_activity_date=EXCLUDED.last_viewed_activity_date
+        """, [user.clone(), bookmark.clone()])?
+        return pg_response(204, "")
+    }
+
+    // ---- /api/users/@me/push_tokens/ (+ unregister action) ----
+    if parts[2] == "users" && parts.len() >= 5 && parts[4] == "push_tokens" {
+        if parts.len() > 6 { return pg_response(404, not_found) }
+        if parts.len() == 6 && parts[5] != "unregister" { return pg_response(404, not_found) }
+        if req.method != "POST" { return pg_response(405, notifications_405_body(req.method)) }
+        if parts[3] != "@me" {
+            return pg_response(403, r#"{"detail":"Push tokens can only be managed via the `@me` path."}"#)
+        }
+        let body = std.json.Value.parse(req.body) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+        if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        let token = field(body, "token")
+        if token.is_empty() { return pg_response(400, r#"{"token":["This field is required."]}"#) }
+        if token.len() > 512 { return pg_response(400, r#"{"token":["Ensure this field has no more than 512 characters."]}"#) }
+        if parts.len() == 6 {
+            let _ = pg_query(server.pg, "DELETE FROM dashhog.posthog_user_push_token WHERE user_id=$$1::bigint AND token=$$2", [user.clone(), token.clone()])?
+            return pg_response(204, "")
+        }
+        let platform = field(body, "platform")
+        if platform.is_empty() { return pg_response(400, r#"{"platform":["This field is required."]}"#) }
+        if !notifications_push_platform_valid(platform) {
+            return pg_response(400, "{\"platform\":[\"\\\"${platform}\\\" is not a valid choice.\"]}")
+        }
+        let _ = pg_query(server.pg, "DELETE FROM dashhog.posthog_user_push_token WHERE token=$$1 AND user_id<>$$2::bigint", [token.clone(), user.clone()])?
+        let row = pg_query(server.pg, """
+            INSERT INTO dashhog.posthog_user_push_token(user_id,token,platform,last_seen_at)
+            VALUES($$1::bigint,$$2,$$3,now())
+            ON CONFLICT (user_id,token) DO UPDATE SET platform=EXCLUDED.platform, last_seen_at=now()
+            RETURNING jsonb_build_object('id',id,'platform',platform,
+                'created_at',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SSZ'),
+                'last_seen_at',to_char(last_seen_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SSZ'))::text
+        """, [user.clone(), token.clone(), platform.clone()])?
+        if row.is_empty() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        let _ = pg_query(server.pg, """
+            WITH keep AS MATERIALIZED (
+                SELECT id FROM dashhog.posthog_user_push_token WHERE user_id=$$1::bigint
+                ORDER BY last_seen_at DESC, created_at DESC LIMIT 20)
+            DELETE FROM dashhog.posthog_user_push_token
+            WHERE user_id=$$1::bigint AND id NOT IN (SELECT id FROM keep)
+        """, [user.clone()])?
+        return pg_response(200, row)
+    }
+
+    .None
+}
