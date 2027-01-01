@@ -109,7 +109,7 @@ def run(stack, binary):
     app.request(base + 'sess-verify-2/', expected=404)
     send('POST', base + 'bulk_delete/', {'session_recording_ids': []}, status=400)
 
-    app.request(base + 'sess-verify-1/', expected=204)
+    send('DELETE', base + 'sess-verify-1/', None, 204)
     app.request(base + 'sess-verify-1/', expected=404)
     app.request(base + 'sess-verify-1/snapshots/', expected=404)
     check(app.request(base)['count'] == 0, 'all recordings deleted')

@@ -76,10 +76,10 @@ priv fn session_replay_migrations() -> str {
     ALTER TABLE dashhog.session_recording ADD COLUMN IF NOT EXISTS mouse_activity_count bigint NOT NULL DEFAULT 0;
     CREATE OR REPLACE FUNCTION dashhog.session_recording_ingest(tid bigint, batch text)
     RETURNS void LANGUAGE plpgsql SET search_path=dashhog AS $$ingest$$
-    DECLARE line text; item jsonb; rid uuid; added bigint;
+    DECLARE entry text; item jsonb; rid uuid; added bigint;
     BEGIN
-        FOR line IN SELECT unnest(string_to_array(batch, E'\n')) LOOP
-            item := line::jsonb;
+        FOR entry IN SELECT chunk_line FROM unnest(string_to_array(batch, E'\n')) AS chunk_line WHERE chunk_line<>'' LOOP
+            item := entry::jsonb;
             INSERT INTO dashhog.session_recording
                 (team_id, session_id, distinct_id, start_time, end_time, snapshot_source, snapshot_library, start_url)
             VALUES (tid, item->>0, nullif(item->>2,''), (item->>3)::timestamptz, (item->>3)::timestamptz,
@@ -591,4 +591,13 @@ priv fn session_replay_api(server: Server, req: Request) -> Option<PgResponse> n
     """, [team.clone(), id.clone()])?
     if row.is_empty() { return missing }
     pg_response(200, row)
+}
+
+test "replay_chunk extracts suite-shaped snapshot events" {
+    let ev = std.json.Value.parse(r#"{"event":"$snapshot","distinct_id":"replay-user","uuid":"11111111-1111-4111-8111-111111111111","timestamp":"2020-01-10T00:00:00Z","properties":{"$session_id":"sess-verify-1","$window_id":"win-1","$snapshot_data":[{"type":2,"timestamp":1578614400000,"data":{"source":1}}],"$current_url":"https://example.com/watch?x=1"}}"#)?
+    let chunk = replay_chunk(ev) ?? fail std.Malformed { at: 0 }
+    assert chunk.session_id == "sess-verify-1"
+    assert chunk.window_id == "win-1"
+    assert chunk.url == "https://example.com/watch"
+    assert chunk.data.is_array()
 }
