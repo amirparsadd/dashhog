@@ -32,7 +32,9 @@ namespace dashhog
 // user ({first_name,email}, or the System/project-key stand-ins in
 // get_user :75-86), activity, scope, item_id, detail (safe_detail),
 // created_at, is_system, was_impersonated, client. Model columns:
-// activity_log.py:288-322.
+// activity_log.py:288-322. Stored Change dicts always carry before/after
+// (ActivityDetailEncoder returns Change.__dict__, defaults null), so the
+// query below null-fills those keys on change entries that omit them.
 // The store is the shared posthog_activitylog table (created here with
 // the same shape the notifications vertical uses, plus the credential /
 // impersonated-by columns from activity_log.py:304-309 added with
@@ -212,7 +214,20 @@ priv fn data_management_api(server: Server, req: Request) -> Option<PgResponse> 
             'activity', a.activity,
             'scope', a.scope,
             'item_id', a.item_id,
-            'detail', a.detail,
+            'detail', CASE
+                WHEN jsonb_typeof(a.detail) = 'object' AND jsonb_typeof(a.detail->'changes') = 'array'
+                THEN a.detail || jsonb_build_object('changes', (
+                    SELECT coalesce(jsonb_agg(
+                        CASE WHEN jsonb_typeof(elem) = 'object'
+                             THEN elem || jsonb_build_object(
+                                 'before', coalesce(elem->'before', 'null'::jsonb),
+                                 'after', coalesce(elem->'after', 'null'::jsonb))
+                             ELSE elem END
+                        ORDER BY ord), '[]'::jsonb)
+                    FROM jsonb_array_elements(a.detail->'changes') WITH ORDINALITY AS picked_change(elem, ord)
+                ))
+                ELSE a.detail
+            END,
             'created_at', to_char(a.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.FF6"Z"'),
             'is_system', a.is_system,
             'was_impersonated', a.was_impersonated,

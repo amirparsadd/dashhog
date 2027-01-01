@@ -54,12 +54,14 @@ def run(stack, binary):
           f'empty activity: {empty}')
 
     owner = app.request(ME)
+    # psql appends the "INSERT 0 1" command tag after RETURNING output;
+    # keep only the id line or it leaks into the seeding SQL below.
     other_team = stack.pg_query(db, """
         INSERT INTO dashhog.posthog_team(uuid,organization_id,project_id,name,api_token)
         SELECT gen_random_uuid(), organization_id, project_id, 'Other team', 'phc_other_team_token'
         FROM dashhog.posthog_team WHERE id=1
         RETURNING id
-    """)
+    """).splitlines()[0].strip()
 
     def seed(team, user, is_system, activity_name, scope, item_id, detail, when, client):
         stack.pg_query(db, f"""
