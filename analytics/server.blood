@@ -210,6 +210,8 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
         if session_replay is .Some(res) { return reply(fd, res.status, res.body)? }
         let error_tracking = error_tracking_api(server, req) ?? return reply(fd, 503, "{}")?
         if error_tracking is .Some(res) { return reply(fd, res.status, res.body)? }
+        let web_analytics = web_analytics_api(server, req) ?? return reply(fd, 503, "{}")?
+        if web_analytics is .Some(res) { return reply(fd, res.status, res.body)? }
         let log_entries = logs_api(server, req)
         if log_entries is .Some(res) { return reply(fd, res.status, res.body)? }
     }

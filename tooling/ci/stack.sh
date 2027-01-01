@@ -37,6 +37,7 @@ python3 verify/actions.py build/dashhog
 python3 verify/session_replay.py build/dashhog
 python3 verify/error_tracking.py build/dashhog
 python3 verify/logs.py build/dashhog
+python3 verify/web_analytics.py build/dashhog
 python3 verify/event_definitions.py build/dashhog --kafka --redis
 python3 verify/property_definitions.py build/dashhog
 python3 verify/tag_definitions.py build/dashhog
