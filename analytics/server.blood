@@ -222,6 +222,10 @@ priv fn scoped_route(fd: std.os.Fd, server: Server, req: Request) needs { std.sy
         if alerts is .Some(res) { return reply_pg(fd, res)? }
         let log_entries = logs_api(server, req)
         if log_entries is .Some(res) { return reply_pg(fd, res)? }
+        // Builder verticals register via // @route markers in their own
+        // files; tooling/port/gen_routes.py regenerates this chain.
+        let generated = generated_routes(server, req) ?? return reply(fd, 503, "{}")?
+        if generated is .Some(res) { return reply_pg(fd, res)? }
     }
     if req.method == "GET" {
         if path == "/_health" { return reply(fd, 200, "{\"status\":\"ok\"}")? }
@@ -299,6 +303,7 @@ priv fn serve() needs { std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Net, st
     annotation_migrate(pg)?
     tag_definition_migrate(pg)?
     cookieless_migrate(pg)?
+    generated_migrations(pg)?
     let db = clickhouse_config()?
     let _ = sql(db, "CREATE TABLE IF NOT EXISTS events (team_id UUID, payload String) ENGINE = MergeTree ORDER BY team_id")?
     identity_migrate(db)?
