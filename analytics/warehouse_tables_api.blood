@@ -1,0 +1,247 @@
+namespace dashhog
+
+// Warehouse tables: parity-v1 stored-row read/update surface only.
+// Schema discovery/execution (columns introspection, refresh_schema,
+// upload_file/create_from_upload/create_from_file, replace_file,
+// update_schema, history_table and access-control copy actions) is OUT of
+// scope; rows are read/updated as stored.
+//
+// Upstream registration: products/data_warehouse/backend/routes.py:24
+//   routers.projects.register(r"warehouse_tables", table.TableViewSet,
+//                             "project_warehouse_tables", ["team_id"])
+// Wire path: /api/projects/{team_id}/warehouse_tables/ (the DashHog scaffold
+// also accepts the legacy /api/environments/1/ alias; upstream tests address
+// it with the team id segment, e.g.
+// products/data_warehouse/backend/tests/api/test_table.py).
+//
+// ViewSet: TableViewSet (products/data_warehouse/backend/presentation/views/table.py:639)
+// is a ModelViewSet ordered by -created_at (:649) with SearchFilter on name
+// (:648). safely_get_queryset (:662) is team-scoped, excludes soft-deleted
+// rows and DIRECT-access sourced rows from every action.
+// Model: products/warehouse_sources/backend/models/table.py:475
+// (UUIDTModel id, db_table posthog_datawarehousetable at :528, name
+// max_length=128 at :488, url_pattern max_length=500 at :492). UUID ids are
+// validated in Blood before any ::uuid cast so malformed ids 404, not 503.
+//
+// Create is refused upstream: TableViewSet.create (table.py:688-690) raises
+// ValidationError(SELF_MANAGED_CREATE_BLOCKED_MESSAGE) (table.py:130), so
+// POST to the list is a 400 with that detail (upstream
+// test_create_is_refused) and no row is created - hence no create here.
+// Serializer fields (table.py:308-355): id, deleted, name, hogql_name,
+// format, created_by, created_at, created_via, url_pattern, credential,
+// columns, external_data_source, external_schema, pending_source_id,
+// options, user_access_level; read-only are id, created_by, created_at,
+// created_via, hogql_name, columns, external_data_source, external_schema,
+// pending_source_id, user_access_level (:327-339). Writable: deleted, name,
+// format, url_pattern, credential, options. destroy (table.py:692) refuses
+// sourced tables with 400 {"message": "Can't delete a sourced table"} and
+// otherwise soft-deletes with 204. perform_update (:718) merges the
+// writable fields.
+
+priv fn wh_table_format_valid(t: str) -> bool {
+    // DataWarehouseTableFormat choices, facade/types.py:1558-1565.
+    t=="CSV" || t=="CSVWithNames" || t=="Parquet" || t=="JSONEachRow" || t=="Delta" || t=="DeltaS3Wrapper"
+}
+
+priv fn wh_table_name_pattern_valid(n: str) -> bool {
+    // TABLE_NAME_PATTERN (table.py:125): [a-zA-Z_][a-zA-Z0-9_]*, max 128.
+    if n.is_empty() || n.len()>128 { return false }
+    let i: u64 = 0
+    for c in n.chars() {
+        let letter = (c>=65 && c<=90) || (c>=97 && c<=122)
+        let digit = c>=48 && c<=57
+        if i==0 {
+            if !letter && c!=95 { return false }
+        } else if !letter && !digit && c!=95 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn wh_table_name_reserved(n: str) -> bool {
+    // MODELS_NAMESPACE_TABLE_ERROR (database.py:348 in posthog/hogql/database/database.py):
+    // the `models` namespace (root or dotted child, e.g. tests' "models.revenue").
+    n=="models" || n.starts_with("models.")
+}
+
+priv fn wh_url_pattern_bad(u: str) -> bool {
+    // Subset of validate_warehouse_table_url_pattern
+    // (products/warehouse_sources/backend/models/util.py:884): https scheme
+    // plus loopback/metadata/internal hosts. Full SSRF/DNS checks and the
+    // PostHog-own-storage check are deferred (see PR notes).
+    if !u.starts_with("https://") { return true }
+    let rest = u[8..u.len()].clone()
+    let host = rest.split("/")[0].clone()
+    let hostname = host.split(":")[0].clone()
+    if hostname.is_empty() || hostname.contains("@") { return true }
+    hostname=="localhost" || hostname.ends_with(".local") || hostname.ends_with(".internal") ||
+    hostname.starts_with("127.") || hostname.starts_with("10.") || hostname.starts_with("192.168.") ||
+    hostname.starts_with("169.254.") || hostname=="::1" || hostname.contains("metadata.google")
+}
+
+test "warehouse table name and format validators mirror upstream choices" {
+    assert wh_table_format_valid("Parquet")
+    assert wh_table_format_valid("JSONEachRow")
+    assert !wh_table_format_valid("parquet")
+    assert !wh_table_format_valid("")
+    assert wh_table_name_pattern_valid("orders_2024")
+    assert wh_table_name_pattern_valid("_x")
+    assert !wh_table_name_pattern_valid("orders-2024")
+    assert !wh_table_name_pattern_valid("orders.archive")
+    assert !wh_table_name_pattern_valid("9orders")
+    assert wh_table_name_reserved("models")
+    assert wh_table_name_reserved("models.revenue")
+    assert !wh_table_name_reserved("models_archive")
+    assert wh_url_pattern_bad("http://localhost/x")
+    assert wh_url_pattern_bad("https://127.0.0.1/latest/meta-data/")
+    assert !wh_url_pattern_bad("https://your-org.s3.amazonaws.com/bucket/*.parquet")
+}
+
+// @migrate
+priv fn warehouse_tables_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_datawarehousetable (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            seq bigint GENERATED ALWAYS AS IDENTITY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            data jsonb NOT NULL DEFAULT '{}',
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(team_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS datawarehousetable_team_seq ON posthog_datawarehousetable(team_id,seq);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn warehouse_tables_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="warehouse_tables" { return .None }
+    let bad = pg_response(400, r#"{"detail":"Invalid request."}"#)
+    let not_found = pg_response(404, r#"{"detail":"Not found."}"#)
+    let method_not_allowed = pg_response(405, r#"{"detail":"Method not allowed."}"#)
+    if parts.len()>6 { return not_found }
+    let pk = if parts.len()==6 { parts[5].clone() } else { "" }
+    if !pk.is_empty() && (try std.Uuid.parse(pk)) is .Err(_) { return not_found }
+    let method = req.method
+    let team = "${server.team_id}"
+    let created_ts = "to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')"
+    // safely_get_queryset exclusions (table.py:662-672): deleted rows and
+    // DIRECT-access sourced rows are invisible to every action.
+    let live = "coalesce(data->>'deleted','')<>'true' AND NOT (jsonb_typeof(data->'external_data_source')='object' AND data->'external_data_source'->>'access_method'='direct')"
+    // hogql_name: stored value wins; otherwise mirror
+    // get_data_warehouse_table_name (posthog/hogql/database/database.py:3670)
+    // approximately from a stored external_data_source object.
+    let hogql_name = "(CASE WHEN jsonb_typeof(data->'hogql_name')='string' THEN data->'hogql_name' WHEN jsonb_typeof(data->'external_data_source')='object' AND coalesce(data->'external_data_source'->>'access_method','')<>'direct' AND coalesce(data->'external_data_source'->>'source_type','')<>'' THEN to_jsonb(lower(data->'external_data_source'->>'source_type')||'.'||(CASE WHEN trim(both '_' from coalesce(data->'external_data_source'->>'prefix',''))<>'' THEN lower(trim(both '_' from data->'external_data_source'->>'prefix'))||'.' ELSE '' END)||(CASE WHEN position(lower(data->'external_data_source'->>'source_type')||'_' in lower(coalesce(data->>'name','')))=1 THEN substr(lower(coalesce(data->>'name','')),length(data->'external_data_source'->>'source_type')+2) ELSE lower(coalesce(data->>'name','')) END)) ELSE data->'name' END)"
+    // columns: upstream serializes the stored dict into SerializedField
+    // objects (get_columns, table.py) and returns [] when
+    // ?include_columns=false. Discovery is out of scope; stored rows only.
+    let columns_expr = if pg_filter(req.query,"include_columns")=="false" { "'[]'::jsonb" } else { "(CASE WHEN jsonb_typeof(data->'columns')='array' THEN data->'columns' WHEN jsonb_typeof(data->'columns')='object' THEN coalesce((SELECT jsonb_agg(jsonb_build_object('key',e.key,'name',e.key,'type',coalesce(e.value->>'hogql',CASE WHEN jsonb_typeof(e.value)='string' THEN e.value#>>'{}' END,'UnknownDatabaseField'),'schema_valid',(CASE WHEN e.value->>'valid' IN ('true','false') THEN (e.value->>'valid')::boolean ELSE true END),'fields','null'::jsonb,'table','null'::jsonb,'chain',jsonb_build_array(e.key)) ORDER BY e.key) FROM jsonb_each(data->'columns') e),'[]'::jsonb) ELSE '[]'::jsonb END)" }
+    // credential is write-only for access_key/access_secret upstream
+    // (CredentialSerializer, table.py:236): never return them.
+    let credential_expr = "(CASE WHEN jsonb_typeof(data->'credential')='object' THEN jsonb_build_object('id',data->'credential'->'id','created_by',data->'credential'->'created_by','created_at',data->'credential'->'created_at') ELSE 'null'::jsonb END)"
+    let doc = "jsonb_build_object('id',id::text,'deleted',(CASE WHEN data->>'deleted'='true' THEN true ELSE false END),'name',data->'name','hogql_name',$hogql_name,'format',data->'format','created_by',coalesce(data->'created_by','null'::jsonb),'created_at',$created_ts,'created_via',coalesce(data->'created_via','null'::jsonb),'url_pattern',data->'url_pattern','credential',$credential_expr,'columns',$columns_expr,'external_data_source',coalesce(data->'external_data_source','null'::jsonb),'external_schema',coalesce(data->'external_schema','null'::jsonb),'pending_source_id',coalesce(data->'pending_source_id','null'::jsonb),'options',(CASE WHEN jsonb_typeof(data->'options')='object' THEN data->'options' ELSE '{}'::jsonb END),'user_access_level',coalesce(data->'user_access_level','\"admin\"'::jsonb))"
+    if method=="GET" && pk.is_empty() {
+        let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 100
+        let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+        if limit==0 || limit>2147483647 || offset>2147483647 { return pg_response(400,"{}") }
+        let search = pg_filter(req.query,"search")
+        if search.len()>200 { return bad }
+        let where = "WHERE team_id=$$1 AND $live AND ($$4='' OR coalesce(data->>'name','') ILIKE '%'||$$4||'%')"
+        let row = pg_query(server.pg, """
+            SELECT jsonb_build_object('count',(SELECT count(*) FROM dashhog.posthog_datawarehousetable $where),'next',null,'previous',null,
+                'results',coalesce(jsonb_agg($doc ORDER BY created_at DESC,seq DESC),'[]'))
+            FROM (SELECT *,row_number() OVER (ORDER BY created_at DESC,seq DESC) rn FROM dashhog.posthog_datawarehousetable $where) s
+            WHERE rn>$$2::bigint AND rn<=$$2::bigint+$$3::bigint
+        """, [team.clone(),"$offset","$limit",search])?
+        return pg_response(200,row)
+    }
+    if method=="GET" && !pk.is_empty() {
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_datawarehousetable WHERE team_id=$$1 AND id=$$2::uuid AND $live", [team.clone(),pk.clone()])?
+        if row.is_empty() { return not_found }
+        return pg_response(200,row)
+    }
+    if method=="POST" && pk.is_empty() {
+        // TableViewSet.create (table.py:688-690) always refuses.
+        return pg_response(400, r#"{"detail":"PostHog no longer links tables that read your bucket directly. Add an Amazon S3, Google Cloud Storage, Azure Blob or Cloudflare R2 source instead."}"#)
+    }
+    if (method=="PATCH" || method=="PUT") && !pk.is_empty() {
+        let body = std.json.Value.parse(req.body) ?? return bad
+        if !body.is_object() { return bad }
+        // PUT is a full update upstream: name/format/url_pattern required.
+        if method=="PUT" && (body.get_view("name") is .None || body.get_view("format") is .None || body.get_view("url_pattern") is .None) { return bad }
+        let current_text = pg_query(server.pg, "SELECT data::text FROM dashhog.posthog_datawarehousetable WHERE team_id=$$1 AND id=$$2::uuid AND $live", [team.clone(),pk.clone()])?
+        if current_text.is_empty() { return not_found }
+        let current = std.json.Value.parse(current_text) ?? return bad
+        if body.get_view("name") is .Some(v) {
+            if !v.is_str() { return bad }
+            let new_name = field(body,"name")
+            let cur_name = if current.get_view("name") is .Some(_) { field(current,"name") } else { "" }
+            if new_name!=cur_name {
+                if wh_table_name_reserved(new_name) { return pg_response(400, r#"{"detail":"The models namespace is reserved for data models. Choose a different table name."}"#) }
+                if !wh_table_name_pattern_valid(new_name) { return pg_response(400, r#"{"detail":"Table names must start with a letter or underscore and contain only alphanumeric characters or underscores."}"#) }
+                let dup = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_datawarehousetable WHERE team_id=$$1 AND id<>$$2::uuid AND coalesce(data->>'deleted','')<>'true' AND data->>'name'=$$3 LIMIT 1", [team.clone(),pk.clone(),new_name.clone()])?
+                if !dup.is_empty() { return pg_response(400, r#"{"detail":"A table or view with this name already exists. Choose a different name."}"#) }
+            }
+        }
+        if body.get_view("format") is .Some(v) {
+            if !v.is_str() || !wh_table_format_valid(field(body,"format")) { return bad }
+        }
+        if body.get_view("url_pattern") is .Some(v) {
+            if !v.is_str() { return bad }
+            let new_url = field(body,"url_pattern")
+            if new_url.len()>500 { return bad }
+            let cur_url = if current.get_view("url_pattern") is .Some(_) { field(current,"url_pattern") } else { "" }
+            if new_url!=cur_url {
+                if wh_url_pattern_bad(new_url) { return pg_response(400, r#"{"url_pattern":["URL pattern is not a valid https URL or its hostname is not allowed."]}"#) }
+                // Credential-less tables read PostHog-managed storage; their
+                // URL cannot be changed (validate_url_pattern, table.py).
+                let has_credential = current.get_view("credential") is .Some(cv) && !cv.is_null()
+                if !has_credential { return pg_response(400, r#"{"url_pattern":["PostHog manages where this table reads from, so its URL can't be changed. To read from your own bucket, add a managed Amazon S3, Google Cloud Storage, Azure Blob, or Cloudflare R2 source."]}"#) }
+            }
+        }
+        if body.get_view("options") is .Some(v) {
+            if !v.is_object() { return bad }
+        }
+        if body.get_view("deleted") is .Some(v) {
+            if v.as_bool() is .None { return bad }
+        }
+        if body.get_view("credential") is .Some(v) && !v.is_null() {
+            if !v.is_object() { return bad }
+            let has_credential = current.get_view("credential") is .Some(cv) && !cv.is_null()
+            if !has_credential { return pg_response(400, r#"{"credential":["This table reads from PostHog's own storage, so it has no credential to change."]}"#) }
+            if v.get_view("access_key") is .Some(av) {
+                if !av.is_str() || field(v,"access_key").trim().is_empty() { return bad }
+            }
+            if v.get_view("access_secret") is .Some(av) {
+                if !av.is_str() || field(v,"access_secret").trim().is_empty() { return bad }
+            }
+        }
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_datawarehousetable
+            SET data=data||($$3::jsonb-'id'-'team_id'-'created_at'-'updated_at'-'created_by'-'created_via'-'hogql_name'-'columns'-'external_data_source'-'external_schema'-'pending_source_id'-'user_access_level'-'row_count'), updated_at=now()
+            WHERE team_id=$$1 AND id=$$2::uuid AND $live
+            RETURNING $doc
+        """, [team.clone(),pk.clone(),body.encode()])?
+        if row.is_empty() { return not_found }
+        return pg_response(200,row)
+    }
+    if method=="DELETE" && !pk.is_empty() {
+        let current_text = pg_query(server.pg, "SELECT data::text FROM dashhog.posthog_datawarehousetable WHERE team_id=$$1 AND id=$$2::uuid AND $live", [team.clone(),pk.clone()])?
+        if current_text.is_empty() { return not_found }
+        let current = std.json.Value.parse(current_text) ?? return bad
+        // destroy (table.py:692-696): sourced tables cannot be deleted.
+        if current.get_view("external_data_source") is .Some(v) && !v.is_null() {
+            return pg_response(400, r#"{"message":"Can't delete a sourced table"}"#)
+        }
+        let row = pg_query(server.pg, "UPDATE dashhog.posthog_datawarehousetable SET data=data||'{\"deleted\":true}'::jsonb, updated_at=now() WHERE team_id=$$1 AND id=$$2::uuid AND $live RETURNING id::text", [team.clone(),pk.clone()])?
+        if row.is_empty() { return not_found }
+        return pg_response(204,"")
+    }
+    method_not_allowed
+}
