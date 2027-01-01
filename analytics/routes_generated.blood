@@ -27,8 +27,10 @@ priv fn generated_routes(server: Server, req: Request) -> Option<PgResponse> nee
     if generated_r9 is .Some(res) { return .Some(res) }
     let generated_r10 = warehouse_saved_queries_api(server, req)?
     if generated_r10 is .Some(res) { return .Some(res) }
-    let generated_r11 = wizard_api(server, req)?
+    let generated_r11 = warehouse_tables_api(server, req)?
     if generated_r11 is .Some(res) { return .Some(res) }
+    let generated_r12 = wizard_api(server, req)?
+    if generated_r12 is .Some(res) { return .Some(res) }
     .None
 }
 
@@ -44,5 +46,6 @@ priv fn generated_migrations(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std
     let _ = signals_migrate(pg)?
     let _ = tasks_migrate(pg)?
     let _ = warehouse_migrate(pg)?
+    let _ = warehouse_tables_migrate(pg)?
     let _ = wizard_migrate(pg)?
 }
