@@ -305,8 +305,11 @@ priv fn batch_exports_api(server: Server, req: Request) -> Option<PgResponse> ne
                 if body.get_view("backfill") is .Some(_) && !trend_field(body, "backfill").is_null() && trend_field(body, "backfill").as_bool() is .None { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
             }
             let paused = if action=="pause" { "true" } else { "false" }
-            let extra = if action=="pause" { ",'{last_paused_at}',to_jsonb(to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'))" } else { "" }
-            let sql = "UPDATE dashhog.posthog_batchexport SET data=jsonb_set(data,'{paused}','$paused'::jsonb$extra), updated_at=now() WHERE team_id=$$1 AND id=$$2::uuid RETURNING id::text"
+            let sql = if action=="pause" {
+                "UPDATE dashhog.posthog_batchexport SET data=jsonb_set(jsonb_set(data,'{paused}','true'::jsonb),'{last_paused_at}',to_jsonb(to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'))), updated_at=now() WHERE team_id=$$1 AND id=$$2::uuid RETURNING id::text"
+            } else {
+                "UPDATE dashhog.posthog_batchexport SET data=jsonb_set(data,'{paused}','false'::jsonb), updated_at=now() WHERE team_id=$$1 AND id=$$2::uuid RETURNING id::text"
+            }
             let row = pg_query(server.pg, sql, [team.clone(),pk_text.clone()])?
             if row.is_empty() { return .Some(missing) }
             return pg_response(200, "{\"paused\":$paused}")
