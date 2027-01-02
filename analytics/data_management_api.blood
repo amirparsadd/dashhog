@@ -1,0 +1,265 @@
+namespace dashhog
+
+// Data management activity history: parity-v1 read-only activity feed.
+//
+// Upstream registration: posthog/api/rest_router.py:79 imports
+// DataManagementViewSet and :205-211 registers it on the projects router
+// (["project_id"]) as `data_management`, i.e. the wire path is
+// /api/projects/<project_id>/data_management/ (DashHog also accepts the
+// /api/environments/1/ alias, as other verticals do).
+// ViewSet: posthog/api/data_management.py:9-23 is a GenericViewSet whose
+// ONLY action is `all_activity`
+// (@action(methods=["GET"], url_path="activity", detail=False,
+// required_scopes=["activity_log:read"]) at :12). There is no
+// list/retrieve/create/update/delete for `data_management` itself; the
+// collection and detail routes therefore answer 405, and only the
+// `activity` action answers 200.
+// `all_activity` calls load_all_activity with
+// scope_list=["EventDefinition", "PropertyDefinition"] and the viewset's
+// team (data_management.py:16-21), which filters ActivityLog by team_id
+// and scope__in and orders by -created_at
+// (posthog/models/activity_logging/activity_log.py:1380-1385).
+// Pagination params and the response envelope come from
+// posthog/models/activity_logging/activity_page.py:18-32 (limit default
+// 10, page default 1, both min_value=1 IntegerFields) and :35-50
+// ({"results":[...],"next":...,"previous":...,"total_count":...} using
+// format_query_params_absolute_url with offset_alias="page").
+// Page semantics (past-the-end page is an empty 200, has_previous =
+// page>1) are Django Paginator behaviour in
+// activity_log.py:1324-1344 (get_activity_page).
+// Row shape is ActivityLogSerializer
+// (posthog/models/activity_logging/serializers.py:47-86): id (uuid),
+// user ({first_name,email}, or the System/project-key stand-ins in
+// get_user :75-86), activity, scope, item_id, detail (safe_detail),
+// created_at, is_system, was_impersonated, client. Model columns:
+// activity_log.py:288-322. Stored Change dicts always carry before/after
+// (ActivityDetailEncoder returns Change.__dict__, defaults null), so the
+// query below null-fills those keys on change entries that omit them.
+// The store is the shared posthog_activitylog table (created here with
+// the same shape the notifications vertical uses, plus the credential /
+// impersonated-by columns from activity_log.py:304-309 added with
+// ADD COLUMN IF NOT EXISTS so either vertical's migration can run first).
+// Definition verticals do not yet write activity rows, so until they do
+// this endpoint serves rows seeded/written by the activity-logging path
+// (parity-v1 gap, noted in the PR). PropertyValueVisibility masking
+// (serializers.py:67-72) only applies to scope="Group", which this
+// endpoint never returns, so it is not reproduced here.
+// Auth: inherited central gate in server.blood plus team scoping here;
+// the upstream `activity_log:read` personal-key scope granularity is not
+// reproduced by the central gate (parity-v1 gap).
+
+priv struct DataMgmtIntParam {
+    priv value: u64
+    priv error: str
+}
+
+priv fn datamgmt_int_param(raw: str, fallback: u64, name: str) -> DataMgmtIntParam {
+    if raw.is_empty() { return DataMgmtIntParam { value: fallback, error: "" } }
+    let trimmed = raw.trim()
+    let min_error = "{\"$name\":[\"Ensure this value is greater than or equal to 1.\"]}"
+    let invalid_error = "{\"$name\":[\"A valid integer is required.\"]}"
+    let negative = trimmed.starts_with("-")
+    let digits = if negative || trimmed.starts_with("+") { trimmed[1..].clone() } else { trimmed.clone() }
+    if digits.is_empty() { return DataMgmtIntParam { value: 0, error: invalid_error } }
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) { return DataMgmtIntParam { value: 0, error: invalid_error } }
+    }
+    if negative { return DataMgmtIntParam { value: 0, error: min_error } }
+    let value = std.text.parse_u64(digits) ?? return DataMgmtIntParam { value: 0, error: invalid_error }
+    if value == 0 { return DataMgmtIntParam { value: 0, error: min_error } }
+    if value > 2147483647 {
+        return DataMgmtIntParam { value: 0, error: "{\"$name\":[\"Ensure this value is less than or equal to 2147483647.\"]}" }
+    }
+    DataMgmtIntParam { value, error: "" }
+}
+
+priv struct DataMgmtPageParams {
+    priv limit: u64
+    priv page: u64
+    priv error: str
+}
+
+priv fn datamgmt_page_params(query: str) -> DataMgmtPageParams {
+    let limit = datamgmt_int_param(pg_filter(query, "limit"), 10, "limit")
+    if !limit.error.is_empty() { return DataMgmtPageParams { limit: 10, page: 1, error: limit.error.clone() } }
+    let page = datamgmt_int_param(pg_filter(query, "page"), 1, "page")
+    if !page.error.is_empty() { return DataMgmtPageParams { limit: limit.value, page: 1, error: page.error.clone() } }
+    DataMgmtPageParams { limit: limit.value, page: page.value, error: "" }
+}
+
+// Mirrors posthog/utils.py format_query_params_absolute_url
+// (offset_alias="page"): replace an existing digit-valued page=/limit=
+// query param, otherwise append it. Host comes from the Host header when
+// present (upstream build_absolute_uri); otherwise the path is relative.
+priv fn datamgmt_page_url(req: Request, target_page: u64, limit: u64) -> str {
+    let host = req.headers.get("host") ?? req.headers.get("Host") ?? ""
+    let base = if host.is_empty() { req.path.clone() } else { "http://$host${req.path}" }
+    let url = if req.query.is_empty() { "$base?" } else { "$base?${req.query}" }
+    let with_page = datamgmt_set_query_param_values(url, "page", "$target_page")
+    datamgmt_set_query_param_values(with_page, "limit", "$limit")
+}
+
+priv fn datamgmt_set_query_param_values(url: str, name: str, value: str) -> str {
+    let qmark = url.find("?") ?? return "$url?$name=$value"
+    let head = url[0..qmark].clone()
+    let query = url[qmark + 1..].clone()
+    if query.is_empty() { return "$head?$name=$value" }
+    let replaced = false
+    let pairs: Vec<str> = []
+    for pair in query.split("&") {
+        if pair.starts_with("$name=") {
+            replaced = true
+            pairs.push("$name=$value")
+        } else {
+            pairs.push(pair.clone())
+        }
+    }
+    if replaced { return "$head?${std.text.join(pairs, "&")}" }
+    "$head?$query&$name=$value"
+}
+
+priv fn datamgmt_json_escape(value: str) -> str {
+    value.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+priv fn datamgmt_405_body(method: str) -> str {
+    let lower = std.text.ascii_lower_str(method)
+    "{\"detail\":\"Method \\\"${lower}\\\" not allowed.\"}"
+}
+
+test "data management page params mirror ActivityQueryParamsSerializer" {
+    let ok = datamgmt_page_params("limit=25&page=3")
+    assert ok.limit == 25 && ok.page == 3 && ok.error.is_empty()
+    let dflt = datamgmt_page_params("")
+    assert dflt.limit == 10 && dflt.page == 1 && dflt.error.is_empty()
+    assert datamgmt_page_params("limit=0").error == "{\"limit\":[\"Ensure this value is greater than or equal to 1.\"]}"
+    assert datamgmt_page_params("page=-2").error == "{\"page\":[\"Ensure this value is greater than or equal to 1.\"]}"
+    assert datamgmt_page_params("limit=abc").error == "{\"limit\":[\"A valid integer is required.\"]}"
+    assert datamgmt_page_params("page=1.5").error == "{\"page\":[\"A valid integer is required.\"]}"
+    let past = datamgmt_page_params("page=99999999999999999999")
+    assert !past.error.is_empty()
+}
+
+test "data management page urls replace then append page and limit" {
+    let req = Request { method: "GET", path: "/api/projects/1/data_management/activity/", query: "limit=5", body: "", headers: Map.new() }
+    assert datamgmt_page_url(req, 2, 5) == "/api/projects/1/data_management/activity/?limit=5&page=2"
+    let req2 = Request { method: "GET", path: "/api/projects/1/data_management/activity/", query: "page=1&limit=5", body: "", headers: Map.new() }
+    assert datamgmt_page_url(req2, 3, 5) == "/api/projects/1/data_management/activity/?page=3&limit=5"
+    let req3 = Request { method: "GET", path: "/api/projects/1/data_management/activity/", query: "", body: "", headers: Map.new() }
+    assert datamgmt_page_url(req3, 2, 10) == "/api/projects/1/data_management/activity/?page=2&limit=10"
+    assert datamgmt_405_body("POST") == "{\"detail\":\"Method \\\"post\\\" not allowed.\"}"
+    assert datamgmt_json_escape("a\"b\\c") == "a\\\"b\\\\c"
+}
+
+// @migrate
+priv fn data_management_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_activitylog (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            team_id bigint REFERENCES posthog_team ON DELETE CASCADE,
+            organization_id uuid,
+            user_id bigint REFERENCES posthog_user ON DELETE SET NULL,
+            was_impersonated boolean,
+            is_system boolean,
+            client varchar(256),
+            ip_address text,
+            activity varchar(79) NOT NULL,
+            item_id varchar(72),
+            scope varchar(79) NOT NULL,
+            detail jsonb,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            CONSTRAINT must_have_team_or_organization_id CHECK (team_id IS NOT NULL OR organization_id IS NOT NULL)
+        );
+        ALTER TABLE posthog_activitylog ADD COLUMN IF NOT EXISTS credential_type varchar(32);
+        ALTER TABLE posthog_activitylog ADD COLUMN IF NOT EXISTS credential_id varchar(256);
+        ALTER TABLE posthog_activitylog ADD COLUMN IF NOT EXISTS impersonated_by_id bigint;
+        CREATE INDEX IF NOT EXISTS activitylog_team_created ON posthog_activitylog(team_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS activitylog_team_scope_item ON posthog_activitylog(team_id, scope, item_id);
+        CREATE INDEX IF NOT EXISTS activitylog_team_scope_created ON posthog_activitylog(team_id, scope, created_at DESC);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn data_management_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="data_management" { return .None }
+    let not_found = r#"{"detail":"Not found."}"#
+    if parts.len()>6 { return pg_response(404, not_found) }
+
+    // GenericViewSet with a single detail=False GET action: the
+    // collection route and any detail route have no handler (405), as
+    // does any non-GET method on the activity action.
+    if parts.len()==5 { return pg_response(405, datamgmt_405_body(req.method)) }
+    if parts[5]!="activity" { return pg_response(405, datamgmt_405_body(req.method)) }
+    if req.method!="GET" { return pg_response(405, datamgmt_405_body(req.method)) }
+
+    let params = datamgmt_page_params(req.query)
+    if !params.error.is_empty() { return pg_response(400, params.error) }
+    let limit = params.limit
+    let page = params.page
+    let offset = (page - 1) * limit
+    let team = "${server.team_id}"
+    let doc = """
+        jsonb_build_object(
+            'id', a.id,
+            'user', CASE
+                WHEN a.is_system THEN '{"first_name":"System","email":null,"is_system":true}'::jsonb
+                ELSE jsonb_build_object('first_name', u.first_name, 'email', u.email)
+            END,
+            'activity', a.activity,
+            'scope', a.scope,
+            'item_id', a.item_id,
+            'detail', CASE
+                WHEN jsonb_typeof(a.detail) = 'object' AND jsonb_typeof(a.detail->'changes') = 'array'
+                THEN a.detail || jsonb_build_object('changes', (
+                    SELECT coalesce(jsonb_agg(
+                        CASE WHEN jsonb_typeof(elem) = 'object'
+                             THEN elem || jsonb_build_object(
+                                 'before', coalesce(elem->'before', 'null'::jsonb),
+                                 'after', coalesce(elem->'after', 'null'::jsonb))
+                             ELSE elem END
+                        ORDER BY ord), '[]'::jsonb)
+                    FROM jsonb_array_elements(a.detail->'changes') WITH ORDINALITY AS picked_change(elem, ord)
+                ))
+                ELSE a.detail
+            END,
+            'created_at', to_char(a.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.FF6"Z"'),
+            'is_system', a.is_system,
+            'was_impersonated', a.was_impersonated,
+            'client', a.client
+        )
+    """
+    let row = pg_query(server.pg, """
+        SELECT jsonb_build_object(
+            'results', coalesce((
+                SELECT jsonb_agg(doc ORDER BY c_created DESC, c_id DESC)
+                FROM (
+                    SELECT a.created_at AS c_created, a.id AS c_id, $doc AS doc
+                    FROM dashhog.posthog_activitylog a
+                    LEFT JOIN dashhog.posthog_user u ON u.id = a.user_id
+                    WHERE a.team_id=$$1::bigint
+                      AND a.scope IN ('EventDefinition','PropertyDefinition')
+                    ORDER BY a.created_at DESC, a.id DESC
+                    OFFSET $$2::bigint LIMIT $$3::bigint
+                ) picked
+            ), '[]'::jsonb),
+            'total_count', (SELECT count(*) FROM dashhog.posthog_activitylog a
+                            WHERE a.team_id=$$1::bigint
+                              AND a.scope IN ('EventDefinition','PropertyDefinition'))
+        )::text
+    """, [team.clone(),"$offset","$limit"])?
+    if row.is_empty() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+    let parsed = std.json.Value.parse(row) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+    let total_count = trend_field(parsed, "total_count").as_u64() ?? 0
+    let has_next = offset + limit < total_count
+    let has_previous = page > 1
+    let results = trend_field(parsed, "results")
+    let next_url = if has_next { "\"${datamgmt_json_escape(datamgmt_page_url(req, page + 1, limit))}\"" } else { "null" }
+    let previous_url = if has_previous { "\"${datamgmt_json_escape(datamgmt_page_url(req, page - 1, limit))}\"" } else { "null" }
+    pg_response(200, "{\"results\":${results.encode()},\"next\":$next_url,\"previous\":$previous_url,\"total_count\":$total_count}")
+}
