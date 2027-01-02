@@ -1,0 +1,365 @@
+namespace dashhog
+
+// Workflow tasks, parity-v1 (stored-row create only, upstream surface).
+// Upstream (verify/posthog.rev = 91bf421c3992a75773e7b2a5194978f76b57fa22):
+// - products/workflows/backend/routes.py:41-43 registers
+//   r"workflow_tasks" on the projects router, basename
+//   "project_workflow_tasks", parents ["team_id"]
+//   -> POST /api/projects/{team_id}/workflow_tasks/
+// - products/workflows/backend/presentation/views/workflow_tasks.py:208
+//   WorkflowTaskViewSet is a GenericViewSet with only create() at :239;
+//   no list/retrieve/update/delete actions, so other methods on the
+//   collection are 405 and detail paths are not routed (404).
+//   authentication_classes=[WorkflowTasksJWTAuthentication] (:212, scoped
+//   service JWT, workflow_step_auth.py:14-20) and IsAuthenticated (:213).
+//   DashHog inherits the central gate in server.blood instead (see gaps).
+// - Serializer WorkflowTaskCreateSerializer (:78-176): prompt required;
+//   event DictField; slack_context (SlackContextSerializer :48-75);
+//   title/repository max255, repositories list max20 of max255,
+//   channel max200, model max128, reasoning_effort max32,
+//   connectors list of max64, sandbox_environment UUID nullable,
+//   skills list max MAX_ATTACHED_SKILLS=20 (products/tasks/backend/
+//   logic/services/workflow_task_skills.py:24) of max64,
+//   posthog_mcp_scopes choice read_only|full default read_only,
+//   max_parallel_tasks int 1-100 default 5, idempotency_key max128,
+//   output_fields Dict of OUTPUT_FIELD_TYPES=("string","number",
+//   "boolean","json") (workflow_task_output.py:9), nullable, plus
+//   validate() at :189-196 (build_output_schema, :8-53 there: 1-20
+//   fields, name ^[A-Za-z_][A-Za-z0-9_]{0,63}$, reserved keys
+//   final_message/pr_url/pr_urls/head_branches/pr_state/pr_merged/
+//   ci_status/commit_push), output_field_descriptions nullable.
+//   validate_repository (:178-181) REPOSITORY_SHAPE
+//   r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+" (hog_flow.py:811);
+//   validate_repositories (:183-187) lowercases and requires unique.
+// - Response WorkflowTaskResponseSerializer (:199-201): {"id","run_id"},
+//   201 when created, 200 on idempotency-key replay (:354-357);
+//   rejections 409 (:224-231) / 422 no-owner (:249-251,364-371).
+// - Upstream tests: products/workflows/backend/tests/api/
+//   test_workflow_tasks_api.py:38-128 (auth/422/400) and
+//   TestWorkflowTaskCreateSerializer :130-175 (field validation).
+//
+// INTENTIONALLY OUT OF SCOPE for v1 (documented gaps):
+// - Scoped service-JWT authentication (TASKS_CREATE purpose, hog_flow_id
+//   claim read from the token, workflow owner resolution, owner
+//   eligibility), task/run creation in products/tasks, connectors and
+//   sandbox-environment resolution, skills resolution, rate caps,
+//   AI-usage/credits limits and their 409/422 rejections. Central
+//   admin/session/personal-key auth and team scoping are inherited;
+//   run_id is therefore always null and origin-key conflicts across
+//   different workflows cannot be distinguished (same-team replay
+//   returns the existing row with 200, as upstream does for a retry).
+// - The environments/1 alias is accepted like other DashHog verticals;
+//   upstream registers only the projects router above.
+
+priv fn workflow_tasks_char_len(text: str) -> u64 {
+    let length: u64 = 0
+    for _ in text.chars() { length += 1 }
+    length
+}
+
+priv fn workflow_tasks_field_error(field_name: str, message: str) -> Option<PgResponse> {
+    pg_response(400, "{\"$field_name\":[${std.json.encode(message)}]}")
+}
+
+// DRF CharField coerces strings/numbers (not bools/objects) and trims.
+priv fn workflow_tasks_str_value(value: std.json.Value) -> Option<str> {
+    if value.is_str() { return value.as_str() }
+    if value.is_number() { return .Some(value.encode()) }
+    .None
+}
+
+priv fn workflow_tasks_char_ok(value: std.json.Value, max_len: u64, allow_blank: bool) -> bool {
+    let raw = workflow_tasks_str_value(value) ?? return false
+    let text = raw.trim()
+    if text.is_empty() { return allow_blank }
+    workflow_tasks_char_len(text) <= max_len
+}
+
+priv fn workflow_tasks_char_error(value: std.json.Value, max_len: u64, allow_blank: bool) -> str {
+    let raw = workflow_tasks_str_value(value) ?? return "Not a valid string."
+    if raw.trim().is_empty() && !allow_blank { return "This field may not be blank." }
+    if workflow_tasks_char_len(raw.trim()) > max_len { return "Ensure this field has no more than $max_len characters." }
+    "Not a valid string."
+}
+
+priv fn workflow_tasks_list_ok(value: std.json.Value, max_items: u64, max_len: u64) -> bool {
+    if !value.is_array() { return false }
+    if max_items > 0 && value.len() > max_items { return false }
+    for i in 0..value.len() {
+        let item = value.at(i) ?? .Null
+        if !workflow_tasks_char_ok(item, max_len, false) { return false }
+    }
+    true
+}
+
+priv fn workflow_tasks_int_value(value: std.json.Value) -> Option<u64> {
+    if value.is_number() { return value.as_u64() }
+    if value.is_str() {
+        let text = (value.as_str() ?? "").trim()
+        if text.is_empty() { return .None }
+        let parsed: Option<u64> = try std.text.parse_u64(text)
+        return parsed
+    }
+    .None
+}
+
+// REPOSITORY_SHAPE (hog_flow.py:811): organization/repo.
+priv fn workflow_tasks_repo_ok(text: str) -> bool {
+    let parts = text.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return false }
+    for part in parts {
+        for c in part.chars() {
+            let ok = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 46 || c == 45
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+// ^[A-Za-z_][A-Za-z0-9_]{0,63}$ (workflow_task_output.py:12).
+priv fn workflow_tasks_output_name_ok(text: str) -> bool {
+    let length = workflow_tasks_char_len(text)
+    if length == 0 || length > 64 { return false }
+    let index: u64 = 0
+    for c in text.chars() {
+        let letter = c >= 65 && c <= 90 || c >= 97 && c <= 122
+        let digit = c >= 48 && c <= 57
+        if index == 0 {
+            if !letter && c != 95 { return false }
+        } else if !letter && !digit && c != 95 { return false }
+        index += 1
+    }
+    true
+}
+
+priv fn workflow_tasks_reserved_output(name: str) -> bool {
+    name == "final_message" || name == "pr_url" || name == "pr_urls" || name == "head_branches" ||
+        name == "pr_state" || name == "pr_merged" || name == "ci_status" || name == "commit_push"
+}
+
+// Nested SlackContextSerializer (:48-75). Returns "" when valid.
+priv fn workflow_tasks_slack_error(body: std.json.Value) -> str {
+    let slack = trend_field(body, "slack_context")
+    if slack.is_null() { return "This field may not be null." }
+    if !slack.is_object() { return "Expected an object." }
+    if slack.get_view("integration_id") is .None { return "integration_id is required." }
+    if workflow_tasks_int_value(trend_field(slack, "integration_id")) is .None { return "A valid integer is required." }
+    for name in ["channel", "thread_ts"] {
+        let value = trend_field(slack, name)
+        if slack.get_view(name) is .None || value.is_null() { return "$name is required." }
+        if !workflow_tasks_char_ok(value, 64, false) { return workflow_tasks_char_error(value, 64, false) }
+    }
+    for name in ["message_ts", "slack_user_id", "slack_team_id"] {
+        if slack.get_view(name) is .Some(value) && !value.is_null() && !workflow_tasks_char_ok(value.clone(), 64, true) {
+            return workflow_tasks_char_error(value.clone(), 64, true)
+        }
+    }
+    if slack.get_view("is_ext_shared_channel") is .Some(value) && !value.is_null() && value.as_bool() is .None {
+        return "Must be a valid boolean."
+    }
+    ""
+}
+
+// Mirrors WorkflowTaskCreateSerializer field validation; the first
+// DRF-style field error wins. "" detail is never returned here.
+priv fn workflow_tasks_validate(body: std.json.Value) -> Option<PgResponse> {
+    if body.get_view("prompt") is .None { return workflow_tasks_field_error("prompt", "This field is required.") }
+    let prompt = trend_field(body, "prompt")
+    if prompt.is_null() { return workflow_tasks_field_error("prompt", "This field may not be null.") }
+    if !workflow_tasks_char_ok(prompt, 18446744073709551615, false) {
+        return workflow_tasks_field_error("prompt", workflow_tasks_char_error(prompt, 18446744073709551615, false))
+    }
+    if body.get_view("event") is .Some(value) {
+        if value.is_null() { return workflow_tasks_field_error("event", "This field may not be null.") }
+        if !value.is_object() { return workflow_tasks_field_error("event", "Expected a dictionary of items.") }
+    }
+    if body.get_view("slack_context") is .Some(_) {
+        let message = workflow_tasks_slack_error(body)
+        if !message.is_empty() { return workflow_tasks_field_error("slack_context", message) }
+    }
+    // Optional CharFields (:88-118): (name, max_length, allow_blank).
+    for spec in [["title", "255", "true"], ["channel", "200", "true"], ["model", "128", "true"], ["reasoning_effort", "32", "true"]] {
+        if body.get_view(spec[0]) is .Some(value) {
+            let max_len = std.text.parse_u64(spec[1]) ?? 0
+            if value.is_null() { return workflow_tasks_field_error(spec[0].clone(), "This field may not be null.") }
+            if !workflow_tasks_char_ok(value.clone(), max_len, true) {
+                return workflow_tasks_field_error(spec[0].clone(), workflow_tasks_char_error(value.clone(), max_len, true))
+            }
+        }
+    }
+    if body.get_view("repository") is .Some(value) {
+        if value.is_null() { return workflow_tasks_field_error("repository", "This field may not be null.") }
+        if !workflow_tasks_char_ok(value.clone(), 255, true) {
+            return workflow_tasks_field_error("repository", workflow_tasks_char_error(value.clone(), 255, true))
+        }
+        let text = (workflow_tasks_str_value(value.clone()) ?? "").trim()
+        if !text.is_empty() && !workflow_tasks_repo_ok(text) {
+            return workflow_tasks_field_error("repository", "Repository must be an organization/repo name.")
+        }
+    }
+    if body.get_view("repositories") is .Some(value) {
+        if value.is_null() { return workflow_tasks_field_error("repositories", "This field may not be null.") }
+        if !workflow_tasks_list_ok(value.clone(), 20, 255) {
+            return workflow_tasks_field_error("repositories", "Enter a list of strings.")
+        }
+        let seen: Vec<str> = []
+        for i in 0..value.len() {
+            let item = value.at(i) ?? .Null
+            let text = (workflow_tasks_str_value(item) ?? "").trim()
+            if !workflow_tasks_repo_ok(text) {
+                return workflow_tasks_field_error("repositories", "Repository must be an organization/repo name.")
+            }
+            let lowered = std.text.ascii_lower_str(text)
+            if seen.contains(lowered.clone()) { return workflow_tasks_field_error("repositories", "Repositories must be unique.") }
+            seen.push(lowered)
+        }
+    }
+    if body.get_view("connectors") is .Some(value) {
+        if value.is_null() { return workflow_tasks_field_error("connectors", "This field may not be null.") }
+        if !workflow_tasks_list_ok(value.clone(), 0, 64) { return workflow_tasks_field_error("connectors", "Enter a list of strings.") }
+    }
+    if body.get_view("sandbox_environment") is .Some(value) && !value.is_null() {
+        let text = workflow_tasks_str_value(value.clone()) ?? return workflow_tasks_field_error("sandbox_environment", "Must be a valid UUID.")
+        if (try std.Uuid.parse(text.trim())) is .Err(_) { return workflow_tasks_field_error("sandbox_environment", "Must be a valid UUID.") }
+    }
+    if body.get_view("skills") is .Some(value) {
+        if value.is_null() { return workflow_tasks_field_error("skills", "This field may not be null.") }
+        if !workflow_tasks_list_ok(value.clone(), 20, 64) { return workflow_tasks_field_error("skills", "Enter a list of strings.") }
+    }
+    if body.get_view("posthog_mcp_scopes") is .Some(value) {
+        if value.is_null() { return workflow_tasks_field_error("posthog_mcp_scopes", "This field may not be null.") }
+        let text = workflow_tasks_str_value(value.clone()) ?? return workflow_tasks_field_error("posthog_mcp_scopes", "Not a valid string.")
+        if text.trim() != "read_only" && text.trim() != "full" { return workflow_tasks_field_error("posthog_mcp_scopes", "\"${text.trim()}\" is not a valid choice.") }
+    }
+    if body.get_view("max_parallel_tasks") is .Some(value) {
+        if value.is_null() { return workflow_tasks_field_error("max_parallel_tasks", "This field may not be null.") }
+        let count = workflow_tasks_int_value(value.clone()) ?? return workflow_tasks_field_error("max_parallel_tasks", "A valid integer is required.")
+        if count < 1 { return workflow_tasks_field_error("max_parallel_tasks", "Ensure this value is greater than or equal to 1.") }
+        if count > 100 { return workflow_tasks_field_error("max_parallel_tasks", "Ensure this value is less than or equal to 100.") }
+    }
+    if body.get_view("idempotency_key") is .Some(value) {
+        if value.is_null() { return workflow_tasks_field_error("idempotency_key", "This field may not be null.") }
+        if !workflow_tasks_char_ok(value.clone(), 128, false) {
+            return workflow_tasks_field_error("idempotency_key", workflow_tasks_char_error(value.clone(), 128, false))
+        }
+    }
+    if body.get_view("output_fields") is .Some(value) && !value.is_null() {
+        if !value.is_object() { return workflow_tasks_field_error("output_fields", "Expected a dictionary of items.") }
+        if value.len() == 0 { return workflow_tasks_field_error("output_fields", "output_fields must name at least one field") }
+        if value.len() > 20 { return workflow_tasks_field_error("output_fields", "output_fields allows at most 20 fields") }
+        if value is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let name = keys[i].clone()
+                if !workflow_tasks_output_name_ok(name) {
+                    return workflow_tasks_field_error("output_fields", "output field \"$name\" must be a name of letters, digits and underscores, not starting with a digit")
+                }
+                if workflow_tasks_reserved_output(name) {
+                    return workflow_tasks_field_error("output_fields", "output field \"$name\" is reserved by the task result")
+                }
+                let field_type = workflow_tasks_str_value(values[i].clone()) ?? return workflow_tasks_field_error("output_fields", "Not a valid string.")
+                let trimmed = field_type.trim()
+                if trimmed != "string" && trimmed != "number" && trimmed != "boolean" && trimmed != "json" {
+                    return workflow_tasks_field_error("output_fields", "output field \"$name\" has type \"$trimmed\"; expected one of string, number, boolean, json")
+                }
+            }
+        }
+    }
+    if body.get_view("output_field_descriptions") is .Some(value) && !value.is_null() {
+        if !value.is_object() { return workflow_tasks_field_error("output_field_descriptions", "Expected a dictionary of items.") }
+        if value is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if !workflow_tasks_char_ok(values[i].clone(), 18446744073709551615, true) {
+                    return workflow_tasks_field_error("output_field_descriptions", workflow_tasks_char_error(values[i].clone(), 18446744073709551615, true))
+                }
+            }
+        }
+    }
+    .None
+}
+
+// @migrate
+priv fn workflow_tasks_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046200,7); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_workflow_task (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            data jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(data)='object'),
+            origin_key text,
+            created_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS workflow_task_team_origin ON posthog_workflow_task(team_id,origin_key) WHERE origin_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS workflow_task_team_created ON posthog_workflow_task(team_id,created_at,id);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn workflow_tasks_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="workflow_tasks" { return .None }
+    // GenericViewSet with only create (view :208,239): detail paths are
+    // not routed upstream, and non-POST collection methods are 405.
+    if parts.len()>5 { return pg_response(404, r#"{"detail":"Not found."}"#) }
+    let method = req.method.clone()
+    if method!="POST" {
+        let lowered = std.text.ascii_lower_str(method)
+        return pg_response(405, "{\"detail\":\"Method \\\"$lowered\\\" not allowed.\"}")
+    }
+    let body = std.json.Value.parse(req.body) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+    if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+    if workflow_tasks_validate(body) is .Some(error) { return .Some(error) }
+    let team = "${server.team_id}"
+    let origin_key = if body.get_view("idempotency_key") is .Some(_) {
+        (workflow_tasks_str_value(trend_field(body, "idempotency_key")) ?? "").trim().clone()
+    } else { "" }
+    if !origin_key.is_empty() {
+        let existing = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_workflow_task WHERE team_id=$$1::bigint AND origin_key=$$2::text", [team.clone(), origin_key.clone()])?
+        if !existing.is_empty() {
+            return pg_response(200, "{\"id\":${std.json.encode(existing)},\"run_id\":null}")
+        }
+    }
+    let created_id = pg_query(server.pg, """
+        INSERT INTO dashhog.posthog_workflow_task(team_id,data,origin_key)
+        VALUES($$1::bigint,$$2::jsonb,CASE WHEN $$3::text='' THEN NULL ELSE $$3::text END)
+        ON CONFLICT (team_id,origin_key) WHERE origin_key IS NOT NULL DO NOTHING
+        RETURNING id::text
+    """, [team.clone(), body.encode(), origin_key.clone()])?
+    if created_id.is_empty() {
+        // Concurrent replay of the same origin key: return the winner.
+        let existing = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_workflow_task WHERE team_id=$$1::bigint AND origin_key=$$2::text", [team.clone(), origin_key.clone()])?
+        if existing.is_empty() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        return pg_response(200, "{\"id\":${std.json.encode(existing)},\"run_id\":null}")
+    }
+    pg_response(201, "{\"id\":${std.json.encode(created_id)},\"run_id\":null}")
+}
+
+test "workflow task validation mirrors the create serializer" {
+    let good = std.json.Value.parse(r#"{"prompt":"look into the alert"}"#)?
+    assert workflow_tasks_validate(good) is .None
+    let full = std.json.Value.parse(r#"{"prompt":"p","title":"t","repositories":["Org/Repo"],"connectors":["c1"],"skills":["s1"],"posthog_mcp_scopes":"full","max_parallel_tasks":3,"output_fields":{"verdict":"string"},"sandbox_environment":"00000000-0000-0000-0000-000000000001"}"#)?
+    assert workflow_tasks_validate(full) is .None
+    for text in [r#"{}"#, r#"{"prompt":""}"#, r#"{"prompt":"p","max_parallel_tasks":0}"#, r#"{"prompt":"p","max_parallel_tasks":101}"#,
+                 r#"{"prompt":"p","posthog_mcp_scopes":"admin"}"#, r#"{"prompt":"p","connectors":"inst-1"}"#,
+                 r#"{"prompt":"p","skills":"error-triage"}"#, r#"{"prompt":"p","skills":[{"name":"x"}]}"#,
+                 r#"{"prompt":"p","event":"boom"}"#, r#"{"prompt":"p","output_fields":{"verdict":"object"}}"#,
+                 r#"{"prompt":"p","output_fields":{"task-result":"string"}}"#, r#"{"prompt":"p","output_fields":{"pr_urls":"string"}}"#,
+                 r#"{"prompt":"p","output_fields":{}}"#, r#"{"prompt":"p","repositories":["bad"]}"#,
+                 r#"{"prompt":"p","repositories":["a/b","A/B"]}"#, r#"{"prompt":"p","slack_context":{"integration_id":1,"thread_ts":"1.0"}}"#,
+                 r#"{"prompt":"p","slack_context":{"integration_id":"not-a-pk","channel":"C1","thread_ts":"1.0"}}"#] {
+        let value = std.json.Value.parse(text)?
+        let error = workflow_tasks_validate(value) ?? fail std.Malformed { at: 0 }
+        assert error.status == 400
+    }
+    let many = std.json.Value.parse(r#"{"prompt":"p","skills":["a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q","r","s","t","u"]}"#)?
+    assert (workflow_tasks_validate(many) ?? fail std.Malformed { at: 0 }).status == 400
+    assert workflow_tasks_repo_ok("org/repo-name_1.x")
+    assert !workflow_tasks_repo_ok("repo")
+    assert !workflow_tasks_repo_ok("a/b/c")
+    assert workflow_tasks_output_name_ok("_ok1")
+    assert !workflow_tasks_output_name_ok("1bad")
+    assert !workflow_tasks_output_name_ok("task-result")
+}
