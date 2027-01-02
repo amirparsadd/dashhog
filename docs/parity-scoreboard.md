@@ -6,33 +6,33 @@ route registrations in `.reference/posthog` and the resource guards in
 of its prefix is dispatched by a Blood handler. This is a breadth measure,
 not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 
-**Registrations implemented: 83/577 (14.3%)**
+**Registrations implemented: 166/577 (28.7%)**
 
 | Area | Implemented | Registrations | % |
 | --- | ---: | ---: | ---: |
-| posthog/core | 27 | 110 | 24.5% |
-| products/ai_observability | 0 | 46 | 0.0% |
-| products/signals | 1 | 34 | 2.9% |
-| products/customer_analytics | 2 | 24 | 8.3% |
+| posthog/core | 38 | 110 | 34.5% |
+| products/ai_observability | 2 | 46 | 4.3% |
+| products/signals | 32 | 34 | 94.1% |
+| products/customer_analytics | 6 | 24 | 25.0% |
 | products/error_tracking | 21 | 21 | 100.0% |
-| products/workflows | 0 | 19 | 0.0% |
-| products/tasks | 1 | 18 | 5.5% |
-| products/data_warehouse | 0 | 15 | 0.0% |
+| products/workflows | 3 | 19 | 15.7% |
+| products/tasks | 5 | 18 | 27.7% |
+| products/data_warehouse | 4 | 15 | 26.6% |
 | products/web_analytics | 2 | 15 | 13.3% |
-| products/cdp | 1 | 14 | 7.1% |
-| products/messaging | 0 | 13 | 0.0% |
+| products/cdp | 4 | 14 | 28.5% |
+| products/messaging | 1 | 13 | 7.6% |
 | products/replay_vision | 2 | 13 | 15.3% |
 | products/logs | 11 | 11 | 100.0% |
 | products/business_knowledge | 0 | 10 | 0.0% |
-| products/conversations | 0 | 10 | 0.0% |
+| products/conversations | 10 | 10 | 100.0% |
 | products/mcp_store | 1 | 10 | 10.0% |
 | products/feature_flags | 1 | 9 | 11.1% |
 | products/review_hog | 0 | 9 | 0.0% |
 | products/product_analytics | 1 | 8 | 12.5% |
-| products/wizard | 0 | 8 | 0.0% |
+| products/wizard | 7 | 8 | 87.5% |
 | products/apm | 0 | 7 | 0.0% |
 | products/dashboards | 1 | 7 | 14.2% |
-| ee | 0 | 6 | 0.0% |
+| ee | 1 | 6 | 16.6% |
 | products/data_catalog | 0 | 6 | 0.0% |
 | products/mcp_analytics | 0 | 6 | 0.0% |
 | products/metrics | 0 | 6 | 0.0% |
@@ -42,7 +42,7 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 | products/aeo | 0 | 5 | 0.0% |
 | products/autoresearch | 0 | 5 | 0.0% |
 | products/growth | 0 | 5 | 0.0% |
-| products/batch_exports | 0 | 4 | 0.0% |
+| products/batch_exports | 1 | 4 | 25.0% |
 | products/experiments | 1 | 4 | 25.0% |
 | products/session_replay | 1 | 4 | 25.0% |
 | products/tracing | 0 | 4 | 0.0% |
@@ -50,7 +50,7 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 | products/alerts_platform | 0 | 3 | 0.0% |
 | products/context_layer | 0 | 3 | 0.0% |
 | products/data_modeling | 0 | 3 | 0.0% |
-| products/notebooks | 0 | 3 | 0.0% |
+| products/notebooks | 1 | 3 | 33.3% |
 | products/posthog_ai | 0 | 3 | 0.0% |
 | products/skills | 0 | 3 | 0.0% |
 | products/annotations | 1 | 2 | 50.0% |
@@ -94,40 +94,32 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 
 ## Unimplemented registrations
 
-(494 remaining)
+(411 remaining)
 
 - `sandbox-pricing` — .semgrep/rules/devex/url-naming.py
 - `billing` — ee/urls.py
-- `conversations` — ee/urls.py
 - `core_memory` — ee/urls.py
 - `hooks` — ee/urls.py
 - `integrations` — ee/urls.py
 - `max_tools` — ee/urls.py
-- `activity_log` — posthog/api/rest_router.py
-- `advanced_activity_logs` — posthog/api/rest_router.py
 - `bars` — posthog/api/test/test_routing.py
 - `cimd_verification_tokens` — posthog/api/rest_router.py
 - `cli-auth` — posthog/api/rest_router.py
 - `cohort` — posthog/api/rest_router.py
 - `column_configurations` — posthog/api/rest_router.py
-- `comments` — posthog/api/rest_router.py
 - `configured-psak` — posthog/api/test/test_routing.py
 - `core_events` — posthog/api/rest_router.py
 - `csp-reporting` — posthog/api/rest_router.py
 - `data_color_themes` — posthog/api/rest_router.py
 - `data_deletion_requests` — posthog/api/rest_router.py
-- `data_management` — posthog/api/rest_router.py
 - `dead_letter_queue` — posthog/api/rest_router.py
 - `debug_ch_queries` — posthog/api/rest_router.py
-- `domains` — posthog/api/rest_router.py
 - `element` — posthog/api/rest_router.py
 - `elements` — posthog/api/rest_router.py
 - `emoji_search` — posthog/api/rest_router.py
 - `event` — posthog/api/rest_router.py
 - `event_filter` — posthog/api/rest_router.py
 - `events` — posthog/api/rest_router.py
-- `file_system` — posthog/api/rest_router.py
-- `file_system_shortcut` — posthog/api/rest_router.py
 - `foos` — posthog/api/test/test_routing.py
 - `health_issues` — posthog/api/rest_router.py
 - `hog` — posthog/api/rest_router.py
@@ -141,9 +133,7 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `materialized_column_slots` — posthog/api/rest_router.py
 - `metalytics` — posthog/api/rest_router.py
 - `misconfigured-psak` — posthog/api/test/test_routing.py
-- `my_notifications` — posthog/api/rest_router.py
 - `notification_locks` — posthog/api/rest_router.py
-- `oauth_applications` — posthog/api/rest_router.py
 - `oauth_device` — posthog/api/rest_router.py
 - `object_media_previews` — posthog/api/rest_router.py
 - `person` — posthog/api/rest_router.py
@@ -151,7 +141,6 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `product_enablement` — posthog/api/rest_router.py
 - `project_secret_api_keys` — posthog/api/rest_router.py
 - `proxy_records` — posthog/api/rest_router.py
-- `push_tokens` — posthog/api/rest_router.py
 - `query_performance_proxy` — posthog/api/rest_router.py
 - `quick_filters` — posthog/api/rest_router.py
 - `quota_limits` — posthog/api/rest_router.py
@@ -183,7 +172,6 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `webauthn/register` — posthog/api/rest_router.py
 - `webauthn/signup-register` — posthog/api/rest_router.py
 - `welcome` — posthog/api/rest_router.py
-- `wizard` — posthog/api/rest_router.py
 - `workload_trust_policies` — posthog/api/rest_router.py
 - `workload_trust_policy_requests` — posthog/api/rest_router.py
 - `roles` — products/access_control/backend/routes.py
@@ -213,11 +201,9 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `ai_observability/traces` — products/ai_observability/backend/routes.py
 - `backfills` — products/ai_observability/backend/routes.py
 - `dataset_items` — products/ai_observability/backend/routes.py
-- `datasets` — products/ai_observability/backend/routes.py
 - `evaluation_directories` — products/ai_observability/backend/routes.py
 - `evaluation_runs` — products/ai_observability/backend/routes.py
 - `evaluation_suggestions` — products/ai_observability/backend/routes.py
-- `evaluations` — products/ai_observability/backend/routes.py
 - `llm_analytics/@me/spend` — products/ai_observability/backend/routes.py
 - `llm_analytics/clustering_config` — products/ai_observability/backend/routes.py
 - `llm_analytics/clustering_jobs` — products/ai_observability/backend/routes.py
@@ -261,7 +247,6 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `suggestions` — products/autoresearch/backend/routes.py
 - `training_runs` — products/autoresearch/backend/routes.py
 - `backfills` — products/batch_exports/backend/routes.py
-- `batch_exports` — products/batch_exports/backend/routes.py
 - `file_download_batch_exports` — products/batch_exports/backend/routes.py
 - `runs` — products/batch_exports/backend/routes.py
 - `business_knowledge` — products/business_knowledge/backend/routes.py
@@ -276,9 +261,6 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `sources` — products/business_knowledge/backend/api/urls.py
 - `canvases` — products/canvas/backend/routes.py
 - `hog_function_templates` — products/cdp/backend/routes.py
-- `hog_functions` — products/cdp/backend/routes.py
-- `pipeline_destination_configs` — products/cdp/backend/routes.py
-- `pipeline_destinations` — products/cdp/backend/routes.py
 - `pipeline_frontend_apps` — products/cdp/backend/routes.py
 - `pipeline_frontend_apps_configs` — products/cdp/backend/routes.py
 - `pipeline_import_apps` — products/cdp/backend/routes.py
@@ -293,23 +275,12 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `context_layer` — products/context_layer/backend/routes.py
 - `context_layer/agent` — products/context_layer/backend/routes.py
 - `context_layer/selection` — products/context_layer/backend/routes.py
-- `conversations/ai_context_account_properties` — products/conversations/backend/routes.py
-- `conversations/ai_reply_playbook` — products/conversations/backend/routes.py
-- `conversations/email` — products/conversations/backend/routes.py
-- `conversations/intercom_imports` — products/conversations/backend/routes.py
-- `conversations/macros` — products/conversations/backend/routes.py
-- `conversations/pylon_imports` — products/conversations/backend/routes.py
-- `conversations/signing_secret` — products/conversations/backend/routes.py
-- `conversations/tickets` — products/conversations/backend/routes.py
-- `conversations/views` — products/conversations/backend/routes.py
-- `conversations/zendesk_imports` — products/conversations/backend/routes.py
 - `cross_project_dashboards` — products/cross_project_dashboards/backend/routes.py
 - `tiles` — products/cross_project_dashboards/backend/routes.py
 - `account_notes` — products/customer_analytics/backend/routes.py
 - `account_relationship_definitions` — products/customer_analytics/backend/routes.py
 - `account_track_rules` — products/customer_analytics/backend/routes.py
 - `account_views` — products/customer_analytics/backend/routes.py
-- `accounts` — products/customer_analytics/backend/routes.py
 - `accounts_table_query` — products/customer_analytics/backend/routes.py
 - `announcements` — products/customer_analytics/backend/routes.py
 - `calendar_sync` — products/customer_analytics/backend/routes.py
@@ -320,9 +291,6 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `customer_profile_configs` — products/customer_analytics/backend/routes.py
 - `customer_tasks` — products/customer_analytics/backend/routes.py
 - `event_streams` — products/customer_analytics/backend/routes.py
-- `feature_request_product_areas` — products/customer_analytics/backend/routes.py
-- `feature_requests` — products/customer_analytics/backend/routes.py
-- `notebooks` — products/customer_analytics/backend/routes.py
 - `organization_members` — products/customer_analytics/backend/routes.py
 - `relationships` — products/customer_analytics/backend/routes.py
 - `user_customer_analytics_config` — products/customer_analytics/backend/routes.py
@@ -344,7 +312,6 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `data_modeling_usage` — products/data_modeling/backend/routes.py
 - `data_quality_checks` — products/data_quality/backend/routes.py
 - `data_quality_runs` — products/data_quality/backend/routes.py
-- `data_modeling_jobs` — products/data_warehouse/backend/routes.py
 - `data_warehouse` — products/data_warehouse/backend/routes.py
 - `fix_hogql` — products/data_warehouse/backend/routes.py
 - `managed_viewsets` — products/data_warehouse/backend/routes.py
@@ -356,9 +323,6 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `warehouse_saved_queries` — products/data_warehouse/backend/routes.py
 - `warehouse_saved_query_drafts` — products/data_warehouse/backend/routes.py
 - `warehouse_saved_query_folders` — products/data_warehouse/backend/routes.py
-- `warehouse_tables` — products/data_warehouse/backend/routes.py
-- `warehouse_view_link` — products/data_warehouse/backend/routes.py
-- `warehouse_view_links` — products/data_warehouse/backend/routes.py
 - `early_access_feature` — products/early_access_features/backend/routes.py
 - `endpoints` — products/endpoints/backend/routes.py
 - `engineering_analytics` — products/engineering_analytics/backend/presentation/urls.py
@@ -410,7 +374,6 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `messaging_provider_imports` — products/messaging/backend/routes.py
 - `messaging_supabase_auth_emails` — products/messaging/backend/routes.py
 - `messaging_suppressions` — products/messaging/backend/routes.py
-- `messaging_templates` — products/messaging/backend/routes.py
 - `transactional_code_emails` — products/messaging/backend/routes.py
 - `transactional_email_log` — products/messaging/backend/routes.py
 - `workflow_email_log` — products/messaging/backend/routes.py
@@ -422,7 +385,6 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `metrics/suggested_dashboards` — products/metrics/backend/routes.py
 - `ml_inference/decisions` — products/ml_inference/backend/routes.py
 - `notebook_widgets` — products/notebooks/backend/routes.py
-- `notebooks` — products/notebooks/backend/routes.py
 - `sharing` — products/notebooks/backend/routes.py
 - `notifications` — products/notifications/backend/routes.py
 - `mcp_tools` — products/posthog_ai/backend/routes.py
@@ -466,37 +428,6 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `sharing` — products/session_replay/backend/routes.py
 - `artefacts` — products/signals/backend/routes.py
 - `checks` — products/signals/backend/routes.py
-- `signals` — products/signals/backend/routes.py
-- `signals/activity_summary` — products/signals/backend/routes.py
-- `signals/activity_summary_members` — products/signals/backend/routes.py
-- `signals/anomalies` — products/signals/backend/routes.py
-- `signals/config` — products/signals/backend/routes.py
-- `signals/inbox_status` — products/signals/backend/routes.py
-- `signals/inbox_summary` — products/signals/backend/routes.py
-- `signals/monitor_pr` — products/signals/backend/routes.py
-- `signals/onboarding` — products/signals/backend/routes.py
-- `signals/processing` — products/signals/backend/routes.py
-- `signals/pull_requests` — products/signals/backend/routes.py
-- `signals/reports` — products/signals/backend/routes.py
-- `signals/reviewer_exclusions` — products/signals/backend/routes.py
-- `signals/scout` — products/signals/backend/routes.py
-- `signals/scout/chat_tasks` — products/signals/backend/routes.py
-- `signals/scout/configs` — products/signals/backend/routes.py
-- `signals/scout/messages` — products/signals/backend/routes.py
-- `signals/scout/metadata` — products/signals/backend/routes.py
-- `signals/scout/notes` — products/signals/backend/routes.py
-- `signals/scout/project_profile` — products/signals/backend/routes.py
-- `signals/scout/report_discussions` — products/signals/backend/routes.py
-- `signals/scout/rubrics` — products/signals/backend/routes.py
-- `signals/scout/runs` — products/signals/backend/routes.py
-- `signals/scout/scratchpad` — products/signals/backend/routes.py
-- `signals/scout/suggestions` — products/signals/backend/routes.py
-- `signals/slack_channel_scouts` — products/signals/backend/routes.py
-- `signals/source_configs` — products/signals/backend/routes.py
-- `signals/source_spend` — products/signals/backend/routes.py
-- `signals/spend` — products/signals/backend/routes.py
-- `signals/trial` — products/signals/backend/routes.py
-- `signals/usage` — products/signals/backend/routes.py
 - `community_skills` — products/skills/backend/routes.py
 - `llm_skills` — products/skills/backend/routes.py
 - `llm_skills/marketplace.git` — products/skills/backend/routes.py
@@ -524,10 +455,6 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `task_activity` — products/tasks/backend/routes.py
 - `task_channels` — products/tasks/backend/routes.py
 - `task_mentions` — products/tasks/backend/routes.py
-- `tasks` — products/tasks/backend/routes.py
-- `tasks/@me/config` — products/tasks/backend/routes.py
-- `tasks/config` — products/tasks/backend/routes.py
-- `tasks/repo_routing_rules` — products/tasks/backend/routes.py
 - `thread_messages` — products/tasks/backend/routes.py
 - `today` — products/today/backend/routes.py
 - `spans` — products/tracing/backend/presentation/urls.py
@@ -564,16 +491,7 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `web_analytics_path_cleaning_suggestions` — products/web_analytics/backend/routes.py
 - `webmcp` — products/webmcp/backend/routes.py
 - `artifacts` — products/wizard/backend/routes.py
-- `wizard/discovery` — products/wizard/backend/routes.py
-- `wizard/installs` — products/wizard/backend/routes.py
-- `wizard/registry` — products/wizard/backend/routes.py
-- `wizard/runs` — products/wizard/backend/routes.py
-- `wizard/scans` — products/wizard/backend/routes.py
-- `wizard/sessions` — products/wizard/backend/routes.py
-- `wizard/tool_catalog` — products/wizard/backend/routes.py
 - `broadcast_audience_suggestions` — products/workflows/backend/routes.py
-- `hog_flow_templates` — products/workflows/backend/routes.py
-- `hog_flows` — products/workflows/backend/routes.py
 - `public_hog_flow_templates` — products/workflows/backend/routes.py
 - `push_token_imports` — products/workflows/backend/routes.py
 - `workflow_classifications` — products/workflows/backend/routes.py
@@ -588,5 +506,4 @@ not a depth measure — see `verify/parity.mjs` for the reviewed ledger.
 - `workflow_setup` — products/workflows/backend/routes.py
 - `workflow_slack_team_member_messages` — products/workflows/backend/routes.py
 - `workflow_static_cohort_members` — products/workflows/backend/routes.py
-- `workflow_tasks` — products/workflows/backend/routes.py
 - `workflow_vision_requests` — products/workflows/backend/routes.py
