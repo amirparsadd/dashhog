@@ -1,0 +1,735 @@
+namespace dashhog
+
+// Feature requests + product areas — parity-v1.
+// Upstream registration: products/customer_analytics/backend/routes.py:75-88
+//   routers.projects.register(r"feature_request_product_areas", ..., ["team_id"])
+//   routers.projects.register(r"feature_requests", ..., ["team_id"])
+// ViewSets: .../presentation/views/views.py:389 (FeatureRequestProductAreaViewSet:
+//   List+Create+Update only, no retrieve/delete; list is a bare array with
+//   include_inactive, create 201, duplicate name Conflict) and :499
+//   (FeatureRequestViewSet: List+Retrieve+Create+Update, no destroy —
+//    archive/restore actions instead; create returns 201 or 200 on
+//    idempotency replay; stale expected_version is a 409 Conflict).
+// Serializers: .../presentation/views/serializers.py:283 (product area,
+//   name<=200), :428 (FeatureRequest response), :720 (list query:
+//   search/statuses/priorities/product_area_ids/account_ids/created_by_ids/
+//   archive_state/request_ordering), :804 (create: title<=400, account_id,
+//   product_area_ids non-empty, idempotency_key, optional evidence),
+//   :833 (update: expected_version>=1 required, optional title/description/
+//   account_id|account_ids/product_area_ids/request_status/request_priority).
+// Models: products/customer_analytics/backend/models/feature_request.py:27
+//   (product area: unique lower(name) per team, ordering display_order,name,id),
+//   :48 (request: status/priority choices, version optimistic locking,
+//    unique (team,idempotency_key) when non-null).
+// Logic: products/customer_analytics/backend/logic/feature_requests.py
+//   list_product_areas/create_product_area/update_product_area (:~580),
+//   create_feature_request (title/product-area/evidence validation, then
+//   idempotency replay, then account + active-area resolution),
+//   update_feature_request (archived -> 400, version mismatch -> Conflict,
+//   inactive areas allowed only when already linked), set_feature_request_archived.
+//
+// Parity-v1 divergences (deferred): object-level access control is not
+// reproduced (central admin/session auth + team scoping only, can_update
+// always true); account links and product areas are stored id arrays on the
+// request row rather than join rows (link ids are derived deterministically);
+// evidence is the single create-time payload attached to the first account
+// link (add_evidence/update_evidence/remove_evidence/add_account actions,
+// GitHub link actions, and history/status_history are not implemented and
+// answer 405); created_by ordering is numeric, not by user display name.
+
+// @migrate
+priv fn feature_requests_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,8); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_feature_request_product_area (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            seq bigint GENERATED ALWAYS AS IDENTITY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            name text NOT NULL,
+            display_order bigint NOT NULL DEFAULT 0,
+            is_active boolean NOT NULL DEFAULT true,
+            created_by bigint,
+            updated_by bigint,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS feature_request_area_name_team
+            ON posthog_feature_request_product_area(team_id, lower(name));
+        CREATE INDEX IF NOT EXISTS feature_request_area_team_order
+            ON posthog_feature_request_product_area(team_id, display_order, name, id);
+        CREATE TABLE IF NOT EXISTS posthog_feature_request (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            seq bigint GENERATED ALWAYS AS IDENTITY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            title text NOT NULL,
+            description text NOT NULL DEFAULT '',
+            status text NOT NULL DEFAULT 'requested',
+            priority text,
+            archived_at timestamptz,
+            archived_by bigint,
+            version bigint NOT NULL DEFAULT 1,
+            idempotency_key uuid,
+            account_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
+            product_area_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
+            evidence jsonb,
+            created_by bigint,
+            updated_by bigint,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS feature_request_idempotency_team
+            ON posthog_feature_request(team_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS feature_request_team_seq
+            ON posthog_feature_request(team_id, seq);
+        COMMIT;
+    """, [])?
+}
+
+priv fn feature_request_not_allowed(method: str) -> Option<PgResponse> {
+    let detail = "Method \"${std.text.ascii_lower_str(method)}\" not allowed."
+    pg_response(405, "{\"detail\":${std.json.encode(detail)}}")
+}
+
+priv fn feature_request_invalid(detail: str, attr: str) -> Option<PgResponse> {
+    pg_response(400, "{\"type\":\"validation_error\",\"code\":\"invalid\",\"detail\":${std.json.encode(detail)},\"attr\":${std.json.encode(attr)}}")
+}
+
+priv fn feature_request_conflict(detail: str) -> Option<PgResponse> {
+    pg_response(409, "{\"detail\":${std.json.encode(detail)}}")
+}
+
+priv fn feature_request_char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _c in text.chars() { count += 1 }
+    count
+}
+
+// DRF CharField: strings pass through, numbers coerce via str(), the rest fail.
+priv fn feature_request_char(value: std.json.Value) -> Option<str> {
+    if value.is_str() { return value.as_str() }
+    if value.is_number() { return .Some(value.encode()) }
+    .None
+}
+
+priv fn feature_request_status_ok(text: str) -> bool {
+    text=="requested" || text=="planned" || text=="completed" || text=="wont_fix" || text=="duplicate"
+}
+
+priv fn feature_request_priority_ok(text: str) -> bool {
+    text=="high" || text=="medium" || text=="low"
+}
+
+// Validates a JSON array of UUID strings (deduplicated, order preserved).
+// Returns (error_detail, json_text).
+priv fn feature_request_uuid_list(value: std.json.Value) -> (str, str) {
+    if !value.is_array() { return ("Expected a list of UUIDs.", "") }
+    let seen: Vec<str> = []
+    let encoded = "["
+    let first: bool = true
+    for i in 0..value.len() {
+        let item = value.at(i) ?? .Null
+        let raw = item.as_str() ?? return ("Expected a list of UUIDs.", "")
+        let parsed = std.Uuid.parse(raw.clone()) ?? return ("Expected a list of UUIDs.", "")
+        let text = parsed.text()
+        if seen.contains(text.clone()) { continue }
+        seen.push(text.clone())
+        if !first { encoded.push(",") }
+        first = false
+        encoded.push(std.json.encode(text))
+    }
+    encoded.push("]")
+    ("", encoded)
+}
+
+// Parses a comma-separated query list of tokens. Returns (error, json_array_text).
+priv fn feature_request_query_list(raw: str) -> (str, str) {
+    let encoded = "["
+    let first: bool = true
+    if !raw.trim().is_empty() {
+        for piece in raw.split(",") {
+            let token = piece.trim().clone()
+            if token.is_empty() { continue }
+            if !first { encoded.push(",") }
+            first = false
+            encoded.push(std.json.encode(token))
+        }
+    }
+    encoded.push("]")
+    ("", encoded)
+}
+
+// FeatureRequestEvidencePayloadSerializer (serializers.py:765) +
+// _validate_evidence (logic/feature_requests.py): evidence_source required
+// (<=200), source_url http/https <=2000, requested_on a date, image_ids
+// UUIDs. Image existence in-project is not checked in parity-v1.
+// Returns (error_detail, attr, stored_json_without_id_timestamps).
+priv fn feature_request_evidence(value: std.json.Value) -> (str, str, str) {
+    if !value.is_object() { return ("Expected an object.", "evidence", "") }
+    if value.get_view("evidence_source") is .None { return ("This field is required.", "evidence_source", "") }
+    let source_raw = feature_request_char(trend_field(value, "evidence_source")) ?? return ("A valid string is required.", "evidence_source", "")
+    let source = source_raw.trim().clone()
+    if source.is_empty() { return ("Enter an evidence source.", "evidence_source", "") }
+    if feature_request_char_count(source.clone())>200 { return ("Ensure this field has no more than 200 characters.", "evidence_source", "") }
+    let summary = ""
+    if value.get_view("summary") is .Some(_) {
+        let raw_summary = feature_request_char(trend_field(value, "summary")) ?? return ("A valid string is required.", "summary", "")
+        summary = raw_summary.trim().clone()
+    }
+    let quote = ""
+    if value.get_view("customer_quote") is .Some(_) {
+        let raw_quote = feature_request_char(trend_field(value, "customer_quote")) ?? return ("A valid string is required.", "customer_quote", "")
+        quote = raw_quote.trim().clone()
+    }
+    let source_url = ""
+    if value.get_view("source_url") is .Some(_) {
+        let url_value = trend_field(value, "source_url")
+        if !url_value.is_null() {
+            let raw_url = feature_request_char(url_value) ?? return ("Enter a valid URL.", "source_url", "")
+            source_url = raw_url.trim().clone()
+            if feature_request_char_count(source_url.clone())>2000 { return ("Ensure this field has no more than 2000 characters.", "source_url", "") }
+            if !source_url.is_empty() && !source_url.starts_with("http://") && !source_url.starts_with("https://") {
+                return ("Enter a valid HTTP or HTTPS URL.", "source_url", "")
+            }
+        }
+    }
+    let requested_on = ""
+    let requested_flag = false
+    if value.get_view("requested_on") is .Some(_) {
+        let date_value = trend_field(value, "requested_on")
+        if !date_value.is_null() {
+            let raw_date = date_value.as_str() ?? return ("Invalid date.", "requested_on", "")
+            if (try std.time.parse_date(raw_date.clone())) is .Err(_) { return ("Invalid date.", "requested_on", "") }
+            requested_on = raw_date.clone()
+            requested_flag = true
+        }
+    }
+    let images_json = "[]"
+    let image_count: u64 = 0
+    if value.get_view("image_ids") is .Some(_) {
+        let (ierr, ijson) = feature_request_uuid_list(trend_field(value, "image_ids"))
+        if !ierr.is_empty() { return (ierr, "image_ids", "") }
+        images_json = ijson
+        image_count = trend_field(value, "image_ids").len()
+    }
+    if summary.is_empty() && quote.is_empty() && source_url.is_empty() && image_count==0 && !requested_flag && source=="conversation" {
+        return ("Enter a summary, customer quote, source URL, image, request date, or change the source.", "evidence", "")
+    }
+    let requested_json = if requested_flag { std.json.encode(requested_on.clone()) } else { "null" }
+    let stored = "{\"summary\":${std.json.encode(summary)},\"customer_quote\":${std.json.encode(quote)},\"evidence_source\":${std.json.encode(source)},\"source_url\":${std.json.encode(source_url)},\"requested_on\":$requested_json,\"image_ids\":$images_json}"
+    ("", "", stored)
+}
+
+priv fn feature_request_expected_version(body: std.json.Value) -> (str, u64) {
+    if body.get_view("expected_version") is .None { return ("This field is required.", 0) }
+    let value = trend_field(body, "expected_version")
+    if !value.is_number() { return ("A valid integer is required.", 0) }
+    let version = value.as_u64() ?? return ("A valid integer is required.", 0)
+    if version<1 { return ("Ensure this value is greater than or equal to 1.", 0) }
+    ("", version)
+}
+
+priv fn feature_request_doc(evsql: str) -> str {
+    "jsonb_build_object('id',r.id::text,'title',r.title,'description',r.description,'request_status',r.status,'request_priority',r.priority,'is_archived',r.archived_at IS NOT NULL,'archived_at',CASE WHEN r.archived_at IS NULL THEN NULL ELSE to_char(r.archived_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ') END,'archived_by',r.archived_by,'version',r.version,'can_update',true,'account',CASE WHEN coalesce(jsonb_array_length(r.account_ids),0)=0 THEN NULL::jsonb ELSE jsonb_build_object('id',r.account_ids->>0,'name',coalesce((SELECT a.name FROM dashhog.posthog_customer_account a WHERE a.team_id=r.team_id AND a.id::text=r.account_ids->>0 LIMIT 1),'')) END,'account_links',coalesce((SELECT jsonb_agg(jsonb_build_object('id',(md5(r.id::text||ja.value))::uuid::text,'account',jsonb_build_object('id',ja.value,'name',coalesce((SELECT a.name FROM dashhog.posthog_customer_account a WHERE a.team_id=r.team_id AND a.id::text=ja.value LIMIT 1),'')),'evidence',CASE WHEN $evsql AND ja.ordinality=1 AND r.evidence IS NOT NULL THEN jsonb_build_array(r.evidence||jsonb_build_object('created_by',r.created_by,'updated_by',r.updated_by,'created_at',to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'updated_at',to_char(r.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'))) ELSE '[]'::jsonb END,'evidence_count',CASE WHEN ja.ordinality=1 AND r.evidence IS NOT NULL THEN 1 ELSE 0 END,'created_at',to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'updated_at',to_char(r.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')) ORDER BY ja.ordinality) FROM jsonb_array_elements_text(r.account_ids) WITH ORDINALITY AS ja(value,ordinality)),'[]'::jsonb),'evidence_count',CASE WHEN r.evidence IS NULL THEN 0 ELSE 1 END,'product_areas',coalesce((SELECT jsonb_agg(jsonb_build_object('id',pa.id::text,'name',pa.name,'display_order',pa.display_order,'is_active',pa.is_active,'created_at',to_char(pa.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'updated_at',to_char(pa.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ')) ORDER BY pa.display_order,lower(pa.name),pa.id) FROM dashhog.posthog_feature_request_product_area pa WHERE pa.team_id=r.team_id AND pa.id::text IN (SELECT value FROM jsonb_array_elements_text(r.product_area_ids))),'[]'::jsonb),'github_link',NULL::jsonb,'created_by',r.created_by,'updated_by',r.updated_by,'created_at',to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'updated_at',to_char(r.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'))"
+}
+
+// @route
+priv fn feature_requests_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" { return .None }
+    if parts[4]!="feature_requests" && parts[4]!="feature_request_product_areas" { return .None }
+    let not_found = r#"{"detail":"Not found."}"#
+    let method = req.method.clone()
+    let team = "${server.team_id}"
+    let actor = std.text.parse_u64(server.user_id.clone()) ?? 0
+    let actor_text = "$actor"
+    // $evsql is a Blood-interpolated "true"/"false" literal fragment.
+    let doc = feature_request_doc("false")
+    let doc_ev = feature_request_doc("true")
+    let area_doc = "jsonb_build_object('id',id::text,'name',name,'display_order',display_order,'is_active',is_active,'created_at',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'),'updated_at',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SSZ'))"
+
+    if parts[4]=="feature_request_product_areas" {
+        if parts.len()>6 { return pg_response(404, not_found) }
+        let pk = if parts.len()==6 { parts[5].clone() } else { "" }
+        if pk.is_empty() {
+            if method=="GET" {
+                let include_raw = std.text.ascii_lower_str(pg_filter(req.query, "include_inactive").clone())
+                let include_flag = "false"
+                if include_raw=="true" || include_raw=="1" { include_flag = "true" }
+                else if include_raw=="false" || include_raw=="0" || include_raw.is_empty() { include_flag = "false" }
+                else { return feature_request_invalid("Must be a valid boolean.", "include_inactive") }
+                let row = pg_query(server.pg, "SELECT coalesce(jsonb_agg($area_doc ORDER BY display_order,lower(name),id),'[]'::jsonb)::text FROM dashhog.posthog_feature_request_product_area WHERE team_id=$$1 AND ($$2::boolean OR is_active)", [team.clone(), include_flag.clone()])?
+                return pg_response(200, row)
+            }
+            if method=="POST" {
+                if req.body.contains("\u{0}") { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+                let body = std.json.Value.parse(req.body.clone()) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+                if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+                if body.get_view("name") is .None { return feature_request_invalid("This field is required.", "name") }
+                let name_value = feature_request_char(trend_field(body, "name")) ?? return feature_request_invalid("A valid string is required.", "name")
+                let name = name_value.trim().clone()
+                if name.is_empty() { return feature_request_invalid("Enter a product area name.", "name") }
+                if feature_request_char_count(name.clone())>200 { return feature_request_invalid("Ensure this field has no more than 200 characters.", "name") }
+                let display_order: u64 = 0
+                if body.get_view("display_order") is .Some(_) {
+                    let dv = trend_field(body, "display_order")
+                    if !dv.is_number() { return feature_request_invalid("A valid integer is required.", "display_order") }
+                    display_order = dv.as_u64() ?? return feature_request_invalid("Ensure this value is greater than or equal to 0.", "display_order")
+                }
+                let active_flag = "true"
+                if body.get_view("is_active") is .Some(_) {
+                    let av = trend_field(body, "is_active")
+                    let ab = av.as_bool() ?? return feature_request_invalid("Must be a valid boolean.", "is_active")
+                    active_flag = if ab { "true" } else { "false" }
+                }
+                let dup = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_feature_request_product_area WHERE team_id=$$1 AND lower(name)=lower($$2::text) LIMIT 1", [team.clone(), name.clone()])?
+                if !dup.is_empty() { return feature_request_conflict("A product area with this name already exists.") }
+                let created_id = pg_query(server.pg, """
+                    INSERT INTO dashhog.posthog_feature_request_product_area(team_id,name,display_order,is_active,created_by,updated_by)
+                    VALUES($$1,$$2::text,$$3::bigint,$$4::boolean,NULLIF($$5::text,'0')::bigint,NULLIF($$5::text,'0')::bigint)
+                    RETURNING id::text
+                """, [team.clone(), name.clone(), "$display_order", active_flag.clone(), actor_text.clone()])?
+                if created_id.is_empty() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+                let row = pg_query(server.pg, "SELECT $area_doc FROM dashhog.posthog_feature_request_product_area WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(), created_id.clone()])?
+                return pg_response(201, row)
+            }
+            return feature_request_not_allowed(method.clone())
+        }
+        // Detail: UpdateModelMixin only (PUT/PATCH). No retrieve/delete upstream.
+        if method!="PUT" && method!="PATCH" { return feature_request_not_allowed(method.clone()) }
+        let parsed_pk = std.Uuid.parse(pk.clone()) ?? return pg_response(404, not_found)
+        let pk_uuid = parsed_pk.text()
+        if req.body.contains("\u{0}") { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        let body = std.json.Value.parse(req.body.clone()) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+        if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        let name_provided = body.get_view("name") is .Some(_)
+        if method=="PUT" && !name_provided { return feature_request_invalid("This field is required.", "name") }
+        let name_text = ""
+        let name_flag = "false"
+        if name_provided {
+            let name_value = feature_request_char(trend_field(body, "name")) ?? return feature_request_invalid("A valid string is required.", "name")
+            let trimmed_name = name_value.trim().clone()
+            if trimmed_name.is_empty() { return feature_request_invalid("Enter a product area name.", "name") }
+            if feature_request_char_count(trimmed_name.clone())>200 { return feature_request_invalid("Ensure this field has no more than 200 characters.", "name") }
+            name_text = trimmed_name
+            name_flag = "true"
+        }
+        let order_text = "0"
+        let order_flag = "false"
+        if body.get_view("display_order") is .Some(_) {
+            let dv = trend_field(body, "display_order")
+            if !dv.is_number() { return feature_request_invalid("A valid integer is required.", "display_order") }
+            order_text = "${dv.as_u64() ?? return feature_request_invalid("Ensure this value is greater than or equal to 0.", "display_order")}"
+            order_flag = "true"
+        }
+        let active_flag = "false"
+        let active_value = "false"
+        if body.get_view("is_active") is .Some(_) {
+            let av = trend_field(body, "is_active")
+            let ab = av.as_bool() ?? return feature_request_invalid("Must be a valid boolean.", "is_active")
+            active_value = if ab { "true" } else { "false" }
+            active_flag = "true"
+        }
+        let existing = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_feature_request_product_area WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(), pk_uuid.clone()])?
+        if existing.is_empty() { return pg_response(404, not_found) }
+        if name_flag=="true" {
+            let dup = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_feature_request_product_area WHERE team_id=$$1 AND lower(name)=lower($$2::text) AND id<>$$3::uuid LIMIT 1", [team.clone(), name_text.clone(), pk_uuid.clone()])?
+            if !dup.is_empty() { return feature_request_conflict("A product area with this name already exists.") }
+        }
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_feature_request_product_area SET
+                name=CASE WHEN $$4::boolean THEN $$3::text ELSE name END,
+                display_order=CASE WHEN $$6::boolean THEN $$5::bigint ELSE display_order END,
+                is_active=CASE WHEN $$8::boolean THEN $$7::boolean ELSE is_active END,
+                updated_by=NULLIF($$9::text,'0')::bigint,
+                updated_at=now()
+            WHERE team_id=$$1 AND id=$$2::uuid
+            RETURNING $area_doc
+        """, [team.clone(), pk_uuid.clone(), name_text.clone(), name_flag.clone(), order_text.clone(), order_flag.clone(), active_value.clone(), active_flag.clone(), actor_text.clone()])?
+        if row.is_empty() { return pg_response(404, not_found) }
+        return pg_response(200, row)
+    }
+
+    // ---- feature_requests ----
+    if parts.len()>7 { return pg_response(404, not_found) }
+    let pk = if parts.len()>=6 { parts[5].clone() } else { "" }
+    let action = if parts.len()==7 { parts[6].clone() } else { "" }
+
+    if pk.is_empty() {
+        if method=="GET" {
+            let limit_raw = pg_filter(req.query, "limit")
+            let limit = std.text.parse_u64(limit_raw.clone()) ?? 100
+            if limit_raw.is_empty() { limit = 100 }
+            if limit==0 || limit>2147483647 { return pg_response(400, "{}") }
+            if limit>1000 { limit = 1000 }
+            let offset = std.text.parse_u64(pg_filter(req.query, "offset")) ?? 0
+            if offset>2147483647 { return pg_response(400, "{}") }
+            let search = pg_filter(req.query, "search").trim().clone()
+            let (_, statuses_json) = feature_request_query_list(pg_filter(req.query, "statuses").clone())
+            let (_, priorities_raw) = feature_request_query_list(pg_filter(req.query, "priorities").clone())
+            let priorities_json = "[]"
+            let include_none = "false"
+            if !pg_filter(req.query, "priorities").trim().is_empty() {
+                let parsed_prios = std.json.Value.parse(priorities_raw.clone()) ?? .Null
+                let kept = "["
+                let first_p: bool = true
+                for i in 0..parsed_prios.len() {
+                    let item_text = (parsed_prios.at(i) ?? .Null).as_str() ?? ""
+                    if item_text=="none" { include_none = "true" }
+                    else if feature_request_priority_ok(item_text.clone()) {
+                        if !first_p { kept.push(",") }
+                        first_p = false
+                        kept.push(std.json.encode(item_text.clone()))
+                    } else { return feature_request_invalid("\"$item_text\" is not a valid choice.", "priorities") }
+                }
+                kept.push("]")
+                priorities_json = kept
+            }
+            if !pg_filter(req.query, "statuses").trim().is_empty() {
+                let parsed_statuses = std.json.Value.parse(statuses_json.clone()) ?? .Null
+                for i in 0..parsed_statuses.len() {
+                    let item_text = (parsed_statuses.at(i) ?? .Null).as_str() ?? ""
+                    if !feature_request_status_ok(item_text.clone()) { return feature_request_invalid("\"$item_text\" is not a valid choice.", "statuses") }
+                }
+            }
+            let area_filter_raw = pg_filter(req.query, "product_area_ids").clone()
+            let (_, area_filter_json) = feature_request_query_list(area_filter_raw.clone())
+            if !area_filter_raw.trim().is_empty() {
+                let parsed_areas = std.json.Value.parse(area_filter_json.clone()) ?? .Null
+                for i in 0..parsed_areas.len() {
+                    let item_text = (parsed_areas.at(i) ?? .Null).as_str() ?? ""
+                    let _ = std.Uuid.parse(item_text.clone()) ?? return feature_request_invalid("Must be a valid UUID.", "product_area_ids")
+                }
+            }
+            let account_filter_raw = pg_filter(req.query, "account_ids").clone()
+            let (_, account_filter_json) = feature_request_query_list(account_filter_raw.clone())
+            if !account_filter_raw.trim().is_empty() {
+                let parsed_accounts = std.json.Value.parse(account_filter_json.clone()) ?? .Null
+                for i in 0..parsed_accounts.len() {
+                    let item_text = (parsed_accounts.at(i) ?? .Null).as_str() ?? ""
+                    let _ = std.Uuid.parse(item_text.clone()) ?? return feature_request_invalid("Must be a valid UUID.", "account_ids")
+                }
+            }
+            let creators_raw = pg_filter(req.query, "created_by_ids").clone()
+            let (_, creators_json) = feature_request_query_list(creators_raw.clone())
+            if !creators_raw.trim().is_empty() {
+                let parsed_creators = std.json.Value.parse(creators_json.clone()) ?? .Null
+                for i in 0..parsed_creators.len() {
+                    let item_text = (parsed_creators.at(i) ?? .Null).as_str() ?? ""
+                    let parsed_id = std.text.parse_u64(item_text.clone()) ?? 0
+                    if parsed_id<1 { return feature_request_invalid("Ensure this value is greater than or equal to 1.", "created_by_ids") }
+                }
+            }
+            let archive_state = pg_filter(req.query, "archive_state").clone()
+            let archive_sql = if archive_state=="archived" { "archived_at IS NOT NULL" }
+                else if archive_state=="all" { "true" }
+                else if archive_state=="active" || archive_state.is_empty() { "archived_at IS NULL" }
+                else { return feature_request_invalid("\"$archive_state\" is not a valid choice.", "archive_state") }
+            let ordering = pg_filter(req.query, "request_ordering").clone()
+            let order_sql = if ordering=="-priority" { "CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, id ASC" }
+                else if ordering=="priority" { "CASE priority WHEN 'low' THEN 0 WHEN 'medium' THEN 1 WHEN 'high' THEN 2 ELSE 3 END, id ASC" }
+                else if ordering=="title" { "lower(title) ASC, id ASC" }
+                else if ordering=="-title" { "lower(title) DESC, id DESC" }
+                else if ordering=="created_at" { "created_at ASC, id ASC" }
+                else if ordering=="-created_at" { "created_at DESC, id DESC" }
+                else if ordering=="updated_at" { "updated_at ASC, created_at ASC, id ASC" }
+                else if ordering=="account" { "ord_account ASC NULLS LAST, id ASC" }
+                else if ordering=="-account" { "ord_account DESC NULLS LAST, id DESC" }
+                else if ordering=="product_area" { "ord_area ASC NULLS LAST, id ASC" }
+                else if ordering=="-product_area" { "ord_area DESC NULLS LAST, id DESC" }
+                else if ordering=="evidence_count" { "ord_evidence ASC, id ASC" }
+                else if ordering=="-evidence_count" { "ord_evidence DESC, id DESC" }
+                else if ordering=="created_by" { "created_by ASC NULLS LAST, id ASC" }
+                else if ordering=="-created_by" { "created_by DESC NULLS LAST, id DESC" }
+                else if ordering=="-updated_at" || ordering.is_empty() { "updated_at DESC, created_at DESC, id DESC" }
+                else { return feature_request_invalid("\"$ordering\" is not a valid choice.", "request_ordering") }
+            let row = pg_query(server.pg, """
+                WITH filtered AS (
+                    SELECT r.*,
+                        (SELECT min(lower(a.name)) FROM dashhog.posthog_customer_account a WHERE a.team_id=r.team_id AND a.id::text IN (SELECT value FROM jsonb_array_elements_text(r.account_ids))) AS ord_account,
+                        (SELECT min(lower(pa.name)) FROM dashhog.posthog_feature_request_product_area pa WHERE pa.team_id=r.team_id AND pa.id::text IN (SELECT value FROM jsonb_array_elements_text(r.product_area_ids))) AS ord_area,
+                        CASE WHEN r.evidence IS NULL THEN 0 ELSE 1 END AS ord_evidence
+                    FROM dashhog.posthog_feature_request r
+                    WHERE r.team_id=$$1 AND ($archive_sql)
+                      AND ($$2::text='' OR r.title ILIKE '%'||$$2::text||'%' OR r.description ILIKE '%'||$$2::text||'%')
+                      AND ($$3::jsonb='[]'::jsonb OR r.status = ANY(SELECT value FROM jsonb_array_elements_text($$3::jsonb)))
+                      AND ($$5::jsonb='[]'::jsonb OR r.priority = ANY(SELECT value FROM jsonb_array_elements_text($$5::jsonb)) OR ($$4::boolean AND r.priority IS NULL))
+                      AND ($$6::jsonb='[]'::jsonb OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(r.product_area_ids) v WHERE v = ANY(SELECT value FROM jsonb_array_elements_text($$6::jsonb))))
+                      AND ($$7::jsonb='[]'::jsonb OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(r.account_ids) v WHERE v = ANY(SELECT value FROM jsonb_array_elements_text($$7::jsonb))))
+                      AND ($$8::jsonb='[]'::jsonb OR r.created_by::text = ANY(SELECT value FROM jsonb_array_elements_text($$8::jsonb)))
+                ), numbered AS (
+                    SELECT *, $doc AS doc, row_number() OVER (ORDER BY $order_sql) AS rn FROM filtered r
+                )
+                SELECT jsonb_build_object('count',(SELECT count(*) FROM filtered),'next',null,'previous',null,
+                    'results',coalesce((SELECT jsonb_agg(doc ORDER BY rn) FROM numbered WHERE rn>$$9::bigint AND rn<=$$9::bigint+$$10::bigint),'[]'::jsonb))::text
+            """, [team.clone(), search, statuses_json.clone(), include_none.clone(), priorities_json.clone(), area_filter_json.clone(), account_filter_json.clone(), creators_json.clone(), "$offset", "$limit"])?
+            return pg_response(200, row)
+        }
+        if method=="POST" {
+            if req.body.contains("\u{0}") { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            let body = std.json.Value.parse(req.body.clone()) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+            if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            if body.get_view("title") is .None { return feature_request_invalid("This field is required.", "title") }
+            let title_value = feature_request_char(trend_field(body, "title")) ?? return feature_request_invalid("A valid string is required.", "title")
+            let title = title_value.trim().clone()
+            if title.is_empty() { return feature_request_invalid("Enter a title.", "title") }
+            if feature_request_char_count(title.clone())>400 { return feature_request_invalid("Ensure this field has no more than 400 characters.", "title") }
+            let description = ""
+            if body.get_view("description") is .Some(_) {
+                let desc_value = trend_field(body, "description")
+                if !desc_value.is_null() {
+                    let raw_desc = feature_request_char(desc_value) ?? return feature_request_invalid("A valid string is required.", "description")
+                    description = raw_desc.trim().clone()
+                }
+            }
+            if body.get_view("product_area_ids") is .None { return feature_request_invalid("This field is required.", "product_area_ids") }
+            let (areas_err, areas_json) = feature_request_uuid_list(trend_field(body, "product_area_ids"))
+            if !areas_err.is_empty() { return feature_request_invalid(areas_err, "product_area_ids") }
+            if areas_json=="[]" { return feature_request_invalid("Select at least one product area.", "product_area_ids") }
+            if body.get_view("idempotency_key") is .None { return feature_request_invalid("This field is required.", "idempotency_key") }
+            let idem_raw = trend_field(body, "idempotency_key").as_str() ?? return feature_request_invalid("Must be a valid UUID.", "idempotency_key")
+            let idem_parsed = std.Uuid.parse(idem_raw.clone()) ?? return feature_request_invalid("Must be a valid UUID.", "idempotency_key")
+            let idem_text = idem_parsed.text()
+            let evidence_json = ""
+            if body.get_view("evidence") is .Some(_) {
+                let ev_value = trend_field(body, "evidence")
+                if !ev_value.is_null() {
+                    let (eerr, eattr, estored) = feature_request_evidence(ev_value)
+                    if !eerr.is_empty() { return feature_request_invalid(eerr, eattr) }
+                    let ev_id = (std.Uuid.v4() ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)).text()
+                    let ev_parsed = std.json.Value.parse(estored.clone()) ?? .Null
+                    evidence_json = "{\"id\":${std.json.encode(ev_id)},\"summary\":${trend_field(ev_parsed, "summary").encode()},\"customer_quote\":${trend_field(ev_parsed, "customer_quote").encode()},\"evidence_source\":${trend_field(ev_parsed, "evidence_source").encode()},\"source_url\":${trend_field(ev_parsed, "source_url").encode()},\"requested_on\":${trend_field(ev_parsed, "requested_on").encode()},\"image_ids\":${trend_field(ev_parsed, "image_ids").encode()}}"
+                }
+            }
+            // Idempotency replay precedes account/product-area resolution (logic).
+            let existing = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_feature_request WHERE team_id=$$1 AND idempotency_key=$$2::uuid LIMIT 1", [team.clone(), idem_text.clone()])?
+            if !existing.is_empty() {
+                let row = pg_query(server.pg, "SELECT $doc_ev FROM dashhog.posthog_feature_request r WHERE r.team_id=$$1 AND r.id=$$2::uuid", [team.clone(), existing.clone()])?
+                return pg_response(200, row)
+            }
+            if body.get_view("account_id") is .None { return feature_request_invalid("This field is required.", "account_id") }
+            let account_raw = trend_field(body, "account_id").as_str() ?? return feature_request_invalid("Must be a valid UUID.", "account_id")
+            let account_parsed = std.Uuid.parse(account_raw.clone()) ?? return feature_request_invalid("Must be a valid UUID.", "account_id")
+            let account_text = account_parsed.text()
+            let account_row = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_customer_account WHERE team_id=$$1 AND id=$$2::uuid LIMIT 1", [team.clone(), account_text.clone()])?
+            if account_row.is_empty() { return feature_request_invalid("Select an account you can access.", "account_id") }
+            let areas_ok = pg_query(server.pg, """
+                SELECT count(*)::text FROM dashhog.posthog_feature_request_product_area
+                WHERE team_id=$$1 AND is_active AND id::text IN (SELECT value FROM jsonb_array_elements_text($$2::jsonb))
+            """, [team.clone(), areas_json.clone()])?
+            let areas_wanted = std.json.Value.parse(areas_json.clone()) ?? .Null
+            if (std.text.parse_u64(areas_ok.clone()) ?? 0) != areas_wanted.len() {
+                return feature_request_invalid("Select active product areas from this project.", "product_area_ids")
+            }
+            let accounts_json = "[${std.json.encode(account_text.clone())}]"
+            let created_id = pg_query(server.pg, """
+                INSERT INTO dashhog.posthog_feature_request(team_id,title,description,account_ids,product_area_ids,idempotency_key,evidence,created_by,updated_by)
+                VALUES($$1,$$2::text,$$3::text,$$4::jsonb,$$5::jsonb,$$6::uuid,NULLIF($$7::text,'')::jsonb,NULLIF($$8::text,'0')::bigint,NULLIF($$8::text,'0')::bigint)
+                RETURNING id::text
+            """, [team.clone(), title.clone(), description.clone(), accounts_json.clone(), areas_json.clone(), idem_text.clone(), evidence_json.clone(), actor_text.clone()])?
+            if created_id.is_empty() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+            let row = pg_query(server.pg, "SELECT $doc_ev FROM dashhog.posthog_feature_request r WHERE r.team_id=$$1 AND r.id=$$2::uuid", [team.clone(), created_id.clone()])?
+            return pg_response(201, row)
+        }
+        return feature_request_not_allowed(method.clone())
+    }
+
+    // Detail + actions.
+    let parsed_pk = std.Uuid.parse(pk.clone()) ?? return pg_response(404, not_found)
+    let pk_uuid = parsed_pk.text()
+    if action=="archive" || action=="restore" {
+        if method!="POST" { return feature_request_not_allowed(method.clone()) }
+        if req.body.contains("\u{0}") { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        let body = std.json.Value.parse(req.body.clone()) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+        if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        let (verr, version) = feature_request_expected_version(body.clone())
+        if !verr.is_empty() { return feature_request_invalid(verr, "expected_version") }
+        let existing = pg_query(server.pg, "SELECT (version::text||':'||(archived_at IS NOT NULL)::text) FROM dashhog.posthog_feature_request WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(), pk_uuid.clone()])?
+        if existing.is_empty() { return pg_response(404, not_found) }
+        let parts_existing = existing.split(":")
+        let current_version = std.text.parse_u64(parts_existing[0].clone()) ?? 0
+        if current_version!=version { return feature_request_conflict("This request changed since you opened it. Reload it and try again.") }
+        let is_archived = parts_existing.len()>1 && parts_existing[1].clone()=="true"
+        let want_archived = action=="archive"
+        let changed_flag = if is_archived==want_archived { "false" } else { "true" }
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_feature_request AS r SET
+                archived_at=CASE WHEN $$6::boolean THEN CASE WHEN $$4::boolean THEN now() ELSE NULL END ELSE archived_at END,
+                archived_by=CASE WHEN $$6::boolean THEN CASE WHEN $$4::boolean THEN NULLIF($$5::text,'0')::bigint ELSE NULL END ELSE archived_by END,
+                updated_by=NULLIF($$5::text,'0')::bigint,
+                updated_at=CASE WHEN $$6::boolean THEN now() ELSE updated_at END,
+                version=CASE WHEN $$6::boolean THEN version+1 ELSE version END
+            WHERE team_id=$$1 AND id=$$2::uuid AND $$3::bigint=version
+            RETURNING $doc_ev
+        """, [team.clone(), pk_uuid.clone(), "$version", if want_archived { "true" } else { "false" }, actor_text.clone(), changed_flag.clone()])?
+        if row.is_empty() {
+            let still = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_feature_request WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(), pk_uuid.clone()])?
+            if still.is_empty() { return pg_response(404, not_found) }
+            return feature_request_conflict("This request changed since you opened it. Reload it and try again.")
+        }
+        return pg_response(200, row)
+    }
+    if !action.is_empty() { return feature_request_not_allowed(method.clone()) }
+    if method=="GET" {
+        let row = pg_query(server.pg, "SELECT $doc_ev FROM dashhog.posthog_feature_request r WHERE r.team_id=$$1 AND r.id=$$2::uuid", [team.clone(), pk_uuid.clone()])?
+        if row.is_empty() { return pg_response(404, not_found) }
+        return pg_response(200, row)
+    }
+    if method=="PATCH" || method=="PUT" {
+        if req.body.contains("\u{0}") { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        let body = std.json.Value.parse(req.body.clone()) ?? return pg_response(400, r#"{"detail":"Invalid request."}"#)
+        if !body.is_object() { return pg_response(400, r#"{"detail":"Invalid request."}"#) }
+        let (verr, version) = feature_request_expected_version(body.clone())
+        if !verr.is_empty() { return feature_request_invalid(verr, "expected_version") }
+        let existing_row = pg_query(server.pg, "SELECT jsonb_build_object('version',version,'archived_at',archived_at IS NOT NULL,'title',title,'description',description,'status',status,'priority',priority,'account_ids',account_ids,'product_area_ids',product_area_ids)::text FROM dashhog.posthog_feature_request WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(), pk_uuid.clone()])?
+        if existing_row.is_empty() { return pg_response(404, not_found) }
+        let existing = std.json.Value.parse(existing_row.clone()) ?? .Null
+        if (trend_field(existing, "archived_at").as_bool() ?? false) {
+            return feature_request_invalid("Restore this request before editing it.", "feature_request")
+        }
+        let current_version = trend_field(existing, "version").as_u64() ?? 0
+        if current_version!=version { return feature_request_conflict("This request changed since you opened it. Reload it and try again.") }
+        let title_text = ""
+        let title_flag = "false"
+        if body.get_view("title") is .Some(_) {
+            let title_value = feature_request_char(trend_field(body, "title")) ?? return feature_request_invalid("A valid string is required.", "title")
+            let trimmed_title = title_value.trim().clone()
+            if trimmed_title.is_empty() { return feature_request_invalid("Enter a title.", "title") }
+            if feature_request_char_count(trimmed_title.clone())>400 { return feature_request_invalid("Ensure this field has no more than 400 characters.", "title") }
+            title_text = trimmed_title
+            title_flag = "true"
+        }
+        let desc_text = ""
+        let desc_flag = "false"
+        if body.get_view("description") is .Some(_) {
+            let desc_value = trend_field(body, "description")
+            if desc_value.is_null() { return feature_request_invalid("A valid string is required.", "description") }
+            let raw_desc = feature_request_char(desc_value) ?? return feature_request_invalid("A valid string is required.", "description")
+            desc_text = raw_desc.trim().clone()
+            desc_flag = "true"
+        }
+        let status_text = ""
+        let status_flag = "false"
+        if body.get_view("request_status") is .Some(_) {
+            let status_value = trend_field(body, "request_status")
+            let raw_status = status_value.as_str() ?? return feature_request_invalid("Invalid choice.", "request_status")
+            if !feature_request_status_ok(raw_status.clone()) { return feature_request_invalid("\"$raw_status\" is not a valid choice.", "request_status") }
+            status_text = raw_status.clone()
+            status_flag = "true"
+        }
+        let priority_text = ""
+        let priority_flag = "false"
+        let priority_null = "false"
+        if body.get_view("request_priority") is .Some(_) {
+            priority_flag = "true"
+            let priority_value = trend_field(body, "request_priority")
+            if priority_value.is_null() { priority_null = "true" }
+            else {
+                let raw_priority = priority_value.as_str() ?? return feature_request_invalid("Invalid choice.", "request_priority")
+                if !feature_request_priority_ok(raw_priority.clone()) { return feature_request_invalid("\"$raw_priority\" is not a valid choice.", "request_priority") }
+                priority_text = raw_priority.clone()
+            }
+        }
+        let accounts_text = "[]"
+        let accounts_flag = "false"
+        let accounts_attr = "account_ids"
+        if body.get_view("account_ids") is .Some(_) {
+            let (aerr, ajson) = feature_request_uuid_list(trend_field(body, "account_ids"))
+            if !aerr.is_empty() { return feature_request_invalid(aerr, "account_ids") }
+            if ajson=="[]" { return feature_request_invalid("Select at least one account.", "account_ids") }
+            accounts_text = ajson
+            accounts_flag = "true"
+        } else if body.get_view("account_id") is .Some(_) {
+            let account_raw = trend_field(body, "account_id").as_str() ?? return feature_request_invalid("Must be a valid UUID.", "account_id")
+            let account_parsed = std.Uuid.parse(account_raw.clone()) ?? return feature_request_invalid("Must be a valid UUID.", "account_id")
+            accounts_text = "[${std.json.encode(account_parsed.text())}]"
+            accounts_flag = "true"
+            accounts_attr = "account_id"
+        }
+        if accounts_flag=="true" {
+            let parsed_accounts = std.json.Value.parse(accounts_text.clone()) ?? .Null
+            let existing_accounts = pg_query(server.pg, """
+                SELECT count(*)::text FROM dashhog.posthog_customer_account
+                WHERE team_id=$$1 AND id::text IN (SELECT value FROM jsonb_array_elements_text($$2::jsonb))
+            """, [team.clone(), accounts_text.clone()])?
+            if (std.text.parse_u64(existing_accounts.clone()) ?? 0) != parsed_accounts.len() {
+                return feature_request_invalid("Select accounts you can access.", accounts_attr.clone())
+            }
+        }
+        let areas_text = "[]"
+        let areas_flag = "false"
+        if body.get_view("product_area_ids") is .Some(_) {
+            let (perr, pjson) = feature_request_uuid_list(trend_field(body, "product_area_ids"))
+            if !perr.is_empty() { return feature_request_invalid(perr, "product_area_ids") }
+            if pjson=="[]" { return feature_request_invalid("Select at least one product area.", "product_area_ids") }
+            areas_text = pjson
+            areas_flag = "true"
+            let found = pg_query(server.pg, "SELECT count(*)::text FROM dashhog.posthog_feature_request_product_area WHERE team_id=$$1 AND id::text IN (SELECT value FROM jsonb_array_elements_text($$2::jsonb))", [team.clone(), areas_text.clone()])?
+            let parsed_areas = std.json.Value.parse(areas_text.clone()) ?? .Null
+            if (std.text.parse_u64(found.clone()) ?? 0) != parsed_areas.len() {
+                return feature_request_invalid("Select product areas from this project.", "product_area_ids")
+            }
+            let inactive_new = pg_query(server.pg, """
+                SELECT count(*)::text FROM dashhog.posthog_feature_request_product_area pa
+                WHERE pa.team_id=$$1 AND NOT pa.is_active
+                  AND pa.id::text IN (SELECT value FROM jsonb_array_elements_text($$2::jsonb))
+                  AND pa.id::text NOT IN (SELECT value FROM jsonb_array_elements_text($$3::jsonb))
+            """, [team.clone(), areas_text.clone(), trend_field(existing, "product_area_ids").encode()])?
+            if (std.text.parse_u64(inactive_new.clone()) ?? 0) != 0 {
+                return feature_request_invalid("Select active product areas from this project.", "product_area_ids")
+            }
+        }
+        let row = pg_query(server.pg, """
+            UPDATE dashhog.posthog_feature_request AS r SET
+                title=CASE WHEN $$4::boolean THEN $$3::text ELSE title END,
+                description=CASE WHEN $$6::boolean THEN $$5::text ELSE description END,
+                status=CASE WHEN $$8::boolean THEN $$7::text ELSE status END,
+                priority=CASE WHEN $$10::boolean THEN CASE WHEN $$11::boolean THEN NULL ELSE $$9::text END ELSE priority END,
+                account_ids=CASE WHEN $$13::boolean THEN $$12::jsonb ELSE account_ids END,
+                product_area_ids=CASE WHEN $$15::boolean THEN $$14::jsonb ELSE product_area_ids END,
+                updated_by=NULLIF($$16::text,'0')::bigint,
+                updated_at=now(),
+                version=version+1
+            WHERE team_id=$$1 AND id=$$2::uuid AND $$17::bigint=version
+            RETURNING $doc_ev
+        """, [team.clone(), pk_uuid.clone(), title_text.clone(), title_flag.clone(), desc_text.clone(), desc_flag.clone(), status_text.clone(), status_flag.clone(), priority_text.clone(), priority_flag.clone(), priority_null.clone(), accounts_text.clone(), accounts_flag.clone(), areas_text.clone(), areas_flag.clone(), actor_text.clone(), "$version"])?
+        if row.is_empty() {
+            let still = pg_query(server.pg, "SELECT id::text FROM dashhog.posthog_feature_request WHERE team_id=$$1 AND id=$$2::uuid", [team.clone(), pk_uuid.clone()])?
+            if still.is_empty() { return pg_response(404, not_found) }
+            return feature_request_conflict("This request changed since you opened it. Reload it and try again.")
+        }
+        return pg_response(200, row)
+    }
+    feature_request_not_allowed(method.clone())
+}
+
+test "feature request uuid list validation" {
+    let (err1, _) = feature_request_uuid_list(std.json.Value.parse(r#"{"a":1}"#) ?? .Null)
+    assert !err1.is_empty()
+    let (err2, js2) = feature_request_uuid_list(std.json.Value.parse(r#"["11111111-1111-4111-8111-111111111111","11111111-1111-4111-8111-111111111111"]"#) ?? .Null)
+    assert err2.is_empty() && js2=="[\"11111111-1111-4111-8111-111111111111\"]"
+    let (err3, _) = feature_request_uuid_list(std.json.Value.parse(r#"["nope"]"#) ?? .Null)
+    assert !err3.is_empty()
+}
+
+test "feature request evidence validation" {
+    let (err1, attr1, _) = feature_request_evidence(std.json.Value.parse(r#"{"evidence_source":"conversation"}"#) ?? .Null)
+    assert !err1.is_empty() && attr1=="evidence"
+    let (err2, _, js2) = feature_request_evidence(std.json.Value.parse(r#"{"evidence_source":"ticket","source_url":"https://example.com/x","requested_on":"2026-08-01","image_ids":[]}"#) ?? .Null)
+    assert err2.is_empty() && js2.contains("ticket")
+    let (err3, attr3, _) = feature_request_evidence(std.json.Value.parse(r#"{"evidence_source":"ticket","source_url":"ftp://example.com"}"#) ?? .Null)
+    assert !err3.is_empty() && attr3=="source_url"
+    let (err4, attr4, _) = feature_request_evidence(std.json.Value.parse(r#"{"summary":"x"}"#) ?? .Null)
+    assert !err4.is_empty() && attr4=="evidence_source"
+}
+
+test "feature request status and priority choices" {
+    assert feature_request_status_ok("requested")
+    assert feature_request_status_ok("wont_fix")
+    assert !feature_request_status_ok("done")
+    assert feature_request_priority_ok("high")
+    assert !feature_request_priority_ok("urgent")
+    assert !feature_request_priority_ok("none")
+}
