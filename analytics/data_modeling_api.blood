@@ -1,0 +1,215 @@
+namespace dashhog
+
+// Upstream: products/data_warehouse/backend/routes.py:75 registers
+// DataModelingJobViewSet as `data_modeling_jobs` on the projects router
+// (["team_id"]), i.e. /api/projects/:id/data_modeling_jobs/ (and the
+// environments twin). The viewset
+// (products/data_warehouse/backend/presentation/views/data_modeling_job.py)
+// is a ReadOnlyModelViewSet: GET list/detail plus the `running` and
+// `recent` detail=False actions; every other method is 405. Serializer
+// fields (data_modeling_job.py:22-92) are all read-only and include the
+// derived `trigger` from job_run_trigger(parent_workflow_id,
+// manually_triggered_by_id is not None)
+// (products/data_modeling/backend/logic/cohort_scheduling.py:147-153:
+// `scheduled` when the parent workflow id matches a cadence tier,
+// `manual` when a person triggered the run, else null).
+// Visibility (safely_get_queryset, data_modeling_job.py:159-176):
+// team-scoped; ClickHouse jobs only unless ?all_engines=true; and for
+// non-service-auth callers a readable-saved-query filter that, with no
+// access-control restrictions, reduces to saved_query_id IS NOT NULL.
+// Filters (DataModelingJobFilterSet, data_modeling_job.py:118-133):
+// saved_query_id, saved_query_ids (comma-separated UUIDs), status,
+// engine, after/before on last_run_at; search on saved_query_id.
+// Pagination (DataModelingJobPagination, data_modeling_job.py:95-108):
+// default_limit=10, max_limit=100, count stops at count_cap=1000 with
+// `count_is_capped` and next links past the cap. Ordering is
+// -created_at with ordering=created_at allowed.
+// parity-v1 divergences: saved_query_name/saved_query_deleted are
+// denormalized columns here instead of a join to the saved-query table
+// (owned by the warehouse_saved_queries vertical); the warehouse_view
+// access-control granularity and the service-auth bypass of the
+// saved_query_id-not-null rule are deferred (DashHog central auth is
+// the inherited gate); invalid UUID/date filter values that DRF would
+// 400 on mostly just match nothing here (unparseable after/before do
+// 400); job rows are seeded by the execution engine upstream, so in
+// DashHog they arrive via direct storage writes (verify suite seeds
+// via SQL) — execution/Dagster is out of scope. Upstream tests ported:
+// products/data_warehouse/backend/tests/api/test_datamodelingjob.py.
+
+// @migrate
+priv fn data_modeling_migrate(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let _ = pg_query(pg, """
+        BEGIN;
+        SET LOCAL search_path=dashhog;
+        DO $$lock$$ BEGIN PERFORM pg_advisory_xact_lock(1648046100,1); END $$lock$$;
+        CREATE TABLE IF NOT EXISTS posthog_datamodelingjob (
+            id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+            team_id bigint NOT NULL REFERENCES posthog_team ON DELETE CASCADE,
+            saved_query_id uuid,
+            saved_query_name text,
+            saved_query_deleted boolean,
+            status text NOT NULL DEFAULT 'Running',
+            engine text NOT NULL DEFAULT 'clickhouse',
+            run_mode text,
+            full_refresh_reason text,
+            rows_materialized bigint NOT NULL DEFAULT 0,
+            error text,
+            workflow_id text,
+            workflow_run_id text,
+            parent_workflow_id text,
+            manually_triggered_by_id bigint,
+            last_run_at timestamptz NOT NULL DEFAULT now(),
+            rows_expected bigint,
+            read_bytes bigint,
+            read_rows bigint,
+            cpu_microseconds bigint,
+            query_count bigint,
+            usage_updated_at timestamptz,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE INDEX IF NOT EXISTS dmjob_team_created ON posthog_datamodelingjob(team_id,created_at DESC,id DESC);
+        COMMIT;
+    """, [])?
+}
+
+// @route
+priv fn data_modeling_api(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
+    let path = if req.path.ends_with("/") { req.path[0..req.path.len()-1].clone() } else { req.path.clone() }
+    let parts = path.split("/")
+    if parts.len()<5 || parts[1]!="api" || (parts[2]!="projects" && parts[2]!="environments") || parts[3]!="1" || parts[4]!="data_modeling_jobs" { return .None }
+    let not_found = r#"{"detail":"Not found."}"#
+    let bad = r#"{"detail":"Invalid request."}"#
+    let method_not_allowed = r#"{"detail":"Method not allowed."}"#
+    if parts.len()>6 { return pg_response(404,not_found) }
+    let pk = if parts.len()==6 { parts[5].clone() } else { "" }
+    let method = req.method
+    if method!="GET" { return pg_response(405,method_not_allowed) }
+    let team = "${server.team_id}"
+    let doc = """
+        jsonb_build_object(
+            'id',id::text,
+            'saved_query_id',saved_query_id::text,
+            'saved_query_name',saved_query_name,
+            'saved_query_deleted',saved_query_deleted,
+            'status',status,
+            'engine',engine,
+            'run_mode',run_mode,
+            'full_refresh_reason',full_refresh_reason,
+            'trigger',CASE WHEN parent_workflow_id ~ '^execute-dag-(trino-)?[0-9a-f-]{36}:[0-9]+' THEN 'scheduled'::text WHEN manually_triggered_by_id IS NOT NULL THEN 'manual'::text ELSE NULL::text END,
+            'rows_materialized',rows_materialized,
+            'error',error,
+            'created_at',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SSZ'),
+            'last_run_at',CASE WHEN last_run_at IS NULL THEN NULL::text ELSE to_char(last_run_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SSZ') END,
+            'updated_at',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SSZ'),
+            'workflow_id',workflow_id,
+            'workflow_run_id',workflow_run_id,
+            'rows_expected',rows_expected,
+            'read_bytes',read_bytes,
+            'read_rows',read_rows,
+            'cpu_microseconds',cpu_microseconds,
+            'query_count',query_count,
+            'usage_updated_at',CASE WHEN usage_updated_at IS NULL THEN NULL::text ELSE to_char(usage_updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SSZ') END
+        )
+    """
+    // all_engines is validated by a DRF BooleanField upstream
+    // (data_modeling_job.py:161-163): unrecognized values are a 400.
+    let ae_raw = std.text.ascii_lower_str(pg_filter(req.query,"all_engines"))
+    let all_engines = if ae_raw=="true" || ae_raw=="t" || ae_raw=="yes" || ae_raw=="y" || ae_raw=="on" || ae_raw=="1" { "true" }
+        else if ae_raw.is_empty() || ae_raw=="false" || ae_raw=="f" || ae_raw=="no" || ae_raw=="n" || ae_raw=="off" || ae_raw=="0" { "false" }
+        else { return pg_response(400,bad) }
+    // Actions: GET running / recent (detail=False). These honor the
+    // queryset visibility (team, engine gate, saved_query_id not null)
+    // but not the list filterset, matching the upstream actions.
+    if pk=="running" || pk=="recent" {
+        let extra = if pk=="running" {
+            "status='Running' AND workflow_id LIKE 'materialize%'"
+        } else {
+            "status<>'Running' AND (workflow_id LIKE 'materialize%' OR workflow_id LIKE 'execute-dag%')"
+        }
+        let distinct_on = if pk=="recent" { "DISTINCT ON (saved_query_id) " } else { "" }
+        let order = if pk=="recent" { "saved_query_id,created_at DESC,id DESC" } else { "created_at DESC,id DESC" }
+        let row = pg_query(server.pg, """
+            SELECT coalesce(jsonb_agg($doc ORDER BY $order),'[]'::jsonb)
+            FROM (SELECT $distinct_on *, $doc AS doc FROM dashhog.posthog_datamodelingjob
+                WHERE team_id=$$1::bigint AND saved_query_id IS NOT NULL
+                AND ($$2::text='true' OR engine='clickhouse') AND $extra
+                ORDER BY $order) p
+        """, [team.clone(),all_engines.clone()])?
+        return pg_response(200,row)
+    }
+    // after/before are IsoDateTimeFilters on last_run_at (gte/lt).
+    let after_raw = pg_filter(req.query,"after")
+    let before_raw = pg_filter(req.query,"before")
+    let after = after_raw.clone()
+    if after.len()==10 { after.push("T00:00:00Z") }
+    if after.len()==19 { after.push("Z") }
+    let before = before_raw.clone()
+    if before.len()==10 { before.push("T00:00:00Z") }
+    if before.len()==19 { before.push("Z") }
+    if !after.is_empty() && (try std.time.parse_rfc3339(after)) is .Err(_) { return pg_response(400,bad) }
+    if !before.is_empty() && (try std.time.parse_rfc3339(before)) is .Err(_) { return pg_response(400,bad) }
+    let search = pg_filter(req.query,"search")
+    let search_like = if search.is_empty() { "" } else { "%$search%" }
+    let conds = """
+        team_id=$$1::bigint AND saved_query_id IS NOT NULL
+        AND ($$6::text='true' OR engine='clickhouse')
+        AND ($$2::text='' OR saved_query_id::text=$$2::text)
+        AND ($$3::text='' OR saved_query_id::text = ANY(string_to_array($$3::text,',')))
+        AND ($$4::text='' OR status=$$4::text)
+        AND ($$5::text='' OR engine=$$5::text)
+        AND last_run_at >= coalesce(nullif($$7::text,''),'1970-01-01T00:00:00Z')::timestamptz
+        AND last_run_at < coalesce(nullif($$8::text,''),'9999-01-01T00:00:00Z')::timestamptz
+        AND ($$9::text='' OR saved_query_id::text ILIKE $$9::text)
+    """
+    let filter_args: Vec<str> = [team.clone(),pg_filter(req.query,"saved_query_id"),pg_filter(req.query,"saved_query_ids"),
+        pg_filter(req.query,"status"),pg_filter(req.query,"engine"),all_engines.clone(),after.clone(),before.clone(),search_like.clone()]
+    if !pk.is_empty() {
+        let args = filter_args.clone()
+        args.push(pk.clone())
+        let row = pg_query(server.pg, "SELECT $doc FROM dashhog.posthog_datamodelingjob WHERE $conds AND id::text=$$10::text", args)?
+        if row.is_empty() { return pg_response(404,not_found) }
+        return pg_response(200,row)
+    }
+    // DataModelingJobPagination: default_limit=10, max_limit=100,
+    // count_cap=1000 (count_is_capped beyond the cap).
+    let limit = std.text.parse_u64(pg_filter(req.query,"limit")) ?? 10
+    if limit==0 { limit = 10 }
+    if limit>100 { limit = 100 }
+    let offset = std.text.parse_u64(pg_filter(req.query,"offset")) ?? 0
+    let counted = pg_query(server.pg, "SELECT count(*)::text FROM (SELECT 1 FROM dashhog.posthog_datamodelingjob WHERE $conds LIMIT 1001) s", filter_args)?
+    let total_capped = std.text.parse_u64(counted) ?? 0
+    let is_capped = total_capped>1000
+    let count = if is_capped { 1000 } else { total_capped }
+    let ord = if pg_filter(req.query,"ordering")=="created_at" { "ASC" } else { "DESC" }
+    let page_args = filter_args.clone()
+    page_args.push("$offset")
+    page_args.push("$limit")
+    let results = pg_query(server.pg, """
+        SELECT coalesce(jsonb_agg(doc ORDER BY created_at $ord,id $ord),'[]'::jsonb)
+        FROM (SELECT *, $doc AS doc FROM dashhog.posthog_datamodelingjob WHERE $conds ORDER BY created_at $ord,id $ord LIMIT $$11::bigint OFFSET $$10::bigint) p
+    """, page_args)?
+    let rendered = std.json.Value.parse(results) ?? fail std.Malformed { at: 0 }
+    let returned = if rendered.is_array() { rendered.len() } else { 0 }
+    // next/previous links in the LimitOffsetPagination shape.
+    let base = if req.path.ends_with("/") { req.path.clone() } else { "$path/" }
+    let kept = ""
+    for pair in req.query.split("&") {
+        if !pair.is_empty() && !pair.starts_with("offset=") && !pair.starts_with("limit=") { kept.push("$pair&") }
+    }
+    let has_next = if is_capped { returned>=limit } else { offset+returned<count }
+    let next = if has_next {
+        let next_off = offset+limit
+        let u = "$base?$kept"
+        u.push("limit=$limit&offset=$next_off")
+        "\"${u.replace("\\","\\\\").replace("\"","\\\"")}\""
+    } else { "null" }
+    let previous = if offset>0 {
+        let prev_off = if offset>limit { offset-limit } else { 0 }
+        let u = "$base?$kept"
+        u.push("limit=$limit&offset=$prev_off")
+        "\"${u.replace("\\","\\\\").replace("\"","\\\"")}\""
+    } else { "null" }
+    let body = "{\"count\":$count,\"next\":$next,\"previous\":$previous,\"count_is_capped\":$is_capped,\"results\":$results}"
+    pg_response(200,body)
+}
