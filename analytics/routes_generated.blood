@@ -13,16 +13,12 @@ priv fn generated_routes(server: Server, req: Request) -> Option<PgResponse> nee
     if generated_r2 is .Some(res) { return .Some(res) }
     let generated_r3 = messaging_api(server, req)?
     if generated_r3 is .Some(res) { return .Some(res) }
-    let generated_r4 = notebooks_api(server, req)?
+    let generated_r4 = oauth_api(server, req)?
     if generated_r4 is .Some(res) { return .Some(res) }
-    let generated_r5 = notifications_api(server, req)?
+    let generated_r5 = signals_api(server, req)?
     if generated_r5 is .Some(res) { return .Some(res) }
-    let generated_r6 = signals_api(server, req)?
+    let generated_r6 = wizard_api(server, req)?
     if generated_r6 is .Some(res) { return .Some(res) }
-    let generated_r7 = warehouse_saved_queries_api(server, req)?
-    if generated_r7 is .Some(res) { return .Some(res) }
-    let generated_r8 = wizard_api(server, req)?
-    if generated_r8 is .Some(res) { return .Some(res) }
     .None
 }
 
@@ -31,9 +27,7 @@ priv fn generated_migrations(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std
     let _ = customer_analytics_migrate(pg)?
     let _ = llm_analytics_migrate(pg)?
     let _ = messaging_migrate(pg)?
-    let _ = notebooks_migrate(pg)?
-    let _ = notifications_migrate(pg)?
+    let _ = oauth_migrate(pg)?
     let _ = signals_migrate(pg)?
-    let _ = warehouse_migrate(pg)?
     let _ = wizard_migrate(pg)?
 }
