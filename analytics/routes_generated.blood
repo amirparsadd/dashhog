@@ -7,34 +7,31 @@ namespace dashhog
 priv fn generated_routes(server: Server, req: Request) -> Option<PgResponse> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     let generated_r0 = cdp_api(server, req)?
     if generated_r0 is .Some(res) { return .Some(res) }
-    let generated_r1 = conversations_api(server, req)?
+    let generated_r1 = customer_analytics_api(server, req)?
     if generated_r1 is .Some(res) { return .Some(res) }
-    let generated_r2 = customer_analytics_api(server, req)?
+    let generated_r2 = llm_analytics_api(server, req)?
     if generated_r2 is .Some(res) { return .Some(res) }
-    let generated_r3 = hog_flows_api(server, req)?
+    let generated_r3 = messaging_api(server, req)?
     if generated_r3 is .Some(res) { return .Some(res) }
-    let generated_r4 = llm_analytics_api(server, req)?
+    let generated_r4 = notebooks_api(server, req)?
     if generated_r4 is .Some(res) { return .Some(res) }
-    let generated_r5 = messaging_api(server, req)?
+    let generated_r5 = notifications_api(server, req)?
     if generated_r5 is .Some(res) { return .Some(res) }
-    let generated_r6 = notifications_api(server, req)?
+    let generated_r6 = signals_api(server, req)?
     if generated_r6 is .Some(res) { return .Some(res) }
-    let generated_r7 = signals_api(server, req)?
+    let generated_r7 = warehouse_saved_queries_api(server, req)?
     if generated_r7 is .Some(res) { return .Some(res) }
-    let generated_r8 = warehouse_saved_queries_api(server, req)?
+    let generated_r8 = wizard_api(server, req)?
     if generated_r8 is .Some(res) { return .Some(res) }
-    let generated_r9 = wizard_api(server, req)?
-    if generated_r9 is .Some(res) { return .Some(res) }
     .None
 }
 
 priv fn generated_migrations(pg: Postgres) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.Malformed } {
     let _ = cdp_migrate(pg)?
-    let _ = conversations_migrate(pg)?
     let _ = customer_analytics_migrate(pg)?
-    let _ = hog_flows_migrate(pg)?
     let _ = llm_analytics_migrate(pg)?
     let _ = messaging_migrate(pg)?
+    let _ = notebooks_migrate(pg)?
     let _ = notifications_migrate(pg)?
     let _ = signals_migrate(pg)?
     let _ = warehouse_migrate(pg)?
